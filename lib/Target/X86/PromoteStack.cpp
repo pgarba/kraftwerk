@@ -553,17 +553,30 @@ private:
     });
     if (!ok)
       return false;
-    // Slots must lie below the entry rsp and not partially overlap others.
-    // Slots are sorted by offset, so each one only needs checking against
-    // the following slots that start before it ends.
+    // Slots must lie below the entry rsp (or in the Win64 home space) and
+    // not partially overlap others. Slots are sorted by offset, so each one
+    // only needs checking against the following slots that start before it
+    // ends.
+    static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
     for (auto it = slots.begin(); it != slots.end(); ++it) {
       Slot &a = it->second;
-      if (a.end() > 0 || a.end() > escapeFloor)
+      if ((a.end() > 0 && !homeSlot(a)) || a.end() > escapeFloor) {
+        if (debug && a.promote)
+          llvm::errs() << "promote-slot " << fn.getSymName() << " rsp"
+                       << a.off << "+" << a.size << ": "
+                       << (a.end() > 0 ? "above the entry rsp"
+                                       : "above an escaped address")
+                       << "\n";
         a.promote = false;
+      }
       for (auto jt = std::next(it); jt != slots.end(); ++jt) {
         Slot &b = jt->second;
         if (b.off >= a.end())
           break;
+        if (debug && (a.promote || b.promote))
+          llvm::errs() << "promote-slot " << fn.getSymName() << " rsp"
+                       << a.off << "+" << a.size << ": overlaps rsp" << b.off
+                       << "+" << b.size << "\n";
         a.promote = b.promote = false;
       }
     }
@@ -586,6 +599,14 @@ private:
   }
   Type slotType(const Slot &s) {
     return IntegerType::get(fn.getContext(), s.size * 8);
+  }
+
+  /// Win64: the 32 bytes above the return address are the callee's home
+  /// space, scratch it owns (argument spills). They start out holding
+  /// whatever the caller left there and are dead once the function returns.
+  bool homeSlot(const Slot &s) const {
+    return opts.convention == Convention::Win64 && s.off >= 8 &&
+           s.end() <= 40;
   }
 
   int64_t argArea() const {
@@ -628,8 +649,11 @@ private:
       return s.end() > l.off - redZone ? Seen::Reads : Seen::No;
     }
     if (auto ret = dyn_cast<func::ReturnOp>(op)) {
-      // Memory below the returned rsp is dead.
+      // Memory below the returned rsp is dead, and so is the home space
+      // after a normal return (the caller does not read it back).
       Lat l = get(ret.getOperand(kRsp));
+      if (l.kind == Lat::SP && l.off == 8 && homeSlot(s))
+        return Seen::No;
       return l.kind != Lat::SP || s.end() > l.off ? Seen::Reads : Seen::No;
     }
     return Seen::No;

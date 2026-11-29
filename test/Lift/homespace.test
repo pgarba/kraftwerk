@@ -1,0 +1,25 @@
+# Win64 home space: slots in the 32 bytes above the return address are
+# promoted like the function's own frame (dead after the return), and the
+# difftest does not compare them after a return.
+# RUN: clang -c -target x86_64-linux-gnu %S/../Inputs/homespace.s -o %t.o
+# RUN: ld.lld -e 0 -static %t.o -o %t
+
+# RUN: kraftwerk-lift %t --func=home_sum --abi=win64 | FileCheck %s --check-prefix=SUM
+# SUM-LABEL: func.func @home_sum
+# SUM-NOT: mach.load
+# SUM-NOT: mach.store
+# SUM: return
+
+# RUN: kraftwerk-lift %t --func=home_frame --abi=win64 | FileCheck %s --check-prefix=FRAME
+# FRAME-LABEL: func.func @home_frame
+# FRAME-NOT: mach.load
+# FRAME-NOT: mach.store
+# FRAME: return
+
+# Without a convention the home space belongs to the caller and stays memory.
+# RUN: kraftwerk-lift %t --func=home_sum --promote-stack=none | FileCheck %s --check-prefix=NONE
+# NONE: mach.store
+
+# RUN: kraftwerk-difftest %t --abi=win64 --trials=50 --func=home_sum --func=home_frame | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS home_sum
+# DIFF: PASS home_frame

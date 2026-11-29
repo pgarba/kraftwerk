@@ -346,8 +346,12 @@ struct Survey {
     promoteTime += std::chrono::duration<double>(
                        std::chrono::steady_clock::now() - t1)
                        .count();
-    for (auto &[fn, outcome] : last)
+    static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
+    for (auto &[fn, outcome] : last) {
       ++promoteOutcomes[outcome];
+      if (debug)
+        errs() << "promote-outcome " << fn << ": " << outcome << "\n";
+    }
     if (!ok) {
       ++promoteFailures;
       return;

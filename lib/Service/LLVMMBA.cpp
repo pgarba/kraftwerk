@@ -682,22 +682,16 @@ std::optional<simba::Expr> toSimba(simba::ExprBuilder &b, llvm::Value *v,
       default: sc.bitwise = true; return b.bitXor(*x, *y);
       }
     }
+    // x << k is x * 2^k modulo 2^w. Shift nodes are not passed on: SiMBA
+    // rewrites them into bit-index notation that its own Z3 parser rejects
+    // (a fatal error that ends the process), so a right shift stays an input.
     case llvm::Instruction::Shl:
-      if (auto k = shiftAmount()) {
+      if (auto k = shiftAmount(); k && *k < 64) {
         auto x = sub(0);
         if (!x)
           return std::nullopt;
         sc.arith = true;
-        return b.shl(*x, *k);
-      }
-      break;
-    case llvm::Instruction::LShr:
-      if (auto k = shiftAmount()) {
-        auto x = sub(0);
-        if (!x)
-          return std::nullopt;
-        sc.bitwise = true;
-        return b.lshr(*x, b.constant(uint64_t(*k)));
+        return b.mul(*x, b.constant(uint64_t(1) << *k));
       }
       break;
     default:

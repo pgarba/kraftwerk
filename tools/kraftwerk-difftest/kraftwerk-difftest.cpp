@@ -766,9 +766,25 @@ public:
     if ((!promoteStack.empty() || !abi.empty()) && hw.gpr[4] > stack &&
         hw.gpr[4] <= stack + kStackSize)
       liveFrom = hw.gpr[4] - stack;
-    if (auto d = firstDiff(stack, hwStack, liveFrom))
+    // Win64: after a return, the callee's home space (the 32 bytes above
+    // the return address) is dead too; the caller does not read it back.
+    uint64_t homeLo = 0, homeHi = 0;
+    if ((promoteStack == "win64" || abi == "win64") &&
+        hw.gpr[4] == sp + 8) {
+      homeLo = sp + 8;
+      homeHi = sp + 40;
+    }
+    for (size_t from = liveFrom;;) {
+      auto d = firstDiff(stack, hwStack, from);
+      if (!d)
+        break;
+      if (*d >= homeLo && *d < homeHi) {
+        from = homeHi - stack;
+        continue;
+      }
       return mismatch(
           formatv("trial {0}: stack differs at {1:x}", n, *d).str());
+    }
     if (auto d = firstDiff(scratch, hwScratch))
       return mismatch(
           formatv("trial {0}: memory differs at {1:x}", n, *d).str());
@@ -933,6 +949,10 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
   LiftOptions opts;
   opts.emitStateWrapper = true;
   ResolveOptions ro;
+#ifdef KRAFTWERK_HAVE_SIMBA
+  if (mbaSimplify)
+    ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+#endif
   if (auto c = parseConvention(!abi.empty() ? abi.getValue()
                                             : promoteStack.getValue()))
     ro.stack.convention = *c;
