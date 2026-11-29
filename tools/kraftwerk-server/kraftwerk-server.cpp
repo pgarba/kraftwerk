@@ -1251,6 +1251,90 @@ void addRoutes(httplib::Server &svr) {
                                {"instructions", std::move(insns)}});
   });
 
+  // Basic blocks of the function containing `addr`, for the graph view:
+  // leaders are the entry, jump targets inside the function and what
+  // follows a jump; edges are taken/fallthrough/jump, plus exits.
+  svr.Get("/api/cfg", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto addr = parseAddr(req.get_param_value("addr"));
+    if (!addr)
+      return sendError(res, "bad addr");
+    uint64_t start = s->functionContaining(*addr).value_or(*addr);
+    auto img = s->image();
+    const Disassembler &dis = s->disassembler();
+    FunctionExtent ext = dis.walk(*img, start, 20000);
+    std::map<uint64_t, Insn> insns;
+    for (uint64_t a : ext.instructions)
+      insns.emplace(a, dis.decode(*img, a));
+    std::set<uint64_t> leaders{start};
+    for (auto &[a, in] : insns) {
+      bool branch = in.kind == Insn::Kind::Jump || in.kind == Insn::Kind::CondJump;
+      if (branch && in.target && insns.count(*in.target))
+        leaders.insert(*in.target);
+      if (branch || in.endsFlow())
+        if (insns.count(a + in.length))
+          leaders.insert(a + in.length);
+    }
+    auto comments = s->comments();
+    json::Array blocks;
+    unsigned count = 0;
+    for (auto it = insns.begin(); it != insns.end() && count < 3000;) {
+      uint64_t bstart = it->first;
+      json::Array lines;
+      const Insn *last = nullptr;
+      while (it != insns.end()) {
+        last = &it->second;
+        lines.push_back(insnJson(*s, it->second, comments));
+        uint64_t next = it->first + it->second.length;
+        ++it;
+        if (last->endsFlow() || last->kind == Insn::Kind::CondJump ||
+            last->kind == Insn::Kind::Jump || it == insns.end() ||
+            it->first != next || leaders.count(it->first))
+          break;
+      }
+      json::Array succs;
+      auto edge = [&](uint64_t to, const char *kind) {
+        bool inside = insns.count(to) > 0;
+        succs.push_back(json::Object{{"to", hex(to)},
+                                     {"kind", kind},
+                                     {"inside", inside},
+                                     {"name", inside ? std::string() : s->displayName(to)}});
+      };
+      uint64_t next = last->addr + last->length;
+      switch (last->kind) {
+      case Insn::Kind::CondJump:
+        if (last->target)
+          edge(*last->target, "true");
+        edge(next, "false");
+        break;
+      case Insn::Kind::Jump:
+        if (last->target)
+          edge(*last->target, insns.count(*last->target) ? "jump" : "tail");
+        break;
+      case Insn::Kind::Ret:
+      case Insn::Kind::IndirectJump:
+      case Insn::Kind::Trap:
+      case Insn::Kind::Invalid:
+        break;
+      default:
+        if (insns.count(next))
+          edge(next, "next");
+        break;
+      }
+      static const char *terms[] = {"other", "jump",  "cjump", "call", "ret",
+                                    "ijump", "icall", "invalid", "trap", "data"};
+      blocks.push_back(json::Object{{"addr", hex(bstart)},
+                                    {"insns", std::move(lines)},
+                                    {"succs", std::move(succs)},
+                                    {"term", terms[int(last->kind)]}});
+      ++count;
+    }
+    sendJson(res, json::Object{{"addr", hex(start)},
+                               {"name", s->displayName(start)},
+                               {"truncated", ext.truncated || count >= 3000},
+                               {"blocks", std::move(blocks)}});
+  });
+
   svr.Get("/api/xrefs", [](const httplib::Request &req, httplib::Response &res) {
     NEED_SESSION(s);
     auto addr = parseAddr(req.get_param_value("addr"));

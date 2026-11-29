@@ -1064,10 +1064,6 @@ std::optional<std::vector<std::string>> dropUnusedParams(llvm::Module &m,
   return names;
 }
 
-std::mutex &mbaMutex() {
-  static std::mutex m;
-  return m;
-}
 
 } // namespace
 
@@ -1095,6 +1091,10 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     ro.cancel = req.cancel;
     if (conv)
       ro.stack.convention = *conv;
+#ifdef KRAFTWERK_HAVE_SIMBA
+    if (req.mba)
+      ro.proveCondition = mba::proveConstantCondition;
+#endif
     if (failed(x86::liftFunctionResolved(module, image, req.addr, name, opts,
                                          ro, &res.stats))) {
       res.error = diagText.empty() ? "lifting failed" : diagText;
@@ -1148,7 +1148,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     pm.addPass(createCSEPass());
   }
   {
-    std::unique_lock<std::mutex> lock(mbaMutex(), std::defer_lock);
+    std::unique_lock<std::mutex> lock(simbaMutex(), std::defer_lock);
     if (req.mba)
       lock.lock(); // SiMBA is not reentrant
     if (failed(pm.run(module))) {
@@ -1310,13 +1310,23 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     if (req.mba && req.llvmOptLevel > 0) {
       std::vector<std::string> examples;
       unsigned total = 0;
+      unsigned opaque = 0;
       for (int round = 0; round < 3; ++round) {
         unsigned n = simplifyLLVMMBA(*optMod, &examples);
-        if (!n)
+        unsigned k = proveConstantConditions(*optMod, &examples, base);
+        if (!n && !k)
           break;
         total += n;
+        opaque += k;
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
       }
+      if (opaque)
+        res.diagnostics.push_back(
+            {0, "note",
+             llvm::formatv("mba: {0} opaque predicates proven constant",
+                           opaque)
+                 .str()});
+      total += opaque;
       if (total) {
         // Inputs the obfuscation read and cancelled are gone now.
         if (csig)

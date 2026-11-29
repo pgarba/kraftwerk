@@ -5,6 +5,7 @@
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/FunctionEmulator.h"
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/LLVMMBA.h"
 
 #ifdef KRAFTWERK_HAVE_SIMBA
 #include "simba/Core.h"
@@ -204,10 +205,10 @@ std::string liftSummary(const LiftResult &r) {
   return formatv("; {0} instructions lifted, {1} ops, {2} unresolved jumps, "
                  "{3} stubs, {4} jumps to imports; resolution: {5} "
                  "iterations, {6} tables, {7} constant targets, {8} constant "
-                 "branches; {9:f2}s\n",
+                 "branches ({10} proven opaque predicates); {9:f2}s\n",
                  r.instructions, r.ops, unresolved, stubs, imports,
                  r.stats.iterations, r.stats.tables, r.stats.constantTargets,
-                 r.stats.foldedBranches, r.seconds)
+                 r.stats.foldedBranches, r.seconds, r.stats.provenBranches)
       .str();
 }
 
@@ -1051,8 +1052,7 @@ std::string printExpr(const simba::Expr &e, const std::vector<std::string> &name
 
 std::string service::simplifyMBAText(const std::string &expr, unsigned bits) {
 #ifdef KRAFTWERK_HAVE_SIMBA
-  static std::mutex mu; // SiMBA is not reentrant
-  std::lock_guard<std::mutex> g(mu);
+  std::lock_guard<std::mutex> g(simbaMutex()); // SiMBA is not reentrant
   if (bits == 0 || bits > 64)
     throw ToolError{"bits must be 1..64"};
   simba::ExprBuilder b(bits);

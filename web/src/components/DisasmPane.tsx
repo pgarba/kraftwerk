@@ -35,7 +35,7 @@ function DataOperands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) =>
   return <>{parts}</>;
 }
 
-function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) => void }) {
+export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) => void }) {
   if (insn.kind === 'data') return <DataOperands insn={insn} onFollow={onFollow} />;
   const sp = insn.text.indexOf(' ');
   if (sp < 0) return null;

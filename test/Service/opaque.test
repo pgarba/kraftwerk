@@ -1,0 +1,26 @@
+# REQUIRES: simba
+# Opaque predicates: conditions that are constant for all inputs, proven
+# by Z3, fold away with the junk they guard (LLVM alone keeps both).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/opaque.c -o %t
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"opaque_even","mba":true,"abi":"sysv"}' | FileCheck %s --check-prefix=EVEN
+# EVEN: define {{.*}}i64 @opaque_even(i64 %rdi, i64 %rsi)
+# EVEN-NEXT: entry:
+# EVEN-NEXT: %[[R:.*]] = add i64 %rsi, %rdi
+# EVEN-NEXT: ret i64 %[[R]]
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"opaque_square","mba":true,"abi":"sysv"}' | FileCheck %s --check-prefix=SQUARE
+# SQUARE: define {{.*}}i64 @opaque_square(i64 %rdi, i64 %rsi)
+# SQUARE-NEXT: entry:
+# SQUARE-NEXT: %[[R:.*]] = sub i64 %rsi, %rdi
+# SQUARE-NEXT: ret i64 %[[R]]
+# Without the prover the junk value stays.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"opaque_square","mba":false,"abi":"sysv"}' | FileCheck %s --check-prefix=PLAIN
+# PLAIN: 48879
+
+# During resolution the proven branch is decided, so the junk side is never
+# lifted (no stub, no unresolved jump) and the mach output is clean.
+# RUN: kraftwerk-lift %t --func=opaque_even --resolve --abi=sysv --mba --resolve-stats 2>&1 >/dev/null | FileCheck %s --check-prefix=RESOLVE
+# RESOLVE: opaque_even: {{.*}} 1 constant branches (1 proven opaque predicates, 0 revoked), 0 unresolved jumps
+# RUN: kraftwerk-lift %t --func=opaque_square --resolve --abi=sysv --mba -O | FileCheck %s --check-prefix=MACH
+# MACH-NOT: 48879
+# MACH-NOT: cf.cond_br
+# MACH: arith.subi %arg6, %arg7

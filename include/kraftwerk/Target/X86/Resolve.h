@@ -12,6 +12,8 @@
 #include "kraftwerk/Target/X86/Passes.h"
 
 #include <atomic>
+#include <functional>
+#include <optional>
 
 namespace kraftwerk::x86 {
 
@@ -32,6 +34,11 @@ struct ResolveOptions {
   /// Checked before every iteration; set from another thread to give up
   /// (the lift then fails).
   const std::atomic<bool> *cancel = nullptr;
+  /// Opaque predicates: decides whether a branch condition (in a copy of
+  /// the function with mach ops expanded into arith) is constant for all
+  /// inputs. A proven branch is decided like a folded one, so only its live
+  /// side is lifted. Set by callers that have a prover (MBA.h).
+  std::function<std::optional<bool>(mlir::Value)> proveCondition;
 };
 
 struct ResolveStats {
@@ -40,6 +47,7 @@ struct ResolveStats {
   unsigned constantTargets = 0; // indirect jumps with one constant target
   unsigned foldedBranches = 0;  // conditional branches proven constant
   unsigned revoked = 0;         // branch decisions taken back
+  unsigned provenBranches = 0;  // opaque predicates proven constant
   unsigned unresolved = 0;      // jump_indirect left in the final lift
 };
 

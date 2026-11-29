@@ -34,6 +34,7 @@ browser (web/, React SPA)  ──HTTP/JSON, SSE──▶  kraftwerk-server (C++)
 |---|---|
 | Functions | Known function starts and symbols with argument count and return kind from the summaries; filter, sort (address, name, size, arguments); double-click or right-click renames. |
 | Disassembly | Linear listing in Intel syntax with function headers, names and comments; jump and call targets can be clicked to follow; back/forward history (Esc / Alt+Right); `n` renames, `;` comments. |
+| Graph | Basic blocks of the current function (`/api/cfg`: leaders at the entry, jump targets and after branches) laid out with dagre; taken edges green, fall-through red, jumps blue, back edges dashed, jumps out of the function as named stubs; pan by dragging, zoom with the wheel, follows the cursor; instructions in the current lift are marked and blocks without any are dimmed. Space switches between listing and graph. |
 | Hex | Offset, bytes, ASCII; section colours; follows the cursor; the selected instruction's bytes are highlighted. |
 | Output | Tabs: `mach`, LLVM IR, LLVM IR -O2, Assembly, Diagnostics. Clicking a line that carries an address moves the cursor, and the cursor highlights its lines. |
 | Agent | Chat with the local model; tool calls as collapsible cards; addresses in answers can be clicked; Stop. |
@@ -98,6 +99,10 @@ With "MBA" on, the LLVM views get two more steps after -O2 (`lib/Service/LLVMMBA
 
 - `fixStackProvenance`: in the C view the function's stack is an alloca addressed through `inttoptr(ptrtoint(%stack) + k)`; those become `getelementptr`s, so SROA promotes slots the mach pass left in memory (mixed-size accesses, home space). Where the alloca's address still escapes, LLVM keeps treating it as captured.
 - `simplifyLLVMMBA`: every integer cone (up to 200 ops) with one or two inputs is evaluated on samples and fitted to `x ^ c`, `x + c`, `a*x + c`, `x & c`, `x | c` or `a*x + b*y + c*(x&y) + d`; cones of pure arithmetic with three or four inputs to `Σ aᵢxᵢ + d` (terms that cancel). A fit replaces the cone only if Z3 proves it equal over all inputs (carries, i65 intermediates, rotates, selects and bswap are encoded) and it is smaller than the operations that die. Extensions of outside values are inputs themselves. Three rounds with -O2 in between; parameters the result no longer uses are dropped from the C view.
+- `proveConstantConditions` (opaque predicates): every 1-bit condition of a branch or select whose cone (up to 300 ops, eight inputs of any width) gives the same value on 160 samples is proven constant by Z3 (2 s per query, 400 queries per module) and replaced; -O2 then drops the dead side. Examples: `x*(x+1)` is even, `x*x != 7*y*y - 1` (LLVM proves neither). lit: `test/Service/opaque.test`.
+- SiMBA on LLVM cones: mixed cones the fits do not cover (more inputs, nonlinear) go to SiMBA at the lane width (exact results only: linear by construction, otherwise Z3; wide cones via a 16-bit candidate proven at full width) and are rebuilt as LLVM IR when smaller than what dies. Shared values stay inputs. One lock (`simbaMutex`) serializes every SiMBA caller.
+- SSE lanes: integer vectors are handled element-wise (lane width, splat constants); bitcasts are pushed through and/or/xor first and duplicate bitcasts merged, so i128 bitwise ops feeding lane arithmetic form one lane-wise cone. lit: `test/Service/wide-mba.test` (x + y + z with three inputs, x * y from `(x&y)*(x|y) + (x&~y)*(~x&y)`, four lanes of `(x^y) + 2*(x&y)`).
+- Opaque predicates during resolution: `ResolveOptions::proveCondition` (set with MBA on: `mba::proveConstantCondition`, arith cones on a copy of the function with mach ops expanded) decides branches that do not fold; the lifter emits an unconditional branch for them (`LiftOptions::branchProven`), so the junk side is never decoded, and such decisions are never revoked. `--resolve-stats` counts them.
 - Example: a carry-based obfuscation (`rcr`/`adc` over 65 bits) of `x ^ K` in a protected sample lifts to one `xor`; that function went from 43 to 19 instructions, its signature from five inputs to `rcx`. lit: `test/Service/carry-mba.test`.
 - mach level, before this: stack loads are forwarded exactly along the memory tokens before stack promotion, and a stack address parked in a slot nobody reads afterwards (walked forward along the tokens) no longer counts as escaped. `KRAFTWERK_MBA_DEBUG=1` prints why the mach-level SiMBA pass rejects candidates, `KRAFTWERK_PROMOTE_DEBUG=1` which store lets a stack address escape.
 
@@ -159,7 +164,7 @@ cap and every tool a time limit.
 2. Lifting: lift jobs with options, the four output views, diagnostics, syntax highlighting.
 3. Address maps: `mach` lines, then debug locations through LLVM IR, -O2 and assembly.
 4. Agent: tool registry, loop against llama-server, agent pane, emulation and transform tools, annotations.
-5. Later: CFG graph view, a diff between two option sets, a difftest button, MCP export of the tool registry, `kraftwerk-lift` built on `LiftPipeline` so the two cannot drift apart.
+5. Later: a diff between two option sets, a difftest button, MCP export of the tool registry, `kraftwerk-lift` built on `LiftPipeline` so the two cannot drift apart.
 
 ## Building and running
 

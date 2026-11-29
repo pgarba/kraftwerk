@@ -9,6 +9,8 @@
 
 #include "llvm/IR/Module.h"
 
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -20,11 +22,23 @@ namespace kraftwerk::service {
 unsigned simplifyLLVMMBA(llvm::Module &m,
                          std::vector<std::string> *examples = nullptr);
 
+/// Opaque predicates: 1-bit conditions of branches and selects whose cone
+/// (up to eight inputs) gives the same value on all samples and is proven
+/// constant by Z3 become that constant. `base` turns debug lines back into
+/// addresses for the descriptions. Returns how many were replaced.
+unsigned proveConstantConditions(llvm::Module &m,
+                                 std::vector<std::string> *examples = nullptr,
+                                 uint64_t base = 0);
+
 /// Turns inttoptr(ptrtoint(alloca) + offset) into a getelementptr on the
 /// alloca, so LLVM can promote stack slots that are only reached that way
 /// (the C view's own stack). Where the alloca's address escapes elsewhere,
 /// LLVM still treats it as captured. Returns the number of rewrites.
 unsigned fixStackProvenance(llvm::Module &m);
+
+/// SiMBA is not reentrant: every caller (the mach pass, the LLVM-level
+/// route, the simplify_mba tool) holds this lock.
+std::mutex &simbaMutex();
 
 } // namespace kraftwerk::service
 

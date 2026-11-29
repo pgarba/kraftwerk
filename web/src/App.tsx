@@ -13,6 +13,7 @@ import { AgentPane } from './components/AgentPane';
 import { StringsPane, XrefsPane } from './components/SmallPanes';
 import { Dialogs } from './components/Dialogs';
 import { PatchPane } from './components/PatchPane';
+import { GraphPane } from './components/GraphPane';
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
@@ -23,12 +24,14 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   output: () => <OutputPane />,
   agent: () => <AgentPane />,
   patch: () => <PatchPane />,
+  graph: () => <GraphPane />,
 };
 
 const LAYOUT_KEY = 'kw.layout.v1';
 
 export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'disasm', title: 'IDA View · Disassembly', place: () => undefined },
+  { id: 'graph', title: 'Graph', place: () => ({ referencePanel: 'disasm', direction: 'within' }) },
   { id: 'functions', title: 'Functions', place: () => ({ referencePanel: 'disasm', direction: 'left' }) },
   { id: 'strings', title: 'Strings', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'output', title: 'Lifted', place: () => ({ referencePanel: 'disasm', direction: 'right' }) },
@@ -61,6 +64,7 @@ export function resetLayout() {
 function defaultLayout(a: DockviewApi) {
   a.clear();
   a.addPanel({ id: 'disasm', component: 'disasm', title: 'IDA View · Disassembly' });
+  a.addPanel({ id: 'graph', component: 'graph', title: 'Graph', position: { referencePanel: 'disasm', direction: 'within' } });
   a.addPanel({ id: 'functions', component: 'functions', title: 'Functions', position: { referencePanel: 'disasm', direction: 'left' }, initialWidth: 280 });
   a.addPanel({ id: 'strings', component: 'strings', title: 'Strings', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'output', component: 'output', title: 'Lifted', position: { referencePanel: 'disasm', direction: 'right' } });
@@ -113,6 +117,14 @@ export function App() {
       } else if (e.key === 'N' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'rename', addr: s.cursor } }); }
       else if (e.key === ';' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'comment', addr: s.cursor } }); }
       else if (e.key === 'x') { e.preventDefault(); openXrefs(); dock.current?.getPanel('xrefs')?.api.setActive(); }
+      else if (e.key === ' ') {
+        // Space switches between the listing and the graph, as in IDA.
+        e.preventDefault();
+        const d = dock.current;
+        const graphActive = d?.getPanel('graph')?.api.isActive;
+        if (!d?.getPanel('graph')) showPane('graph');
+        else d.getPanel(graphActive ? 'disasm' : 'graph')?.api.setActive();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -145,7 +157,7 @@ export function App() {
         {func && <span>{displayName(big(func.addr))}</span>}
         {cursor !== null && <span>{hex(cursor)}</span>}
         {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
-        <span title="Keys">F5 lift · g goto · n rename · ; comment · x xrefs · Esc back</span>
+        <span title="Keys">F5 lift · Space graph · g goto · n rename · ; comment · x xrefs · Esc back</span>
         <a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={resetLayout}>reset layout</a>
       </div>
       <Dialogs />

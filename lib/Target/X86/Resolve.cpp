@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Target/X86/Resolve.h"
+#include "kraftwerk/Conversion/Passes.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Support/BinaryImage.h"
@@ -664,7 +665,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       // A reachable stub of a branch decision: the proof no longer holds.
       if (info.stubs.count(*at)) {
         for (auto &[jcc, untaken] : info.untaken)
-          if (untaken == *at && opts.branchTaken.erase(jcc)) {
+          if (untaken == *at && !opts.branchProven.count(jcc) &&
+              opts.branchTaken.erase(jcc)) {
             // Never decided again: a revoked decision could otherwise come
             // back while the code that broke it is not lifted, and cycle.
             revokedBranches.insert(jcc);
@@ -693,6 +695,52 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           ++st.tables;
         else
           ++st.constantTargets;
+      }
+    }
+    // Opaque predicates: conditions that do not fold but are constant for
+    // all inputs. The prover sees a copy with mach ops expanded into arith;
+    // the copy keeps the block structure (no region simplification), so its
+    // blocks map to the original ones by position.
+    if (resolve.proveCondition) {
+      std::vector<std::pair<uint64_t, cf::CondBranchOp>> cands;
+      for (Block *blk : live)
+        if (auto br = dyn_cast<cf::CondBranchOp>(blk->getTerminator()))
+          if (auto at = addrOf(br->getLoc());
+              at && info.condBranches.count(*at) &&
+              !opts.branchTaken.count(*at) && !revokedBranches.count(*at) &&
+              !constantSuccessor(br) && br.getTrueDest() != br.getFalseDest())
+            cands.push_back({*at, br});
+      if (!cands.empty()) {
+        OwningOpRef<ModuleOp> copy = ModuleOp::create(UnknownLoc::get(ctx));
+        auto clone = cast<func::FuncOp>(fn->getOperation()->clone());
+        copy->push_back(clone);
+        RewritePatternSet pats(ctx);
+        populateMachExpandPatterns(pats);
+        GreedyRewriteConfig cfg;
+        cfg.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
+        (void)applyPatternsGreedily(clone, std::move(pats), cfg);
+        llvm::DenseMap<Block *, Block *> toClone;
+        for (auto [a, b] : llvm::zip(fn->getBody(), clone.getBody()))
+          toClone[&a] = &b;
+        for (auto &[at, br] : cands) {
+          Block *cb = toClone.lookup(br->getBlock());
+          auto cbr = cb ? dyn_cast<cf::CondBranchOp>(cb->getTerminator())
+                        : cf::CondBranchOp();
+          if (!cbr)
+            continue;
+          std::optional<bool> v = resolve.proveCondition(cbr.getCondition());
+          if (!v)
+            continue;
+          auto dst = info.blockAddrs.find(*v ? br.getTrueDest()
+                                             : br.getFalseDest());
+          if (dst == info.blockAddrs.end())
+            continue;
+          opts.branchTaken[at] = dst->second;
+          opts.branchProven.insert(at);
+          ++st.provenBranches;
+          ++st.foldedBranches;
+          changed = true;
+        }
       }
     }
     if (!changed)

@@ -1,0 +1,31 @@
+# REQUIRES: simba
+# MBAs beyond the fitted shapes: a linear one with three inputs and a
+# nonlinear one (SiMBA on LLVM cones, proven exact), and one over SSE lanes
+# (bitcasts pushed through bitwise ops, simplified per lane).
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/wide-mba.c -o %t
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba3","mba":true,"abi":"sysv"}' | FileCheck %s --check-prefix=THREE
+# THREE: define {{.*}}i64 @mba3(i64 %rdi, i64 %rsi, i64 %rdx)
+# THREE-NEXT: entry:
+# THREE-NEXT: add i64
+# THREE-NEXT: add i64
+# THREE-NEXT: ret i64
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba_mul","mba":true,"abi":"sysv"}' | FileCheck %s --check-prefix=MUL
+# MUL: define {{.*}}i64 @mba_mul(i64 %rdi, i64 %rsi)
+# MUL-NEXT: entry:
+# MUL-NEXT: %[[R:.*]] = mul i64 %rsi, %rdi
+# MUL-NEXT: ret i64 %[[R]]
+
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba_lanes","mba":true,"abi":"sysv"}' | FileCheck %s --check-prefix=LANES
+# LANES: define {{.*}}void @mba_lanes(
+# LANES-NOT: xor
+# LANES-NOT: and
+# LANES: add <4 x i32>
+# LANES-NOT: shl
+
+# Without MBA simplification all three stay obfuscated.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba3","mba":false,"abi":"sysv"}' | FileCheck %s --check-prefix=PLAIN
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba_mul","mba":false,"abi":"sysv"}' | FileCheck %s --check-prefix=PLAIN
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba_lanes","mba":false,"abi":"sysv"}' | FileCheck %s --check-prefix=PLAIN
+# PLAIN: {{xor|and}}

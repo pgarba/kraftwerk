@@ -11,6 +11,7 @@
 #include "mlir/Pass/Pass.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,11 @@ createSimplifyMBAPass(const SimplifyOptions &options = {},
                       SimplifyStats *stats = nullptr);
 
 void registerMBAPasses();
+
+/// Whether the i1 value `cond`, computed by arith ops (expand mach ops
+/// first), is the same for all inputs: evaluated on samples, then proven
+/// by Z3. Returns that value, or nullopt if not proven.
+std::optional<bool> proveConstantCondition(mlir::Value cond);
 
 } // namespace kraftwerk::mba
 

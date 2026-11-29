@@ -311,3 +311,15 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .patch-table tr.good .pstatus, .patch-table tr.good .pver { color: var(--ok); }
 .patch-table tr.bad .pstatus, .patch-table tr.bad .pver { color: var(--danger); }
 .patch-table tr.warn .pstatus { color: var(--warn); }
+
+/* Graph view */
+.graph-host { overflow: hidden; cursor: grab; background: var(--bg); }
+.graph-host:active { cursor: grabbing; }
+.gnode { background: var(--bg2); border: 1px solid var(--border); border-radius: 4px; padding: 4px 8px; height: 100%;
+         font-size: 12px; line-height: 16px; white-space: pre; overflow: hidden; cursor: default; box-shadow: 0 1px 4px rgba(0,0,0,0.25); }
+.gnode.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.gnode.dim { opacity: 0.45; }
+.gnode .ghead { color: var(--label); font-weight: 600; }
+.gnode .gline:hover { background: var(--cur); }
+.gnode .gline.cursor { background: var(--sel); }
+.gstub { color: var(--call); border-style: dashed; cursor: pointer; }

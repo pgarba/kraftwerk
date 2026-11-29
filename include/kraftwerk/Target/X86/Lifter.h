@@ -38,6 +38,10 @@ struct LiftOptions {
   /// stub block continuing at its address through mach.jump_indirect, so
   /// the lift stays exact even if the proof were wrong.
   std::map<uint64_t, uint64_t> branchTaken;
+  /// Decisions in branchTaken whose condition was proven constant for all
+  /// inputs (opaque predicates): the jcc becomes an unconditional branch to
+  /// the taken side instead of keeping the stub for the other side.
+  std::set<uint64_t> branchProven;
   /// Lift what cannot be translated as exact stand-ins instead of failing:
   /// undecodable bytes trap (#UD), and code that is unmapped or has no
   /// semantics becomes mach.jump_indirect to its address.

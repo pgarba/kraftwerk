@@ -298,6 +298,10 @@ struct Survey {
     kraftwerk::x86::ResolveOptions ro;
     if (auto c = kraftwerk::x86::parseConvention(surveyPromote))
       ro.stack.convention = *c;
+#ifdef KRAFTWERK_HAVE_SIMBA
+    if (mbaSimplify)
+      ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+#endif
     return ro;
   }
 
@@ -564,6 +568,10 @@ int main(int argc, char **argv) {
       kraftwerk::x86::ResolveStats st;
       kraftwerk::x86::ResolveOptions ro;
       ro.maxIterations = resolveIterations;
+#ifdef KRAFTWERK_HAVE_SIMBA
+      if (mbaSimplify)
+        ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+#endif
       std::string conv = !abi.empty() ? abi.getValue() : promoteStack.getValue();
       if (auto c = kraftwerk::x86::parseConvention(conv))
         ro.stack.convention = *c;
@@ -574,7 +582,8 @@ int main(int argc, char **argv) {
         errs() << name << ": " << st.iterations << " iterations, "
                << st.tables << " jump tables, " << st.constantTargets
                << " constant targets, " << st.foldedBranches
-               << " constant branches (" << st.revoked << " revoked), "
+               << " constant branches (" << st.provenBranches
+               << " proven opaque predicates, " << st.revoked << " revoked), "
                << st.unresolved << " unresolved jumps\n";
     } else if (failed(kraftwerk::x86::liftFunction(*module, *image, addr, name,
                                                  opts))) {

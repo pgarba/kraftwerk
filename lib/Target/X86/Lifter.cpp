@@ -248,10 +248,14 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
                              ? in.next()
                              : *in.directTarget();
         addLeader(taken->second, work);
-        leaders.insert(other);
-        skipped.insert(other);
-        if (opts.info)
-          opts.info->untaken[addr] = other;
+        // A proven branch (opaque predicate) has no other side at all; a
+        // folded one keeps a stub there in case the decision is revoked.
+        if (!opts.branchProven.count(addr)) {
+          leaders.insert(other);
+          skipped.insert(other);
+          if (opts.info)
+            opts.info->untaken[addr] = other;
+        }
         break;
       }
       if (auto t = in.directTarget())
@@ -417,6 +421,15 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       return success();
     }
     case Terminator::Branch: {
+      if (opts.branchProven.count(addr)) {
+        auto taken = opts.branchTaken.find(addr);
+        Block *dst = taken != opts.branchTaken.end() ? blockFor(taken->second)
+                                                      : nullptr;
+        if (!dst)
+          return error(addr, "proven branch target not discovered");
+        cf::BranchOp::create(b, loc, dst, args);
+        return success();
+      }
       auto target = constTarget(t.target);
       Block *dst = target ? blockFor(*target) : nullptr;
       Block *fall = blockFor(in.next());
