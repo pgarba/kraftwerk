@@ -28,7 +28,9 @@ class WinEnvironment {
 public:
   static constexpr uint64_t kPage = 0x1000;
   static constexpr uint64_t kTeb = 0x0000700000200000ull;
-  static constexpr uint64_t kPeb = kTeb + kPage;
+  // The TEB is 0x1838 bytes (TLS slots at +0x1480): two pages, then the PEB.
+  static constexpr uint64_t kPeb = kTeb + 2 * kPage;
+  static constexpr uint64_t kTebRegion = 3 * kPage; // TEB + PEB
   static constexpr uint64_t kThunkBase = 0x0000710000000000ull;
   static constexpr uint64_t kThunkSize = 0x100000;
   /// Return address of the entry point: reaching it means "returned".

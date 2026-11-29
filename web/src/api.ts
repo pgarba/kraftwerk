@@ -43,6 +43,9 @@ export interface NamingStatus {
   log?: { addr: Hex; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean }[];
 }
 export interface NamingOptions { onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number }
+export interface PatchFunction { addr: Hex; name: string; status: string; patched: boolean; wiped: boolean; trampoline: string; verification: string; verified: boolean }
+export interface PatchResult { ok: boolean; error: string; output: string; section: string; sectionSize: number; functions: PatchFunction[]; notes: string[]; seconds: number }
+export interface PatchRequest { functions: Hex[]; wipe: boolean; verify: boolean; gapKB: number }
 export interface RecentFile { path: string; name: string; format: string; opened: number; exists: boolean }
 export interface Xref { from: Hex; function: Hex; functionName: string; kind: string }
 export interface FunctionExtent { addr: Hex; end: Hex; name: string; instructions: Hex[] }
@@ -111,6 +114,15 @@ export const api = {
   nameAll: (o: NamingOptions) => req<{ ok: boolean }>('POST', '/api/agent/name-all', o),
   naming: () => req<NamingStatus>('GET', '/api/agent/name-all'),
   stopNaming: () => req<{ ok: boolean }>('DELETE', '/api/agent/name-all'),
+  patchBuild: (r: PatchRequest) => req<{ ok: boolean }>('POST', '/api/patch', r),
+  patchStatus: () => req<{ running: boolean; elapsed?: number; result?: PatchResult }>('GET', '/api/patch'),
+  patchCancel: () => req<{ ok: boolean }>('DELETE', '/api/patch'),
+  patchIR: async (r: PatchRequest) => {
+    const res = await fetch('/api/patch/ir', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r) });
+    const text = await res.text();
+    if (!res.ok) { let m = text; try { m = JSON.parse(text).error; } catch { /* raw */ } throw new Error(m); }
+    return text;
+  },
   agentStop: () => req<{ ok: boolean }>('POST', '/api/agent/stop', {}),
 };
 

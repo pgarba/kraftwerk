@@ -67,9 +67,9 @@ void WinEnvironment::stop(const std::string &why) {
 }
 
 Error WinEnvironment::setup() {
-  if (!map(kTeb, 2 * kPage))
+  if (!map(kTeb, kTebRegion))
     return createStringError("cannot map the TEB/PEB");
-  std::vector<uint8_t> zeros(2 * kPage, 0);
+  std::vector<uint8_t> zeros(kTebRegion, 0);
   uc_mem_write(uc, kTeb, zeros.data(), zeros.size());
   write64(kTeb + 0x30, kTeb);
   write64(kTeb + 0x60, kPeb);

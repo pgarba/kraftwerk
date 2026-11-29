@@ -12,6 +12,7 @@ import { OutputPane } from './components/OutputPane';
 import { AgentPane } from './components/AgentPane';
 import { StringsPane, XrefsPane } from './components/SmallPanes';
 import { Dialogs } from './components/Dialogs';
+import { PatchPane } from './components/PatchPane';
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
@@ -21,6 +22,7 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   xrefs: () => <XrefsPane />,
   output: () => <OutputPane />,
   agent: () => <AgentPane />,
+  patch: () => <PatchPane />,
 };
 
 const LAYOUT_KEY = 'kw.layout.v1';
@@ -33,6 +35,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'hex', title: 'Hex View', place: () => ({ referencePanel: 'disasm', direction: 'below' }) },
   { id: 'xrefs', title: 'Xrefs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
   { id: 'agent', title: 'Agent', place: () => ({ referencePanel: 'output', direction: 'below' }) },
+  { id: 'patch', title: 'Patch', place: () => ({ referencePanel: 'agent', direction: 'within' }) },
 ];
 
 let dockApi: DockviewApi | null = null;
@@ -64,6 +67,8 @@ function defaultLayout(a: DockviewApi) {
   a.addPanel({ id: 'hex', component: 'hex', title: 'Hex View', position: { referencePanel: 'disasm', direction: 'below' }, initialHeight: 240 });
   a.addPanel({ id: 'xrefs', component: 'xrefs', title: 'Xrefs', position: { referencePanel: 'hex', direction: 'within' } });
   a.addPanel({ id: 'agent', component: 'agent', title: 'Agent', position: { referencePanel: 'output', direction: 'below' }, initialHeight: 380 });
+  a.addPanel({ id: 'patch', component: 'patch', title: 'Patch', position: { referencePanel: 'agent', direction: 'within' } });
+  a.getPanel('agent')?.api.setActive();
   const w = a.width || window.innerWidth;
   a.getPanel('functions')?.group.api.setSize({ width: Math.round(w * 0.22) });
   a.getPanel('output')?.group.api.setSize({ width: Math.round(w * 0.36) });

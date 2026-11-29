@@ -303,3 +303,11 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .naming-bar > div { height: 100%; background: var(--accent); transition: width 0.3s; }
 .naming-log { max-height: 160px; overflow: auto; font-size: 11.5px; }
 .naming-log > div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.patch-result { padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
+.patch-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.patch-table td { padding: 2px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.patch-table .pname { color: var(--func); }
+.patch-table tr.good .pstatus, .patch-table tr.good .pver { color: var(--ok); }
+.patch-table tr.bad .pstatus, .patch-table tr.bad .pver { color: var(--danger); }
+.patch-table tr.warn .pstatus { color: var(--warn); }

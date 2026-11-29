@@ -1,4 +1,4 @@
-set(LLVM_LINK_COMPONENTS Core Support Passes AsmParser TransformUtils Target
+set(LLVM_LINK_COMPONENTS Core Support Passes AsmParser TransformUtils Target Object
   native nativecodegen)
 
 set(KRAFTWERK_SERVICE_MBA)
@@ -11,6 +11,7 @@ add_mlir_library(KraftwerkService
   Disassembler.cpp
   FunctionEmulator.cpp
   LiftPipeline.cpp
+  Patcher.cpp
   Session.cpp
   Tools.cpp
 

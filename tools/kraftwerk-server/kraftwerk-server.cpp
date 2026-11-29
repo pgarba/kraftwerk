@@ -12,6 +12,7 @@
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/Patcher.h"
 #include "kraftwerk/Service/Session.h"
 #include "kraftwerk/Service/Tools.h"
 
@@ -173,6 +174,7 @@ struct State {
   std::atomic<bool> agentCancel{false};
   std::shared_ptr<AnalysisProgress> analysis; // whole-binary analysis
   std::shared_ptr<struct NamingJob> naming;   // agent naming of all functions
+  std::shared_ptr<struct PatchJob> patch;      // recompiling into the binary
   x86::Convention analysisConv = x86::Convention::Win64;
 
   std::shared_ptr<Session> current() {
@@ -841,6 +843,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
       job->log.erase(job->log.begin());
   };
 
+  std::atomic<bool> useJsonMode{true};
   auto nameOne = [&](uint64_t a) {
     {
       std::lock_guard<std::mutex> g(job->mu);
@@ -921,9 +924,20 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     json::Array msgs{json::Object{{"role", "system"}, {"content", kNamingPrompt}},
                      json::Object{{"role", "user"}, {"content", user}}};
     std::string err;
-    auto reply = complete(cfg, msgs, err, /*jsonMode=*/true);
-    if (!reply && err.find("HTTP 4") != std::string::npos) // no json mode
+    // JSON mode where the server manages it; some fail on it (HTTP 4xx when
+    // unsupported, 502 structured_output_failed when the model's output
+    // cannot be forced into JSON). Then ask without it from now on: the
+    // reply parser finds the object in prose anyway.
+    std::optional<std::string> reply;
+    if (useJsonMode) {
+      reply = complete(cfg, msgs, err, /*jsonMode=*/true);
+      if (!reply && err.rfind("cannot reach", 0) != 0) {
+        useJsonMode = false;
+        reply = complete(cfg, msgs, err, false);
+      }
+    } else {
       reply = complete(cfg, msgs, err, false);
+    }
     if (!reply) {
       ++job->failed;
       logEntry(json::Object{{"addr", hex(a)}, {"error", err}});
@@ -1012,6 +1026,50 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     th.join();
   setPhase(job->cancel ? "stopped" : "done");
   job->running = false;
+}
+
+struct PatchJob {
+  std::atomic<bool> running{true}, cancel{false};
+  std::chrono::steady_clock::time_point started =
+      std::chrono::steady_clock::now();
+  PatchResult result;
+};
+
+PatchOptions patchOptions(const json::Object &body) {
+  PatchOptions po;
+  if (const json::Array *fs = body.getArray("functions"))
+    for (const json::Value &v : *fs)
+      if (auto str = v.getAsString())
+        if (auto a = parseAddr(*str))
+          po.functions.push_back(*a);
+  po.wipeOriginal = body.getBoolean("wipe").value_or(false);
+  po.verify = body.getBoolean("verify").value_or(true);
+  po.stackGapKB = unsigned(std::clamp<int64_t>(body.getInteger("gapKB").value_or(256), 16, 4096));
+  po.output = body.getString("output").value_or("").str();
+  return po;
+}
+
+json::Value patchResultJson(const PatchResult &r) {
+  json::Array fs, notes;
+  for (const PatchedFunction &f : r.functions)
+    fs.push_back(json::Object{{"addr", hex(f.addr)},
+                              {"name", f.name},
+                              {"status", f.status},
+                              {"patched", f.patched},
+                              {"wiped", f.wiped},
+                              {"trampoline", f.trampoline ? hex(f.trampoline) : std::string()},
+                              {"verification", f.verification},
+                              {"verified", f.verified}});
+  for (auto &n : r.notes)
+    notes.push_back(n);
+  return json::Object{{"ok", r.ok},
+                      {"error", r.error},
+                      {"output", r.output},
+                      {"section", r.sectionAddr ? hex(r.sectionAddr) : std::string()},
+                      {"sectionSize", int64_t(r.sectionSize)},
+                      {"functions", std::move(fs)},
+                      {"notes", std::move(notes)},
+                      {"seconds", r.seconds}};
 }
 
 //===----------------------------------------------------------------------===//
@@ -1509,6 +1567,70 @@ void addRoutes(httplib::Server &svr) {
     if (state.naming)
       state.naming->cancel = true;
     sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Post("/api/patch", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    PatchOptions po = patchOptions(*body);
+    if (po.functions.empty())
+      return sendError(res, "no functions selected");
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.patch && state.patch->running)
+      return sendError(res, "a patch build is already running", 409);
+    auto job = std::make_shared<PatchJob>();
+    state.patch = job;
+    std::thread([s, job, po] {
+      job->result = buildPatchedBinary(*s, po, &job->cancel);
+      job->running = false;
+    }).detach();
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/patch", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<PatchJob> j;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      j = state.patch;
+    }
+    if (!j)
+      return sendJson(res, json::Object{{"running", false}});
+    if (j->running)
+      return sendJson(res, json::Object{
+                               {"running", true},
+                               {"elapsed", std::chrono::duration<double>(
+                                               std::chrono::steady_clock::now() - j->started)
+                                               .count()}});
+    json::Object o{{"running", false}, {"result", patchResultJson(j->result)}};
+    sendJson(res, std::move(o));
+  });
+
+  svr.Delete("/api/patch", [](const httplib::Request &, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.patch)
+      state.patch->cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Post("/api/patch/ir", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    PatchOptions po = patchOptions(*body);
+    if (po.functions.empty())
+      return sendError(res, "no functions selected");
+    std::string err;
+    std::string ir = exportPatchIR(*s, po, err);
+    if (ir.empty())
+      return sendError(res, err);
+    res.set_header("Content-Disposition",
+                   "attachment; filename=\"" +
+                       llvm::sys::path::filename(s->path()).str() +
+                       ".kraftwerk.ll\"");
+    res.set_content(ir, "text/plain");
   });
 
   svr.Get("/api/agent/config", [](const httplib::Request &, httplib::Response &res) {

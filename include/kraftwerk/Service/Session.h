@@ -58,6 +58,8 @@ public:
   /// emulation replaces it.
   std::shared_ptr<const BinaryImage> image() const;
   std::optional<LoaderRun> loaderRun() const;
+  /// The image as loaded from the file (before any loader emulation).
+  const BinaryImage &originalImage() const { return original; }
   /// Runs the loader emulation on the original image and switches to the
   /// state it hands over (if it did, or `anyway`).
   llvm::Expected<LoaderRun> runLoader(const EmulateOptions &opts, bool anyway);

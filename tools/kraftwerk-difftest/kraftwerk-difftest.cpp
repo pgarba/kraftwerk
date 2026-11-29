@@ -436,8 +436,10 @@ public:
       return fail(toString(std::move(e)));
     // Reset the TEB/PEB with the image for every trial.
     for (uint64_t a : {WinEnvironment::kTeb}) {
-      Region r{a, 2 * kPage, std::vector<uint8_t>(2 * kPage)};
-      std::memcpy(r.initial.data(), reinterpret_cast<void *>(a), 2 * kPage);
+      Region r{a, WinEnvironment::kTebRegion,
+               std::vector<uint8_t>(WinEnvironment::kTebRegion)};
+      std::memcpy(r.initial.data(), reinterpret_cast<void *>(a),
+                  WinEnvironment::kTebRegion);
       regions.push_back(std::move(r));
     }
     windows = true;
