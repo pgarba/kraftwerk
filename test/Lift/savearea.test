@@ -1,0 +1,20 @@
+# Register save slots above an escaping local are promoted: the pushes of
+# rsi, rdi and rbx in `saved` sit above a buffer whose address is passed to
+# a call, but only ever hold the callee-saved entry values.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-stack-protector %S/../Inputs/savearea.c -o %t
+
+# Win64: rsi, rdi and rbx are %arg6, %arg7 and %arg3; none is stored, and
+# they come back unchanged.
+# RUN: kraftwerk-lift %t --func=saved --abi=win64 | FileCheck %s --check-prefix=WIN
+# WIN-LABEL: func.func @saved
+# WIN-NOT: mach.store %arg{{3|6|7}},
+# WIN: mach.store %arg1,
+# WIN-NOT: mach.store %arg{{3|6|7}},
+# WIN: return %{{[^,]+}}, %{{[^,]+}}, %{{[^,]+}}, %arg3, %{{[^,]+}}, %{{[^,]+}}, %arg6, %arg7,
+
+# Without a convention nothing is callee-saved: the pushes stay.
+# RUN: kraftwerk-lift %t --func=saved --promote-stack=none | FileCheck %s --check-prefix=NONE
+# NONE: mach.store %arg6,
+
+# RUN: kraftwerk-difftest %t --abi=win64 --bridge-calls --trials=50 --func=saved | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS saved

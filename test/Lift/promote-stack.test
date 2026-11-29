@@ -31,10 +31,11 @@
 # NOCONV: mach.load %{{.*}}#56
 
 # With SysV the callee returns with rsp + 8 and does not write the saved rbx
-# slot: pop rbx gives the entry rbx. The push stays, as the callee may read
-# it as a stack argument.
+# slot: pop rbx gives the entry rbx. The push goes too: a slot that only
+# ever holds a callee-saved entry value is a register save, never a stack
+# argument the callee reads.
 # RUN: kraftwerk-lift --hex="53 e8 02 00 00 00 5b c3 c3" --promote-stack=sysv | FileCheck %s --check-prefix=SYSV
-# SYSV: mach.store %arg3
+# SYSV-NOT: mach.store %arg3
 # SYSV: mach.call
 # SYSV-NOT: mach.load
 # SYSV: return %{{[0-9]+}}#0, %{{[0-9]+}}#1, %{{[0-9]+}}#2, %arg3,

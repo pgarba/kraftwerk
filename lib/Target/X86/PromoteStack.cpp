@@ -110,7 +110,8 @@ struct Slot {
   int64_t off;
   unsigned size;
   bool promote = true;
-  unsigned index = 0; // among promoted slots
+  bool saveOnly = true; // every store writes a callee-saved entry value
+  unsigned index = 0;   // among promoted slots
   int64_t end() const { return off + int64_t(size); }
 };
 
@@ -553,6 +554,7 @@ private:
     });
     if (!ok)
       return false;
+    markSaveSlots();
     // Slots must lie below the entry rsp (or in the Win64 home space) and
     // not partially overlap others. Slots are sorted by offset, so each one
     // only needs checking against the following slots that start before it
@@ -560,7 +562,8 @@ private:
     static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
     for (auto it = slots.begin(); it != slots.end(); ++it) {
       Slot &a = it->second;
-      if ((a.end() > 0 && !homeSlot(a)) || a.end() > escapeFloor) {
+      if ((a.end() > 0 && !homeSlot(a)) ||
+          (a.end() > escapeFloor && !saveSlot(a))) {
         if (debug && a.promote)
           llvm::errs() << "promote-slot " << fn.getSymName() << " rsp"
                        << a.off << "+" << a.size << ": "
@@ -601,6 +604,49 @@ private:
     return IntegerType::get(fn.getContext(), s.size * 8);
   }
 
+  /// Callee-saved GPRs of the convention (none without one).
+  bool calleeSaved(unsigned r) const {
+    switch (Reg(r)) {
+    case Reg::RBX: case Reg::RBP: case Reg::R12: case Reg::R13:
+    case Reg::R14: case Reg::R15:
+      return opts.convention != Convention::None;
+    case Reg::RSI: case Reg::RDI:
+      return opts.convention == Convention::Win64;
+    default:
+      return false;
+    }
+  }
+
+  /// A register save slot (push rbx, mov [rsp+8], rsi, ...): 8 bytes, and
+  /// every store to it writes the entry value of a callee-saved register.
+  /// Compiled code keeps such saves outside every object, and a callee
+  /// that wrote them through an escaped pointer would break the convention
+  /// itself, so they are not reachable through escaped addresses.
+  bool saveSlot(const Slot &s) const { return s.size == 8 && s.saveOnly; }
+
+  void markSaveSlots() {
+    DenseSet<std::pair<int64_t, unsigned>> stored;
+    fn.walk([&](mach::StoreOp st) {
+      Lat l = get(st.getAddr());
+      if (l.kind != Lat::SP)
+        return;
+      unsigned size = st.getValue().getType().getIntOrFloatBitWidth() / 8;
+      auto it = slots.find({l.off, size});
+      if (it == slots.end())
+        return;
+      stored.insert({l.off, size});
+      auto arg = dyn_cast<BlockArgument>(st.getValue());
+      bool save = arg && arg.getOwner() == &fn.getBody().front() &&
+                  arg.getArgNumber() < kNumGPRs &&
+                  calleeSaved(arg.getArgNumber());
+      if (!save)
+        it->second.saveOnly = false;
+    });
+    for (auto &[key, slot] : slots)
+      if (!stored.contains(key))
+        slot.saveOnly = false; // only read: not a save
+  }
+
   /// Win64: the 32 bytes above the return address are the callee's home
   /// space, scratch it owns (argument spills). They start out holding
   /// whatever the caller left there and are dead once the function returns.
@@ -628,7 +674,8 @@ private:
       int64_t home = opts.convention == Convention::Win64 ? 32 : 0;
       if (s.off < sp + 8 + home)
         return Seen::ReadsWrites;
-      return s.off < sp + argArea() ? Seen::Reads : Seen::No;
+      // A register save slot is never an outgoing stack argument.
+      return s.off < sp + argArea() && !saveSlot(s) ? Seen::Reads : Seen::No;
     }
     if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
       // Without a convention the target may read anything. With one it is
