@@ -22,6 +22,7 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(UNICORN REQUIRED IMPORTED_TARGET unicorn)
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 
 # SiMBA (MBA simplifier) as a library: the SiMBACore target of a SiMBA
 # checkout with the core-library branch, built as its own CMake project

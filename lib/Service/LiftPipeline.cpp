@@ -1,0 +1,1457 @@
+//===- LiftPipeline.cpp - Lift a function into all output views -----------===//
+
+#include "kraftwerk/Service/LiftPipeline.h"
+
+#include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Dialect/Mach/MachDialect.h"
+#include "kraftwerk/Dialect/Mach/MachOps.h"
+#include "kraftwerk/Target/X86/Lifter.h"
+#include "kraftwerk/Target/X86/MachineState.h"
+#include "kraftwerk/Target/X86/Passes.h"
+#include "kraftwerk/Target/X86/Resolve.h"
+#ifdef KRAFTWERK_HAVE_SIMBA
+#include "kraftwerk/MBA/MBA.h"
+#endif
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/Transforms/Passes.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Export.h"
+#include "mlir/Transforms/Passes.h"
+
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/AssemblyAnnotationWriter.h"
+#include "llvm/IR/DIBuilder.h"
+#include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/FormattedStream.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/Target/TargetOptions.h"
+#include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <set>
+
+using namespace kraftwerk;
+using namespace kraftwerk::service;
+using namespace mlir;
+
+namespace {
+
+constexpr const char *kTriple = "x86_64-unknown-linux-gnu";
+constexpr const char *kCpu = "x86-64-v3";
+
+std::optional<uint64_t> addrOfLoc(Location loc) {
+  if (auto nl = dyn_cast<NameLoc>(loc)) {
+    llvm::StringRef n = nl.getName().getValue();
+    uint64_t a;
+    if (n.consume_front("0x") && !n.getAsInteger(16, a))
+      return a;
+    return addrOfLoc(nl.getChildLoc());
+  }
+  if (auto fl = dyn_cast<FusedLoc>(loc)) {
+    for (Location l : fl.getLocations())
+      if (auto a = addrOfLoc(l))
+        return a;
+  }
+  return std::nullopt;
+}
+
+/// Parses the first "0x..." inside a printed location, e.g.
+/// loc("0x401000") or loc(fused["0x401000", "0x401004"]).
+std::optional<uint64_t> addrInLocText(llvm::StringRef s) {
+  size_t q = s.find("\"0x");
+  if (q == llvm::StringRef::npos)
+    return std::nullopt;
+  llvm::StringRef h = s.drop_front(q + 3);
+  h = h.take_while(llvm::isHexDigit);
+  uint64_t a;
+  if (h.getAsInteger(16, a))
+    return std::nullopt;
+  return a;
+}
+
+/// Removes every ` loc(...)` from a line printed with debug info; returns
+/// the address in the last one (the op's own location).
+std::string stripLocs(
+    llvm::StringRef line, uint64_t &addr,
+    const std::function<std::optional<uint64_t>(llvm::StringRef)> &resolve) {
+  std::string out;
+  addr = 0;
+  size_t i = 0;
+  while (i < line.size()) {
+    size_t p = line.find("loc(", i);
+    if (p == llvm::StringRef::npos) {
+      out += line.substr(i).str();
+      break;
+    }
+    // Only a location if preceded by a space or '(' (block args).
+    if (p > 0 && line[p - 1] != ' ' && line[p - 1] != '(') {
+      out += line.substr(i, p + 4 - i).str();
+      i = p + 4;
+      continue;
+    }
+    size_t j = p + 4;
+    int depth = 1;
+    bool inStr = false;
+    for (; j < line.size() && depth; ++j) {
+      char c = line[j];
+      if (inStr) {
+        if (c == '\\')
+          ++j;
+        else if (c == '"')
+          inStr = false;
+      } else if (c == '"') {
+        inStr = true;
+      } else if (c == '(' || c == '[') {
+        ++depth;
+      } else if (c == ')' || c == ']') {
+        --depth;
+      }
+    }
+    size_t start = p;
+    if (start > i && line[start - 1] == ' ')
+      --start;
+    out += line.substr(i, start - i).str();
+    if (auto a = resolve(line.substr(p, j - p)))
+      addr = *a;
+    i = j;
+  }
+  return out;
+}
+
+TextView printMach(ModuleOp module) {
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  OpPrintingFlags flags;
+  flags.enableDebugInfo(/*enable=*/true, /*prettyForm=*/false);
+  module->print(os, flags);
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(text).split(lines, '\n');
+  // Location aliases (#loc12 = loc("0x401000"), #loc5 = loc(fused[#loc3,
+  // #loc4])) are printed after the module.
+  llvm::StringMap<std::string> aliases;
+  for (llvm::StringRef l : lines)
+    if (l.starts_with("#loc")) {
+      auto [name, def] = l.split(" = ");
+      aliases[name.trim()] = def.str();
+    }
+  std::function<std::optional<uint64_t>(llvm::StringRef, int)> resolve =
+      [&](llvm::StringRef t, int depth) -> std::optional<uint64_t> {
+    if (auto a = addrInLocText(t))
+      return a;
+    if (depth > 16)
+      return std::nullopt;
+    size_t p = t.find("#loc");
+    while (p != llvm::StringRef::npos) {
+      size_t e = p + 4;
+      while (e < t.size() && (std::isalnum((unsigned char)t[e]) || t[e] == '_'))
+        ++e;
+      auto it = aliases.find(t.slice(p, e));
+      if (it != aliases.end())
+        if (auto a = resolve(it->second, depth + 1))
+          return a;
+      p = t.find("#loc", e);
+    }
+    return std::nullopt;
+  };
+  auto resolveTop = [&](llvm::StringRef t) { return resolve(t, 0); };
+  TextView view;
+  for (llvm::StringRef l : lines) {
+    if (l.starts_with("#loc"))
+      continue;
+    uint64_t a = 0;
+    std::string s = stripLocs(l, a, resolveTop);
+    // Region-closing lines carry the location of their op; not useful.
+    if (llvm::StringRef(s).trim().starts_with("}"))
+      a = 0;
+    view.text += s;
+    view.text += '\n';
+    view.lineAddrs.push_back(a);
+  }
+  while (!view.lineAddrs.empty() && llvm::StringRef(view.text).ends_with("\n\n")) {
+    view.text.pop_back();
+    view.lineAddrs.pop_back();
+  }
+  return view;
+}
+
+std::string shapeOf(Value v, int depth) {
+  if (!v)
+    return "?";
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return "block-arg";
+  if (matchPattern(v, m_Constant()))
+    return "const";
+  std::string s = def->getName().getStringRef().str();
+  if (depth <= 0 || def->getNumOperands() == 0)
+    return s;
+  s += "(";
+  for (unsigned i = 0; i < def->getNumOperands() && i < 3; ++i) {
+    if (i)
+      s += ", ";
+    s += shapeOf(def->getOperand(i), depth - 1);
+  }
+  if (def->getNumOperands() > 3)
+    s += ", ...";
+  return s + ")";
+}
+
+//===--- LLVM side -----------------------------------------------------------===//
+
+std::unique_ptr<llvm::TargetMachine> makeTargetMachine() {
+  llvm::Triple triple(kTriple);
+  std::string err;
+  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, err);
+  if (!target)
+    return nullptr;
+  llvm::TargetOptions to;
+  to.MCOptions.OutputAsmVariant = 1; // Intel syntax
+  std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
+      triple, kCpu, "", to, llvm::Reloc::PIC_, std::nullopt,
+      llvm::CodeGenOptLevel::Default));
+  return tm;
+}
+
+void optimizeModule(llvm::Module &m, llvm::TargetMachine &tm, unsigned level) {
+  if (level == 0)
+    return;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+  llvm::PassBuilder pb(&tm);
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(cgam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, cgam, mam);
+  llvm::OptimizationLevel ol = level == 1   ? llvm::OptimizationLevel::O1
+                               : level == 2 ? llvm::OptimizationLevel::O2
+                                            : llvm::OptimizationLevel::O3;
+  llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(ol);
+  mpm.run(m, mam);
+}
+
+/// Appends \x01ADDR to instructions with a debug line, so the printed text
+/// can be split into lines and addresses afterwards.
+class LineMarker : public llvm::AssemblyAnnotationWriter {
+public:
+  LineMarker(const llvm::DenseMap<const llvm::Instruction *, uint64_t> &m)
+      : map(m) {}
+  void printInfoComment(const llvm::Value &v,
+                        llvm::formatted_raw_ostream &os) override {
+    auto *i = llvm::dyn_cast<llvm::Instruction>(&v);
+    if (!i)
+      return;
+    auto it = map.find(i);
+    if (it != map.end())
+      os << '\x01' << llvm::utohexstr(it->second);
+  }
+
+private:
+  const llvm::DenseMap<const llvm::Instruction *, uint64_t> &map;
+};
+
+/// Prints `m` without debug info; lines carry the address the debug line
+/// encoded (line = addr - base + 1). Strips the debug info from `m`.
+TextView printLLVM(llvm::Module &m, uint64_t base) {
+  llvm::DenseMap<const llvm::Instruction *, uint64_t> map;
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (const llvm::DebugLoc &dl = i.getDebugLoc())
+        if (dl.getLine())
+          map[&i] = base + dl.getLine() - 1;
+  llvm::StripDebugInfo(m);
+  // Debug metadata nodes and flags left behind make noise.
+  if (auto *flags = m.getModuleFlagsMetadata())
+    flags->eraseFromParent();
+  std::string text;
+  llvm::raw_string_ostream os(text);
+  LineMarker marker(map);
+  m.print(os, &marker);
+  TextView view;
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(text).split(lines, '\n');
+  for (llvm::StringRef l : lines) {
+    uint64_t a = 0;
+    size_t p = l.find('\x01');
+    std::string s;
+    if (p != llvm::StringRef::npos) {
+      l.substr(p + 1).getAsInteger(16, a);
+      s = l.substr(0, p).rtrim().str();
+    } else {
+      s = l.str();
+    }
+    view.text += s;
+    view.text += '\n';
+    view.lineAddrs.push_back(a);
+  }
+  return view;
+}
+
+/// Assembly with .loc lines turned into addresses; debug sections, CFI and
+/// temporary labels removed.
+TextView assemble(llvm::Module &m, llvm::TargetMachine &tm, uint64_t base,
+                  std::string &error) {
+  llvm::SmallString<0> buf;
+  llvm::raw_svector_ostream os(buf);
+  llvm::legacy::PassManager pm;
+  if (tm.addPassesToEmitFile(pm, os, nullptr,
+                             llvm::CodeGenFileType::AssemblyFile)) {
+    error = "the target cannot emit assembly";
+    return {};
+  }
+  pm.run(m);
+  TextView view;
+  llvm::SmallVector<llvm::StringRef> lines;
+  llvm::StringRef(buf).split(lines, '\n');
+  uint64_t cur = 0;
+  bool inDebug = false;
+  for (llvm::StringRef l : lines) {
+    llvm::StringRef t = l.trim();
+    if (t.starts_with(".section")) {
+      inDebug = t.contains(".debug_");
+      if (inDebug || t.contains(".note.GNU-stack"))
+        continue;
+    }
+    if (inDebug)
+      continue;
+    if (t.starts_with(".loc")) {
+      llvm::SmallVector<llvm::StringRef> f;
+      t.split(f, ' ', -1, false);
+      // .loc FILE LINE COL ...  (tabs or spaces)
+      llvm::SmallVector<llvm::StringRef> parts;
+      for (llvm::StringRef x : f) {
+        llvm::SmallVector<llvm::StringRef> sub;
+        x.split(sub, '\t', -1, false);
+        parts.append(sub.begin(), sub.end());
+      }
+      uint64_t line = 0;
+      if (parts.size() >= 3 && !parts[2].getAsInteger(10, line) && line)
+        cur = base + line - 1;
+      else
+        cur = 0;
+      continue;
+    }
+    if (t.starts_with(".file") || t.starts_with(".cfi_") ||
+        t.starts_with("#DEBUG_VALUE") || t.starts_with(".ident") ||
+        t.starts_with(".addrsig") ||
+        (t.starts_with(".Ltmp") && t.ends_with(":")) ||
+        (t.starts_with(".Lfunc_begin") && t.ends_with(":")))
+      continue;
+    bool isInsn = !t.empty() && !t.starts_with(".") && !t.ends_with(":") &&
+                  !t.starts_with("#");
+    view.text += l.str();
+    view.text += '\n';
+    view.lineAddrs.push_back(isInsn ? cur : 0);
+  }
+  return view;
+}
+
+void prepareModule(llvm::Module &m, llvm::TargetMachine &tm) {
+  m.setTargetTriple(llvm::Triple(kTriple));
+  m.setDataLayout(tm.createDataLayout());
+}
+
+/// NameLoc("0xADDR") -> FileLineColLoc("lifted", ADDR - base + 1, 0), so
+/// the LLVM translation turns addresses into debug lines.
+void addressesToLines(ModuleOp module, uint64_t base) {
+  MLIRContext *ctx = module.getContext();
+  auto file = StringAttr::get(ctx, "lifted");
+  module.walk([&](Operation *op) {
+    if (auto a = addrOfLoc(op->getLoc()); a && *a >= base &&
+                                          *a - base < 0xFFFFFFF0ull)
+      op->setLoc(FileLineColLoc::get(file, unsigned(*a - base + 1), 0));
+    else if (!isa<ModuleOp>(op))
+      op->setLoc(FileLineColLoc::get(file, 0, 0));
+  });
+  module->setLoc(FileLineColLoc::get(file, 0, 0));
+}
+
+//===--- C signature -----------------------------------------------------===//
+
+struct CSignature {
+  std::vector<unsigned> params; // state indices, in parameter order
+  bool returnsRax = false;
+  /// Inputs the wrapper provides itself instead of taking them as
+  /// parameters: a stack of its own (rsp), the segment bases from external
+  /// globals (per-thread values in C terms).
+  bool ownStack = false, fsGlobal = false, gsGlobal = false;
+  /// For callers (CallSummary).
+  unsigned intCount = 0, fpCount = 0, stackArgs = 0;
+  bool complete = true;
+  std::string reason;
+  /// Callees seen: target address (or import slot) -> how it was treated.
+  std::map<uint64_t, std::string> callees;
+};
+
+std::string stateValueName(unsigned i) {
+  using namespace x86;
+  if (i < kNumGPRs)
+    return regName(Reg(i));
+  if (i < kXmmIdx0)
+    return flagName(i - kFlagIdx0);
+  if (i < kSegIdx0)
+    return "xmm" + std::to_string(i - kXmmIdx0);
+  if (i < kYmmhIdx0)
+    return segName(i - kSegIdx0);
+  if (i < kMemIdx)
+    return "ymmh" + std::to_string(i - kYmmhIdx0);
+  return "mem";
+}
+
+void argRegs(x86::Convention conv, std::vector<unsigned> &intArgs,
+             std::vector<unsigned> &fpArgs) {
+  using namespace x86;
+  intArgs.clear();
+  fpArgs.clear();
+  if (conv == Convention::Win64) {
+    intArgs = {unsigned(Reg::RCX), unsigned(Reg::RDX), unsigned(Reg::R8),
+               unsigned(Reg::R9)};
+    for (unsigned i = 0; i < 4; ++i)
+      fpArgs.push_back(kXmmIdx0 + i);
+  } else {
+    intArgs = {unsigned(Reg::RDI), unsigned(Reg::RSI), unsigned(Reg::RDX),
+               unsigned(Reg::RCX), unsigned(Reg::R8),  unsigned(Reg::R9)};
+    for (unsigned i = 0; i < 8; ++i)
+      fpArgs.push_back(kXmmIdx0 + i);
+  }
+}
+
+/// `base + c` with base == `v0`: c, else nullopt.
+std::optional<int64_t> offsetFrom(Value addr, Value v0) {
+  if (addr == v0)
+    return 0;
+  auto add = addr.getDefiningOp<arith::AddIOp>();
+  if (!add)
+    return std::nullopt;
+  Value base = add.getLhs(), off = add.getRhs();
+  if (base != v0)
+    std::swap(base, off);
+  APInt c;
+  if (base == v0 && matchPattern(off, m_ConstantInt(&c)))
+    return c.getSExtValue();
+  return std::nullopt;
+}
+
+/// Which inputs the simplified function really reads (beyond passing them
+/// through to the same return slot) and whether some return sets rax.
+/// `callees` gives the argument counts of called functions.
+std::optional<CSignature> computeCSignature(func::FuncOp fn,
+                                            x86::Convention conv,
+                                            const BinaryImage &image,
+                                            const SummaryLookup &callees) {
+  using namespace x86;
+  if (fn.getBody().empty() || fn.front().getNumArguments() != kNumStateValues)
+    return std::nullopt;
+  Block &entry = fn.front();
+  CSignature sig;
+  ConventionInfo ci = conventionInfo(conv);
+  std::vector<unsigned> intArgs, fpArgs;
+  argRegs(conv, intArgs, fpArgs);
+  Value entryRsp = entry.getArgument(unsigned(Reg::RSP));
+  const auto &starts = image.functions();
+  auto isStart = [&](uint64_t a) {
+    return std::binary_search(starts.begin(), starts.end(), a);
+  };
+  auto incomplete = [&](const std::string &why) {
+    if (sig.complete) {
+      sig.complete = false;
+      sig.reason = why;
+    }
+  };
+
+  // The summary of a call or tail-call target, if known and trustworthy.
+  // Records how the target was treated for the diagnostics.
+  auto calleeSummary = [&](Value target,
+                           StringAttr importAttr) -> std::optional<CallSummary> {
+    std::optional<CallSummary> s;
+    uint64_t key = 0;
+    std::string label;
+    IntegerAttr k;
+    if (importAttr) {
+      label = importAttr.getValue().str();
+      s = importSummary(label, conv);
+    } else if (matchPattern(target, m_Constant(&k))) {
+      key = k.getValue().getZExtValue();
+      if (callees)
+        s = callees(key);
+    } else if (auto ld = target.getDefiningOp<mach::LoadOp>();
+               ld && matchPattern(ld.getAddr(), m_Constant(&k))) {
+      key = k.getValue().getZExtValue();
+      if (auto imp = image.importAt(key)) {
+        label = *imp;
+        s = importSummary(*imp, conv);
+      }
+    }
+    if (s && !s->complete)
+      s.reset();
+    if (key || !label.empty()) {
+      std::string how = s ? s->prototype(conv) + " (" + s->source + ")"
+                          : std::string("unknown: all argument registers");
+      sig.callees[key] = (label.empty() ? "" : label + ": ") + how;
+    }
+    return s;
+  };
+
+  // Tail calls (jump_indirect to a known function or an import) return
+  // what the callee returns.
+  auto tailTarget = [&](mach::JumpIndirectOp j, std::optional<CallSummary> &s) {
+    Block *pred = j->getBlock()->getSinglePredecessor();
+    if (pred && isa<cf::SwitchOp>(pred->getTerminator()))
+      return std::string("switch-default");
+    if (auto imp = j->getAttrOfType<StringAttr>("kraftwerk.import")) {
+      s = calleeSummary(j.getTarget(), imp);
+      return std::string("tail");
+    }
+    IntegerAttr k;
+    if (matchPattern(j.getTarget(), m_Constant(&k))) {
+      uint64_t t = k.getValue().getZExtValue();
+      if (isStart(t)) {
+        s = calleeSummary(j.getTarget(), nullptr);
+        return std::string("tail");
+      }
+      return llvm::formatv("stub at {0:x}", t).str();
+    }
+    return std::string("unresolved jump");
+  };
+
+  // 1. Does some path return rax?
+  fn.walk([&](Operation *op) {
+    if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+      if (ret.getNumOperands() != kNumStateValues)
+        return;
+      Value rax = ret.getOperand(unsigned(Reg::RAX));
+      if (rax == entry.getArgument(unsigned(Reg::RAX)) ||
+          rax.getDefiningOp<mach::UndefOp>())
+        return;
+      sig.returnsRax = true;
+    } else if (auto j = dyn_cast<mach::JumpIndirectOp>(op)) {
+      std::optional<CallSummary> s;
+      std::string kind = tailTarget(j, s);
+      if (kind == "switch-default")
+        return;
+      if (kind == "tail") {
+        // Unknown tail callee: assume it returns something.
+        if (!s || s->returnsRax)
+          sig.returnsRax = true;
+        if (!s)
+          incomplete("tail call to an unknown function");
+      } else {
+        sig.returnsRax = true;
+        incomplete(kind);
+      }
+    }
+  });
+
+  // 2. Inputs the kept outputs depend on: a backward slice from rax (if
+  // returned), the returned memory (stores), branch conditions and ops with
+  // side effects. Other returned registers are dropped by the wrapper, so
+  // what only feeds them (rsp + 8 in the epilogue) is not an input.
+  int64_t firstArgSlot = conv == Convention::Win64 ? 40 : 8;
+  std::set<int64_t> homeLoads; // home-space slots read back (va_start)
+  unsigned stackSlots = 0;
+  fn.walk([&](mach::LoadOp ld) {
+    auto off = offsetFrom(ld.getAddr(), entryRsp);
+    if (!off)
+      return;
+    if (*off >= firstArgSlot)
+      stackSlots = std::max<unsigned>(stackSlots,
+                                      unsigned((*off - firstArgSlot) / 8 + 1));
+    else if (*off >= 8)
+      homeLoads.insert(*off & ~7);
+  });
+  // Win64: spills into the caller's home space ([entry rsp + 8, + 40)) are
+  // invisible to the caller unless the function reads them back.
+  auto isPrivateSpill = [&](Value addr) {
+    if (conv != Convention::Win64)
+      return false;
+    auto off = offsetFrom(addr, entryRsp);
+    return off && *off >= 8 && *off < 40 && !homeLoads.count(*off & ~7);
+  };
+
+  // Narrow writes (al, ax) on the way to a returned rax: the upper bits are
+  // leftover register contents a C caller of a bool/char/short function
+  // never reads, so what they come from is not an input.
+  llvm::DenseSet<Operation *> narrowRaxWrites;
+  if (sig.returnsRax) {
+    llvm::DenseSet<Value> chainSeen;
+    llvm::SmallVector<Value> chain;
+    fn.walk([&](func::ReturnOp ret) {
+      if (ret.getNumOperands() == kNumStateValues)
+        chain.push_back(ret.getOperand(unsigned(Reg::RAX)));
+    });
+    while (!chain.empty()) {
+      Value v = chain.pop_back_val();
+      if (!chainSeen.insert(v).second)
+        continue;
+      if (auto ins = v.getDefiningOp<mach::InsertOp>()) {
+        if (ins.getOffset() == 0 &&
+            ins.getValue().getType().getIntOrFloatBitWidth() <= 16)
+          narrowRaxWrites.insert(ins);
+        continue;
+      }
+      if (auto arg = dyn_cast<BlockArgument>(v); arg && arg.getOwner() != &entry)
+        for (auto it = arg.getOwner()->pred_begin();
+             it != arg.getOwner()->pred_end(); ++it)
+          if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+            if (Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                               [arg.getArgNumber()])
+              chain.push_back(in);
+    }
+  }
+
+  llvm::BitVector used(kNumStateValues);
+  llvm::DenseSet<Value> seen;
+  llvm::SmallVector<Value> work;
+  auto push = [&](Value v) {
+    if (v && seen.insert(v).second)
+      work.push_back(v);
+  };
+  // What a call reads: with a summary its arguments, else every argument
+  // register (callee-saved registers only pass through; PruneState
+  // forwards them). Always rsp, the segment bases and memory.
+  auto pushCallInputs = [&](Value target, ValueRange state,
+                            const std::optional<CallSummary> &s) {
+    push(target);
+    if (s) {
+      for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
+        push(state[intArgs[j]]);
+      for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
+        push(state[fpArgs[j]]);
+    } else {
+      for (unsigned i = 0; i < kNumStateValues; ++i)
+        if (ci.arguments.test(i))
+          push(state[i]);
+    }
+    for (unsigned i : {unsigned(Reg::RSP), kSegIdx0, kSegIdx0 + 1, kMemIdx})
+      push(state[i]);
+  };
+  llvm::DenseMap<Operation *, std::optional<CallSummary>> callSummaries;
+  auto summaryOfCall = [&](mach::CallOp call) -> std::optional<CallSummary> & {
+    auto it = callSummaries.find(call);
+    if (it == callSummaries.end())
+      it = callSummaries.try_emplace(call, calleeSummary(call.getTarget(), nullptr))
+               .first;
+    return it->second;
+  };
+  fn.walk([&](Operation *op) {
+    if (auto ret = dyn_cast<func::ReturnOp>(op)) {
+      if (ret.getNumOperands() == kNumStateValues) {
+        push(ret.getOperand(kMemIdx));
+        if (sig.returnsRax)
+          push(ret.getOperand(unsigned(Reg::RAX)));
+      } else {
+        for (Value v : ret.getOperands())
+          push(v);
+      }
+      return;
+    }
+    if (auto j = dyn_cast<mach::JumpIndirectOp>(op);
+        j && j.getState().size() == kNumStateValues) {
+      std::optional<CallSummary> s;
+      std::string kind = tailTarget(j, s);
+      if (kind == "switch-default")
+        return; // out-of-table targets of a resolved switch
+      if (kind == "tail") {
+        pushCallInputs(j.getTarget(), j.getState(), s);
+        return;
+      }
+      for (Value v : op->getOperands())
+        push(v);
+      return;
+    }
+    if (auto br = dyn_cast<BranchOpInterface>(op)) {
+      llvm::DenseSet<unsigned> forwarded;
+      for (unsigned i = 0; i < op->getNumSuccessors(); ++i) {
+        OperandRange r = br.getSuccessorOperands(i).getForwardedOperands();
+        for (unsigned k = 0; k < r.size(); ++k)
+          forwarded.insert(r.getBeginOperandIndex() + k);
+      }
+      for (OpOperand &o : op->getOpOperands())
+        if (!forwarded.count(o.getOperandNumber()))
+          push(o.get());
+      return;
+    }
+    if (auto call = dyn_cast<mach::CallOp>(op);
+        call && call.getArgs().size() == kNumStateValues) {
+      pushCallInputs(call.getTarget(), call.getArgs(), summaryOfCall(call));
+      return;
+    }
+    if (op->hasTrait<OpTrait::IsTerminator>() || !isMemoryEffectFree(op))
+      for (Value v : op->getOperands())
+        push(v);
+  });
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      Block *b = arg.getOwner();
+      if (b == &entry) {
+        used.set(arg.getArgNumber());
+        continue;
+      }
+      for (auto it = b->pred_begin(); it != b->pred_end(); ++it)
+        if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+          push(br.getSuccessorOperands(it.getSuccessorIndex())
+                   [arg.getArgNumber()]);
+      continue;
+    }
+    if (Operation *d = v.getDefiningOp()) {
+      if (auto st = dyn_cast<mach::StoreOp>(d);
+          st && isPrivateSpill(st.getAddr())) {
+        push(st.getMem());
+        continue;
+      }
+      // Saving the incoming value of a callee-saved register (push rbx in
+      // a prologue) is not a use: under the convention that value means
+      // nothing to the function except that it is restored.
+      if (auto st = dyn_cast<mach::StoreOp>(d)) {
+        auto arg = dyn_cast<BlockArgument>(st.getValue());
+        if (arg && arg.getOwner() == &entry &&
+            ci.calleeSaved.test(arg.getArgNumber()) &&
+            arg.getArgNumber() != unsigned(Reg::RSP) &&
+            arg.getArgNumber() != kMemIdx) {
+          push(st.getMem());
+          push(st.getAddr());
+          continue;
+        }
+      }
+      if (auto call = dyn_cast<mach::CallOp>(d);
+          call && call.getArgs().size() == kNumStateValues) {
+        pushCallInputs(call.getTarget(), call.getArgs(), summaryOfCall(call));
+        continue;
+      }
+      // `setz al` / `mov al, 1` into the incoming rax: the upper bits are
+      // the caller's own garbage; a C caller of a bool/char function reads
+      // only the low part, so this is not a use of the incoming rax.
+      if (auto ins = dyn_cast<mach::InsertOp>(d);
+          ins && (narrowRaxWrites.count(d) ||
+                  (ins.getOffset() == 0 &&
+                   ins.getDest() == entry.getArgument(unsigned(Reg::RAX))))) {
+        push(ins.getValue());
+        continue;
+      }
+      for (Value o : d->getOperands())
+        push(o);
+    }
+  }
+
+  // 3. Parameters: argument registers in convention order, up to the last
+  // one used, so positions match a C prototype.
+  llvm::BitVector taken(kNumStateValues);
+  auto addPrefix = [&](const std::vector<unsigned> &regs) {
+    int last = -1;
+    for (unsigned j = 0; j < regs.size(); ++j)
+      if (used.test(regs[j]))
+        last = int(j);
+    for (int j = 0; j <= last; ++j) {
+      sig.params.push_back(regs[j]);
+      taken.set(regs[j]);
+    }
+    return unsigned(last + 1);
+  };
+  sig.intCount = addPrefix(intArgs);
+  sig.fpCount = addPrefix(fpArgs);
+  sig.stackArgs = stackSlots;
+  unsigned rsp = unsigned(Reg::RSP);
+  sig.ownStack = used.test(rsp) && stackSlots == 0;
+  sig.fsGlobal = used.test(kSegIdx0);
+  sig.gsGlobal = used.test(kSegIdx0 + 1);
+  // Anything else the code reads stays a parameter (rsp when there are
+  // stack arguments, callee-saved registers it uses as inputs): replacing
+  // a real input by poison would change the meaning. For callers such a
+  // function is not described by an argument count.
+  for (unsigned i = 0; i < kNumStateValues; ++i)
+    if (used.test(i) && !taken.test(i) && i != kMemIdx &&
+        !(i == rsp && sig.ownStack) && !(i == kSegIdx0 && sig.fsGlobal) &&
+        !(i == kSegIdx0 + 1 && sig.gsGlobal)) {
+      sig.params.push_back(i);
+      if (i != rsp)
+        incomplete("reads " + stateValueName(i) + " on entry");
+    }
+  return sig;
+}
+
+/// Renames the lifted function to NAME.state (internal, always inlined)
+/// and adds `NAME` with the C signature calling it.
+bool addCWrapper(llvm::Module &m, const std::string &name,
+                 const CSignature &sig, uint64_t base, uint64_t entryAddr,
+                 std::string &error) {
+  llvm::Function *st = m.getFunction(name);
+  if (!st || st->arg_size() != x86::kNumStateValues) {
+    error = "unexpected signature of the lifted function";
+    return false;
+  }
+  st->setName(name + ".state");
+  st->setLinkage(llvm::GlobalValue::InternalLinkage);
+  st->addFnAttr(llvm::Attribute::AlwaysInline);
+  llvm::LLVMContext &ctx = m.getContext();
+  std::vector<llvm::Type *> types;
+  for (unsigned i : sig.params)
+    types.push_back(st->getFunctionType()->getParamType(i));
+  llvm::Type *ret = sig.returnsRax ? llvm::Type::getInt64Ty(ctx)
+                                   : llvm::Type::getVoidTy(ctx);
+  auto *w = llvm::Function::Create(llvm::FunctionType::get(ret, types, false),
+                                   llvm::GlobalValue::ExternalLinkage, name, m);
+  for (unsigned j = 0; j < sig.params.size(); ++j)
+    w->getArg(j)->setName(stateValueName(sig.params[j]));
+  llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", w));
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
+  llvm::Value *ownRsp = nullptr;
+  if (sig.ownStack) {
+    // 64 KB of stack; rsp points at the return-address slot with 64 bytes
+    // (home space, alignment) above it, 8 mod 16 as after a call.
+    constexpr uint64_t kStack = 0x10000;
+    auto *frame = b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), kStack),
+                                 nullptr, "stack");
+    frame->setAlignment(llvm::Align(16));
+    ownRsp = b.CreateAdd(b.CreatePtrToInt(frame, i64),
+                         b.getInt64(kStack - 64 - 8), "rsp");
+  }
+  auto segGlobal = [&](const char *gname) -> llvm::Value * {
+    llvm::GlobalVariable *g = m.getGlobalVariable(gname);
+    if (!g)
+      g = new llvm::GlobalVariable(m, i64, /*isConstant=*/false,
+                                   llvm::GlobalValue::ExternalLinkage,
+                                   nullptr, gname);
+    return b.CreateLoad(i64, g, llvm::StringRef(gname).drop_front(12));
+  };
+  std::vector<llvm::Value *> args;
+  for (unsigned i = 0; i < x86::kNumStateValues; ++i) {
+    llvm::Type *t = st->getFunctionType()->getParamType(i);
+    auto it = std::find(sig.params.begin(), sig.params.end(), i);
+    if (it != sig.params.end())
+      args.push_back(w->getArg(unsigned(it - sig.params.begin())));
+    else if (i == unsigned(x86::Reg::RSP) && ownRsp)
+      args.push_back(ownRsp);
+    else if (i == x86::kSegIdx0 && sig.fsGlobal)
+      args.push_back(segGlobal("__kraftwerk_fsbase"));
+    else if (i == x86::kSegIdx0 + 1 && sig.gsGlobal)
+      args.push_back(segGlobal("__kraftwerk_gsbase"));
+    else if (i == x86::kMemIdx)
+      args.push_back(llvm::Constant::getNullValue(t)); // token placeholder
+    else
+      args.push_back(llvm::PoisonValue::get(t));
+  }
+  llvm::CallInst *call = b.CreateCall(st, args);
+  // A subprogram for the wrapper keeps the inlined debug lines (the
+  // addresses) valid.
+  if (llvm::DISubprogram *sp = st->getSubprogram()) {
+    llvm::DIBuilder dib(m, /*AllowUnresolved=*/false, sp->getUnit());
+    unsigned line = entryAddr >= base ? unsigned(entryAddr - base + 1) : 0;
+    llvm::DISubprogram *wsp = dib.createFunction(
+        sp->getFile(), name, name, sp->getFile(), line,
+        dib.createSubroutineType(dib.getOrCreateTypeArray({})), line,
+        llvm::DINode::FlagZero, llvm::DISubprogram::SPFlagDefinition);
+    w->setSubprogram(wsp);
+    call->setDebugLoc(llvm::DILocation::get(ctx, line, 0, wsp));
+    dib.finalize();
+  }
+  if (sig.returnsRax) {
+    llvm::Value *rax = call->getType()->isStructTy()
+                           ? b.CreateExtractValue(call, {0u}, "rax")
+                           : static_cast<llvm::Value *>(call);
+    b.CreateRet(rax);
+  } else {
+    b.CreateRetVoid();
+  }
+  return true;
+}
+
+/// C view of calls: `__kraftwerk_call.*(target, state...)` becomes
+/// `i64|void NAME(args)` with NAME the callee's symbol, import or sub_ADDR.
+/// With a complete summary the arguments are exactly the callee's (stack
+/// arguments loaded from the call's stack); otherwise all argument
+/// registers (vector ones only where a value is passed). Under the
+/// convention the call returns rax and keeps the callee-saved registers,
+/// rsp and memory; other registers become poison. Only calls whose results
+/// are all read through extractvalue are rewritten.
+unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
+                           const BinaryImage &image,
+                           const SummaryLookup &callees,
+                           const std::function<std::string(uint64_t)> &nameOf) {
+  using namespace x86;
+  ConventionInfo ci = conventionInfo(conv);
+  std::vector<unsigned> intArgs, fpArgs;
+  argRegs(conv, intArgs, fpArgs);
+  int64_t firstArgSlot = conv == Convention::Win64 ? 40 : 8;
+  auto sanitize = [](std::string n) {
+    size_t bang = n.find('!');
+    if (bang != std::string::npos)
+      n = n.substr(bang + 1);
+    for (char &c : n)
+      if (!(std::isalnum((unsigned char)c) || c == '_' || c == '.'))
+        c = '_';
+    return n;
+  };
+  std::vector<llvm::CallInst *> calls;
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (llvm::Function *callee = c->getCalledFunction())
+          if (callee->getName().starts_with("__kraftwerk_call.") &&
+              c->arg_size() == kNumStateValues + 1)
+            calls.push_back(c);
+  unsigned rewritten = 0;
+  llvm::LLVMContext &ctx = m.getContext();
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
+  for (llvm::CallInst *c : calls) {
+    bool ok = c->getType()->isStructTy();
+    for (llvm::User *u : c->users())
+      ok = ok && llvm::isa<llvm::ExtractValueInst>(u) &&
+           llvm::cast<llvm::ExtractValueInst>(u)->getNumIndices() == 1;
+    if (!ok)
+      continue;
+    llvm::Value *target = c->getArgOperand(0);
+    auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
+    std::string name;
+    std::optional<CallSummary> s;
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target)) {
+      uint64_t a = k->getZExtValue();
+      std::string user = nameOf ? nameOf(a) : std::string();
+      if (!user.empty())
+        name = sanitize(user);
+      else if (auto sym = image.symbolAt(a))
+        name = sanitize(*sym);
+      else
+        name = "sub_" + llvm::utohexstr(a, true);
+      if (callees)
+        s = callees(a);
+    } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(target)) {
+      // call [slot]: an import.
+      llvm::Value *p = ld->getPointerOperand();
+      if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(p))
+        if (ce->getOpcode() == llvm::Instruction::IntToPtr)
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
+            if (auto imp = image.importAt(k->getZExtValue())) {
+              name = sanitize(*imp);
+              s = importSummary(*imp, conv);
+            }
+    }
+    if (s && !s->complete)
+      s.reset();
+    llvm::IRBuilder<> b(c);
+    std::vector<llvm::Value *> args;
+    std::vector<llvm::Type *> types;
+    auto add = [&](llvm::Value *v) {
+      args.push_back(v);
+      types.push_back(v->getType());
+    };
+    if (s) {
+      for (unsigned j = 0; j < s->intArgs && j < intArgs.size(); ++j)
+        add(state(intArgs[j]));
+      for (unsigned j = 0; j < s->fpArgs && j < fpArgs.size(); ++j)
+        add(state(fpArgs[j]));
+      // Stack arguments: the callee's entry rsp is the call's rsp.
+      for (unsigned j = 0; j < s->stackArgs; ++j) {
+        llvm::Value *at = b.CreateAdd(state(unsigned(Reg::RSP)),
+                                      b.getInt64(firstArgSlot + 8 * j));
+        add(b.CreateLoad(i64, b.CreateIntToPtr(at, b.getPtrTy()),
+                         "stack_arg" + std::to_string(j + 1)));
+      }
+    } else {
+      for (unsigned r : intArgs)
+        add(state(r));
+      for (unsigned r : fpArgs) {
+        llvm::Value *v = state(r);
+        if (llvm::isa<llvm::PoisonValue>(v) || llvm::isa<llvm::UndefValue>(v))
+          continue;
+        add(v);
+      }
+    }
+    bool returns = !s || s->returnsRax;
+    auto *fty = llvm::FunctionType::get(
+        returns ? i64 : llvm::Type::getVoidTy(ctx), types, false);
+    llvm::CallInst *nc;
+    if (!name.empty()) {
+      llvm::FunctionCallee callee = m.getOrInsertFunction(name, fty);
+      nc = b.CreateCall(fty, callee.getCallee(), args, returns ? "ret" : "");
+    } else {
+      llvm::Value *fp = b.CreateIntToPtr(target, b.getPtrTy());
+      nc = b.CreateCall(fty, fp, args, returns ? "ret" : "");
+    }
+    nc->setDebugLoc(c->getDebugLoc());
+    std::vector<llvm::ExtractValueInst *> uses;
+    for (llvm::User *u : c->users())
+      uses.push_back(llvm::cast<llvm::ExtractValueInst>(u));
+    for (llvm::ExtractValueInst *ev : uses) {
+      unsigned i = ev->getIndices()[0];
+      llvm::Value *r;
+      if (i == unsigned(Reg::RAX) && returns)
+        r = nc;
+      else if (ci.calleeSaved.test(i) || i == unsigned(Reg::RSP) ||
+               i == kMemIdx)
+        r = state(i);
+      else
+        r = llvm::PoisonValue::get(ev->getType());
+      if (r->getType() != ev->getType())
+        r = llvm::PoisonValue::get(ev->getType());
+      ev->replaceAllUsesWith(r);
+      ev->eraseFromParent();
+    }
+    c->eraseFromParent();
+    ++rewritten;
+  }
+  return rewritten;
+}
+
+
+std::mutex &mbaMutex() {
+  static std::mutex m;
+  return m;
+}
+
+} // namespace
+
+void service::initializeLiftPipeline() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    llvm::InitializeNativeTarget();
+    llvm::InitializeNativeTargetAsmPrinter();
+    llvm::InitializeNativeTargetAsmParser();
+  });
+}
+
+/// Lift (with resolution if asked) and the simplification pipeline of the
+/// mach view. Errors go to `res.error`.
+bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
+                     const LiftRequest &req,
+                     std::optional<x86::Convention> conv,
+                     const std::string &name, LiftResult &res,
+                     const std::string &diagText) {
+  x86::LiftOptions opts;
+  opts.stubUntranslatable = true;
+  if (req.resolve) {
+    x86::ResolveOptions ro;
+    ro.maxIterations = req.resolveIterations;
+    ro.cancel = req.cancel;
+    if (conv)
+      ro.stack.convention = *conv;
+    if (failed(x86::liftFunctionResolved(module, image, req.addr, name, opts,
+                                         ro, &res.stats))) {
+      res.error = diagText.empty() ? "lifting failed" : diagText;
+      return false;
+    }
+  } else if (failed(x86::liftFunction(module, image, req.addr, name, opts))) {
+    res.error = diagText.empty() ? "lifting failed" : diagText;
+    return false;
+  }
+  if (req.cancel && req.cancel->load()) {
+    res.error = "cancelled";
+    return false;
+  }
+
+  {
+    std::set<uint64_t> addrs;
+    module->walk([&](Operation *op) {
+      if (auto a = addrOfLoc(op->getLoc()))
+        addrs.insert(*a);
+    });
+    res.instructions = addrs.size();
+  }
+
+  PassManager pm(module.getContext());
+  bool cleanup = req.optimize || conv || req.mba;
+  if (conv && *conv != x86::Convention::None) {
+    x86::PromoteStackOptions po;
+    po.convention = *conv;
+    po.stackArgBytes = 64;
+    x86::addAbiPipeline(pm, po);
+  } else if (req.optimize || req.mba) {
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    pm.addPass(createCanonicalizerPass());
+  }
+  if (req.mba) {
+#ifdef KRAFTWERK_HAVE_SIMBA
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+    pm.addNestedPass<func::FuncOp>(mba::createSimplifyMBAPass());
+#else
+    res.diagnostics.push_back(
+        {0, "note", "MBA simplification needs a build with SiMBA"});
+#endif
+  }
+  if (cleanup) {
+    pm.addNestedPass<func::FuncOp>(x86::createFoldImageLoadsPass(image));
+    if (req.vectorize)
+      pm.addPass(createMachVectorize());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+  }
+  {
+    std::unique_lock<std::mutex> lock(mbaMutex(), std::defer_lock);
+    if (req.mba)
+      lock.lock(); // SiMBA is not reentrant
+    if (failed(pm.run(module))) {
+      res.error = diagText.empty() ? "the pass pipeline failed" : diagText;
+      return false;
+    }
+  }
+
+  return true;
+}
+
+LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
+  initializeLiftPipeline();
+  auto t0 = std::chrono::steady_clock::now();
+  LiftResult res;
+  auto finish = [&]() -> LiftResult & {
+    res.seconds = std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+    return res;
+  };
+
+  MLIRContext ctx(MLIRContext::Threading::DISABLED);
+  ctx.loadDialect<mach::MachDialect, arith::ArithDialect, math::MathDialect,
+                  cf::ControlFlowDialect, func::FuncDialect,
+                  LLVM::LLVMDialect>();
+  registerBuiltinDialectTranslation(ctx);
+  registerLLVMDialectTranslation(ctx);
+
+  std::string diagText;
+  ScopedDiagnosticHandler handler(&ctx, [&](Diagnostic &d) {
+    LiftDiagnostic ld;
+    ld.addr = addrOfLoc(d.getLocation()).value_or(0);
+    ld.kind = d.getSeverity() == DiagnosticSeverity::Error ? "error" : "note";
+    ld.message = d.str();
+    res.diagnostics.push_back(ld);
+    if (d.getSeverity() == DiagnosticSeverity::Error) {
+      if (!diagText.empty())
+        diagText += "\n";
+      diagText += d.str();
+    }
+    return success();
+  });
+
+  OwningOpRef<ModuleOp> module = ModuleOp::create(UnknownLoc::get(&ctx));
+  std::string name =
+      req.name.empty() ? "sub_" + llvm::utohexstr(req.addr, true) : req.name;
+
+  std::optional<x86::Convention> conv;
+  if (!req.abi.empty()) {
+    conv = x86::parseConvention(req.abi);
+    if (!conv) {
+      res.error = "unknown calling convention '" + req.abi + "'";
+      return finish();
+    }
+  }
+  if (!liftAndSimplify(*module, image, req, conv, name, res, diagText))
+    return finish();
+
+  // Diagnostics: what is left as jumps out of the lifted code.
+  module->walk([&](mach::JumpIndirectOp j) {
+    Block *pred = j->getBlock()->getSinglePredecessor();
+    if (pred && isa<cf::SwitchOp>(pred->getTerminator()))
+      return; // default of a resolved switch
+    uint64_t at = addrOfLoc(j->getLoc()).value_or(0);
+    if (auto imp = j->getAttrOfType<StringAttr>("kraftwerk.import")) {
+      res.diagnostics.push_back({at, "import", imp.getValue().str()});
+      return;
+    }
+    IntegerAttr k;
+    if (matchPattern(j.getTarget(), m_Constant(&k))) {
+      res.diagnostics.push_back(
+          {at, "stub",
+           llvm::formatv("continues at {0:x} (not lifted: untaken side, "
+                         "unmapped or no semantics)",
+                         k.getValue().getZExtValue())
+               .str()});
+      return;
+    }
+    res.diagnostics.push_back(
+        {at, "unresolved", "target " + shapeOf(j.getTarget(), 3)});
+  });
+  module->walk([&](Operation *) { ++res.ops; });
+
+  res.mach = printMach(*module);
+
+  if (!(req.wantLLVM || req.wantLLVMOpt || req.wantAsm)) {
+    res.ok = true;
+    return finish();
+  }
+
+  uint64_t base = image.segments().empty()
+                      ? 0
+                      : image.segments().front().addr & ~0xFFFFull;
+  std::optional<CSignature> csig;
+  if (req.returnRax) {
+    if (!conv || *conv == x86::Convention::None)
+      res.diagnostics.push_back(
+          {0, "note", "returning rax needs a calling convention (abi); "
+                      "showing the full state signature"});
+    else if (auto fn = module->lookupSymbol<func::FuncOp>(name))
+      csig = computeCSignature(fn, *conv, image, req.callees);
+  }
+  addressesToLines(*module, base);
+  PassManager lower(&ctx);
+  lower.addPass(createConvertMachToLLVM());
+  lower.addPass(LLVM::createDIScopeForLLVMFuncOpPass());
+  if (failed(lower.run(*module))) {
+    res.error = "lowering to the LLVM dialect failed: " + diagText;
+    return finish();
+  }
+  llvm::LLVMContext llctx;
+  std::unique_ptr<llvm::Module> llmod =
+      translateModuleToLLVMIR(*module, llctx, name);
+  if (!llmod) {
+    res.error = "translation to LLVM IR failed: " + diagText;
+    return finish();
+  }
+  auto tm = makeTargetMachine();
+  if (!tm) {
+    res.error = "no x86-64 target machine";
+    return finish();
+  }
+  prepareModule(*llmod, *tm);
+  if (csig) {
+    std::string err;
+    if (!addCWrapper(*llmod, name, *csig, base, req.addr, err))
+      res.diagnostics.push_back({0, "note", err});
+    else {
+      std::string proto = (csig->returnsRax ? "i64 " : "void ") + name + "(";
+      for (unsigned j = 0; j < csig->params.size(); ++j)
+        proto += (j ? ", " : "") + stateValueName(csig->params[j]);
+      res.diagnostics.push_back({0, "note", "C signature: " + proto + ")"});
+      for (auto &[t, how] : csig->callees)
+        res.diagnostics.push_back({t, "callee", how});
+      if (!csig->complete)
+        res.diagnostics.push_back(
+            {0, "note", "callers cannot rely on this signature: " + csig->reason});
+    }
+  }
+
+  std::unique_ptr<llvm::Module> optMod;
+  if (req.wantLLVMOpt || req.wantAsm) {
+    optMod = llvm::CloneModule(*llmod);
+    optimizeModule(*optMod, *tm, req.llvmOptLevel);
+    // C view: calls to other functions as C calls too, then clean up.
+    if (csig && req.llvmOptLevel > 0 &&
+        rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf))
+      optimizeModule(*optMod, *tm, req.llvmOptLevel);
+  }
+  if (req.wantLLVM)
+    res.llvm = printLLVM(*llmod, base);
+  if (req.wantAsm && optMod) {
+    auto asmMod = llvm::CloneModule(*optMod);
+    std::string err;
+    res.assembly = assemble(*asmMod, *tm, base, err);
+    if (!err.empty())
+      res.diagnostics.push_back({0, "error", err});
+  }
+  if (req.wantLLVMOpt && optMod)
+    res.llvmOpt = printLLVM(*optMod, base);
+  res.ok = true;
+  return finish();
+}
+
+CallSummary service::summarizeFunction(const BinaryImage &image, uint64_t addr,
+                                       x86::Convention conv,
+                                       const SummaryLookup &callees,
+                                       bool resolve,
+                                       const std::atomic<bool> *cancel) {
+  CallSummary out;
+  out.source = "lifted";
+  MLIRContext ctx(MLIRContext::Threading::DISABLED);
+  ctx.loadDialect<mach::MachDialect, arith::ArithDialect, math::MathDialect,
+                  cf::ControlFlowDialect, func::FuncDialect>();
+  std::string diagText;
+  ScopedDiagnosticHandler handler(&ctx, [&](Diagnostic &d) {
+    if (d.getSeverity() == DiagnosticSeverity::Error && diagText.empty())
+      diagText = d.str();
+    return success();
+  });
+  OwningOpRef<ModuleOp> module = ModuleOp::create(UnknownLoc::get(&ctx));
+  std::string name = "sub_" + llvm::utohexstr(addr, true);
+  LiftRequest req;
+  req.addr = addr;
+  req.resolve = resolve;
+  req.cancel = cancel;
+  req.optimize = true;
+  LiftResult res;
+  if (!liftAndSimplify(*module, image, req, conv, name, res, diagText)) {
+    out.source = "lift failed: " + res.error.substr(0, 200);
+    return out;
+  }
+  auto fn = module->lookupSymbol<func::FuncOp>(name);
+  std::optional<CSignature> sig =
+      fn ? computeCSignature(fn, conv, image, callees) : std::nullopt;
+  if (!sig) {
+    out.source = "unexpected function shape";
+    return out;
+  }
+  out.intArgs = sig->intCount;
+  out.fpArgs = sig->fpCount;
+  out.stackArgs = sig->stackArgs;
+  out.returnsRax = sig->returnsRax;
+  out.complete = sig->complete;
+  if (!sig->complete)
+    out.source = sig->reason;
+  return out;
+}
+
+std::string CallSummary::prototype(x86::Convention conv) const {
+  std::vector<unsigned> intRegs, fpRegs;
+  argRegs(conv, intRegs, fpRegs);
+  std::string p = returnsRax ? "i64 (" : "void (";
+  bool first = true;
+  auto add = [&](const std::string &a) {
+    p += (first ? "" : ", ") + a;
+    first = false;
+  };
+  for (unsigned j = 0; j < intArgs && j < intRegs.size(); ++j)
+    add(stateValueName(intRegs[j]));
+  for (unsigned j = 0; j < fpArgs && j < fpRegs.size(); ++j)
+    add(stateValueName(fpRegs[j]));
+  if (stackArgs)
+    add("stack+" + std::to_string(stackArgs));
+  return p + ")";
+}
+
+std::optional<CallSummary> service::importSummary(llvm::StringRef name,
+                                                  x86::Convention conv) {
+  // Windows API prototypes: integer/pointer argument count and whether a
+  // value is returned. Arguments past the fourth are on the stack (win64).
+  struct Proto {
+    const char *name;
+    unsigned args;
+    bool returns;
+  };
+  static const Proto kProtos[] = {
+      {"CheckRemoteDebuggerPresent", 2, true}, {"CloseHandle", 1, true},
+      {"CreateFileA", 7, true}, {"CreateFileW", 7, true},
+      {"CreateThread", 6, true}, {"DeleteCriticalSection", 1, false},
+      {"EnterCriticalSection", 1, false}, {"ExitProcess", 1, false},
+      {"FindClose", 1, true}, {"FindFirstFileA", 2, true},
+      {"FindFirstFileExA", 6, true}, {"FindFirstFileExW", 6, true},
+      {"FindFirstFileW", 2, true}, {"FindNextFileA", 2, true},
+      {"FindNextFileW", 2, true}, {"FlsAlloc", 1, true}, {"FlsFree", 1, true},
+      {"FlsGetValue", 1, true}, {"FlsSetValue", 2, true},
+      {"FlushInstructionCache", 3, true}, {"FreeEnvironmentStringsA", 1, true},
+      {"FreeEnvironmentStringsW", 1, true}, {"FreeLibrary", 1, true},
+      {"GetACP", 0, true}, {"GetCommandLineA", 0, true},
+      {"GetCommandLineW", 0, true}, {"GetConsoleMode", 2, true},
+      {"GetCPInfo", 2, true}, {"GetCurrentProcess", 0, true},
+      {"GetCurrentProcessId", 0, true}, {"GetCurrentThread", 0, true},
+      {"GetCurrentThreadId", 0, true}, {"GetEnvironmentStrings", 0, true},
+      {"GetEnvironmentStringsA", 0, true}, {"GetEnvironmentStringsW", 0, true},
+      {"GetFileType", 1, true}, {"GetLastError", 0, true},
+      {"GetModuleFileNameA", 3, true}, {"GetModuleFileNameW", 3, true},
+      {"GetModuleHandleA", 1, true}, {"GetModuleHandleExA", 3, true},
+      {"GetModuleHandleExW", 3, true}, {"GetModuleHandleW", 1, true},
+      {"GetOEMCP", 0, true}, {"GetProcAddress", 2, true},
+      {"GetProcessHeap", 0, true}, {"GetStartupInfoA", 1, false},
+      {"GetStartupInfoW", 1, false}, {"GetStdHandle", 1, true},
+      {"GetStringTypeW", 4, true}, {"GetSystemTimeAsFileTime", 1, false},
+      {"GetTickCount", 0, true}, {"GetTickCount64", 0, true},
+      {"HeapAlloc", 3, true}, {"HeapCreate", 3, true}, {"HeapDestroy", 1, true},
+      {"HeapFree", 3, true}, {"HeapReAlloc", 4, true}, {"HeapSize", 3, true},
+      {"InitializeCriticalSection", 1, false},
+      {"InitializeCriticalSectionAndSpinCount", 2, true},
+      {"InitializeCriticalSectionEx", 3, true},
+      {"InitializeSListHead", 1, false}, {"IsDebuggerPresent", 0, true},
+      {"IsProcessorFeaturePresent", 1, true}, {"IsValidCodePage", 1, true},
+      {"LCMapStringEx", 9, true}, {"LCMapStringW", 6, true},
+      {"LeaveCriticalSection", 1, false}, {"LoadLibraryA", 1, true},
+      {"LoadLibraryExA", 3, true}, {"LoadLibraryExW", 3, true},
+      {"LoadLibraryW", 1, true}, {"MessageBoxA", 4, true},
+      {"MessageBoxW", 4, true}, {"MultiByteToWideChar", 6, true},
+      {"QueryPerformanceCounter", 1, true},
+      {"QueryPerformanceFrequency", 1, true}, {"ReadFile", 5, true},
+      {"RtlCaptureContext", 1, false}, {"RtlLookupFunctionEntry", 3, true},
+      {"RtlVirtualUnwind", 8, true}, {"SetLastError", 1, false},
+      {"SetUnhandledExceptionFilter", 1, true}, {"Sleep", 1, false},
+      {"TerminateProcess", 2, true}, {"TlsAlloc", 0, true},
+      {"TlsFree", 1, true}, {"TlsGetValue", 1, true}, {"TlsSetValue", 2, true},
+      {"UnhandledExceptionFilter", 1, true}, {"VirtualAlloc", 4, true},
+      {"VirtualFree", 3, true}, {"VirtualProtect", 4, true},
+      {"VirtualQuery", 3, true}, {"WaitForSingleObject", 2, true},
+      {"WideCharToMultiByte", 8, true}, {"WriteConsoleA", 5, true},
+      {"WriteConsoleW", 5, true}, {"WriteFile", 5, true},
+  };
+  if (conv != x86::Convention::Win64)
+    return std::nullopt;
+  size_t bang = name.find('!');
+  llvm::StringRef fn = bang == llvm::StringRef::npos ? name : name.substr(bang + 1);
+  for (const Proto &p : kProtos)
+    if (fn == p.name) {
+      CallSummary s;
+      s.intArgs = std::min(p.args, 4u);
+      s.stackArgs = p.args > 4 ? p.args - 4 : 0;
+      s.returnsRax = p.returns;
+      s.complete = true;
+      s.source = "import";
+      return s;
+    }
+  return std::nullopt;
+}
+
+std::string service::compileLLVM(const std::string &ir, unsigned optLevel,
+                                 std::string &error,
+                                 std::string *optimizedIR) {
+  initializeLiftPipeline();
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diag;
+  std::unique_ptr<llvm::Module> m = llvm::parseAssemblyString(ir, diag, ctx);
+  if (!m) {
+    std::string s;
+    llvm::raw_string_ostream os(s);
+    diag.print("input", os, /*ShowColors=*/false);
+    error = s;
+    return "";
+  }
+  auto tm = makeTargetMachine();
+  if (!tm) {
+    error = "no x86-64 target machine";
+    return "";
+  }
+  prepareModule(*m, *tm);
+  {
+    std::string s;
+    llvm::raw_string_ostream os(s);
+    if (llvm::verifyModule(*m, &os)) {
+      error = "invalid module: " + s;
+      return "";
+    }
+  }
+  optimizeModule(*m, *tm, optLevel);
+  if (optimizedIR) {
+    std::string s;
+    llvm::raw_string_ostream os(s);
+    m->print(os, nullptr);
+    *optimizedIR = s;
+  }
+  TextView v = assemble(*m, *tm, 0, error);
+  return v.text;
+}

@@ -1,0 +1,273 @@
+//===- FunctionEmulator.cpp - Run one function in Unicorn -----------------===//
+
+#include "kraftwerk/Service/FunctionEmulator.h"
+
+#include "kraftwerk/Emu/WinEnvironment.h"
+
+#include "llvm/Support/FormatVariadic.h"
+
+#include <unicorn/unicorn.h>
+
+#include <algorithm>
+#include <map>
+#include <memory>
+
+using namespace kraftwerk;
+using namespace kraftwerk::service;
+using llvm::formatv;
+
+namespace {
+
+constexpr uint64_t kPage = 0x1000;
+constexpr uint64_t kStackBase = 0x0000700000000000ull;
+constexpr uint64_t kStackSize = 0x100000;
+// Return address for non-Windows images (a page that is mapped but never
+// written, so reaching it means the function returned).
+constexpr uint64_t kReturnPage = 0x0000610000000000ull;
+
+const std::pair<const char *, int> kRegs[] = {
+    {"rax", UC_X86_REG_RAX}, {"rbx", UC_X86_REG_RBX}, {"rcx", UC_X86_REG_RCX},
+    {"rdx", UC_X86_REG_RDX}, {"rsi", UC_X86_REG_RSI}, {"rdi", UC_X86_REG_RDI},
+    {"rbp", UC_X86_REG_RBP}, {"rsp", UC_X86_REG_RSP}, {"r8", UC_X86_REG_R8},
+    {"r9", UC_X86_REG_R9},   {"r10", UC_X86_REG_R10}, {"r11", UC_X86_REG_R11},
+    {"r12", UC_X86_REG_R12}, {"r13", UC_X86_REG_R13}, {"r14", UC_X86_REG_R14},
+    {"r15", UC_X86_REG_R15}, {"rip", UC_X86_REG_RIP},
+    {"rflags", UC_X86_REG_EFLAGS}};
+
+struct Runner {
+  const BinaryImage &image;
+  const EmulateRequest &req;
+  uc_engine *uc = nullptr;
+  std::unique_ptr<WinEnvironment> env;
+  EmulateResult res;
+  std::map<uint64_t, uint64_t> writes; // addr -> end, merged later
+  std::map<uint64_t, unsigned> blockIndex;
+  uint64_t retAddr = 0;
+
+  Runner(const BinaryImage &img, const EmulateRequest &r) : image(img), req(r) {}
+  ~Runner() {
+    env.reset();
+    if (uc)
+      uc_close(uc);
+  }
+
+  uint64_t reg(int r) {
+    uint64_t v = 0;
+    uc_reg_read(uc, r, &v);
+    return v;
+  }
+  void setReg(int r, uint64_t v) { uc_reg_write(uc, r, &v); }
+
+  void stop(const std::string &why, bool returned = false) {
+    if (res.stopReason.empty()) {
+      res.stopReason = why;
+      res.returned = returned;
+      res.stoppedAt = reg(UC_X86_REG_RIP);
+    }
+    uc_emu_stop(uc);
+  }
+
+  bool mapped(uint64_t a) {
+    uint8_t b;
+    return uc_mem_read(uc, a, &b, 1) == UC_ERR_OK;
+  }
+
+  llvm::Error setup() {
+    if (uc_open(UC_ARCH_X86, UC_MODE_64, &uc) != UC_ERR_OK)
+      return llvm::createStringError("unicorn init failed");
+    std::vector<std::pair<uint64_t, uint64_t>> regions;
+    for (const auto &seg : image.segments()) {
+      uint64_t lo = seg.addr & ~(kPage - 1);
+      uint64_t hi = (seg.addr + seg.bytes.size() + kPage - 1) & ~(kPage - 1);
+      if (!regions.empty() && lo <= regions.back().second)
+        regions.back().second = std::max(regions.back().second, hi);
+      else
+        regions.push_back({lo, hi});
+    }
+    for (auto [lo, hi] : regions)
+      if (uc_mem_map(uc, lo, hi - lo, UC_PROT_ALL) != UC_ERR_OK)
+        return llvm::createStringError(
+            formatv("cannot map the image at {0:x}", lo).str());
+    uint64_t base = image.segments().empty()
+                        ? 0
+                        : image.segments().front().addr & ~0xFFFFull;
+    if (base && (regions.empty() || base < regions.front().first))
+      uc_mem_map(uc, base, kPage, UC_PROT_READ);
+    for (const auto &seg : image.segments())
+      uc_mem_write(uc, seg.addr, seg.bytes.data(), seg.bytes.size());
+    uc_mem_map(uc, kStackBase, kStackSize, UC_PROT_READ | UC_PROT_WRITE);
+    uc_mem_map(uc, EmulateRequest::scratch(), EmulateRequest::scratchSize(),
+               UC_PROT_READ | UC_PROT_WRITE);
+
+    if (req.windows) {
+      env = std::make_unique<WinEnvironment>(
+          uc, base, [this](uint64_t a, uint64_t s) {
+            return uc_mem_map(uc, a, s, UC_PROT_ALL) == UC_ERR_OK;
+          });
+      env->onStop = [this](const std::string &why) {
+        stop(why, why == "the entry point returned");
+      };
+      if (req.loader)
+        env->adoptThunks(req.loader->thunks);
+      if (llvm::Error e = env->setup())
+        return e;
+      setReg(UC_X86_REG_GS_BASE, WinEnvironment::kTeb);
+      for (const auto &[slot, name] : image.importSlots()) {
+        uint64_t t = env->thunkFor(name);
+        uc_mem_write(uc, slot, &t, 8);
+      }
+      retAddr = WinEnvironment::kExitThunk;
+    } else {
+      uc_mem_map(uc, kReturnPage, kPage, UC_PROT_ALL);
+      retAddr = kReturnPage;
+    }
+
+    for (const auto &[addr, bytes] : req.memory) {
+      for (uint64_t p = addr & ~(kPage - 1); p < addr + bytes.size(); p += kPage)
+        if (!mapped(p))
+          uc_mem_map(uc, p, kPage, UC_PROT_READ | UC_PROT_WRITE);
+      uc_mem_write(uc, addr, bytes.data(), bytes.size());
+    }
+
+    // Arguments and the return address, as right after `call`.
+    uint64_t sp = kStackBase + kStackSize - 0x2000;
+    static const int win64[] = {UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8,
+                                UC_X86_REG_R9};
+    static const int sysv[] = {UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
+                               UC_X86_REG_RCX, UC_X86_REG_R8,  UC_X86_REG_R9};
+    unsigned nreg = req.windows ? 4 : 6;
+    std::vector<uint64_t> stackArgs;
+    for (unsigned i = 0; i < req.args.size(); ++i) {
+      if (i < nreg)
+        setReg(req.windows ? win64[i] : sysv[i], req.args[i]);
+      else
+        stackArgs.push_back(req.args[i]);
+    }
+    // Stack: [ret][shadow space (win64)][stack args...], with the slot
+    // after the return address 16-byte aligned (rsp = 8 mod 16 at entry).
+    uint64_t shadow = req.windows ? 32 : 0;
+    sp -= shadow + 8 * stackArgs.size();
+    sp &= ~15ull;
+    sp -= 8;
+    uc_mem_write(uc, sp, &retAddr, 8);
+    for (unsigned i = 0; i < stackArgs.size(); ++i)
+      uc_mem_write(uc, sp + 8 + shadow + 8 * i, &stackArgs[i], 8);
+    setReg(UC_X86_REG_RSP, sp);
+    setReg(UC_X86_REG_RBP, sp + 0x100);
+    for (auto &[name, v] : req.regs) {
+      bool found = false;
+      for (auto &[n, r] : kRegs)
+        if (name == n) {
+          setReg(r, v);
+          found = true;
+        }
+      if (!found)
+        return llvm::createStringError("unknown register " + name);
+    }
+
+    uc_hook h;
+    uc_hook_add(uc, &h, UC_HOOK_BLOCK, (void *)&Runner::onBlock, this, 1, 0);
+    uc_hook_add(uc, &h, UC_HOOK_MEM_WRITE, (void *)&Runner::onWrite, this, 1,
+                0);
+    uc_hook_add(uc, &h,
+                UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED |
+                    UC_HOOK_MEM_FETCH_UNMAPPED,
+                (void *)&Runner::onUnmapped, this, 1, 0);
+    return llvm::Error::success();
+  }
+
+  static void onBlock(uc_engine *, uint64_t addr, uint32_t size, void *self) {
+    auto *r = static_cast<Runner *>(self);
+    if (r->req.cancel && r->req.cancel->load()) {
+      r->stop("cancelled");
+      return;
+    }
+    if (!r->req.windows && addr == kReturnPage) {
+      r->stop("returned", true);
+      return;
+    }
+    if (!r->req.trace)
+      return;
+    auto it = r->blockIndex.find(addr);
+    if (it != r->blockIndex.end()) {
+      ++r->res.blocks[it->second].second;
+      return;
+    }
+    if (r->res.blocks.size() >= r->req.maxTraceBlocks) {
+      r->res.traceTruncated = true;
+      return;
+    }
+    r->blockIndex[addr] = r->res.blocks.size();
+    r->res.blocks.push_back({addr, 1});
+  }
+
+  static void onWrite(uc_engine *, uc_mem_type, uint64_t addr, int size,
+                      int64_t, void *self) {
+    auto *r = static_cast<Runner *>(self);
+    if (addr >= kStackBase && addr < kStackBase + kStackSize) {
+      ++r->res.stackWrites;
+      return;
+    }
+    if (r->writes.size() > 100000)
+      return;
+    auto &end = r->writes[addr];
+    end = std::max(end, addr + uint64_t(size));
+  }
+
+  static bool onUnmapped(uc_engine *, uc_mem_type type, uint64_t addr, int,
+                         int64_t, void *self) {
+    auto *r = static_cast<Runner *>(self);
+    const char *kind = type == UC_MEM_FETCH_UNMAPPED  ? "fetch"
+                       : type == UC_MEM_WRITE_UNMAPPED ? "write"
+                                                       : "read";
+    r->stop(formatv("unmapped {0} at {1:x}", kind, addr).str());
+    return false;
+  }
+
+  void collect() {
+    for (auto &[n, r] : kRegs)
+      res.regs.push_back({n, reg(r)});
+    if (env)
+      res.apiLog = env->apiLog;
+    // Merge write ranges.
+    std::vector<std::pair<uint64_t, uint64_t>> merged;
+    for (auto [a, e] : writes) {
+      if (!merged.empty() && a <= merged.back().second)
+        merged.back().second = std::max(merged.back().second, e);
+      else
+        merged.push_back({a, e});
+    }
+    for (auto [a, e] : merged) {
+      if (res.writes.size() >= 256)
+        break;
+      EmulateResult::Write w;
+      w.addr = a;
+      w.size = e - a;
+      w.bytes.resize(std::min<uint64_t>(w.size, 64));
+      uc_mem_read(uc, a, w.bytes.data(), w.bytes.size());
+      res.writes.push_back(std::move(w));
+    }
+  }
+};
+
+} // namespace
+
+llvm::Expected<EmulateResult>
+service::emulateFunction(const BinaryImage &image, const EmulateRequest &req) {
+  Runner r(image, req);
+  if (llvm::Error e = r.setup())
+    return std::move(e);
+  uc_err err = uc_emu_start(r.uc, req.addr, req.stopAt, 0, req.maxInstructions);
+  if (r.res.stopReason.empty()) {
+    uint64_t rip = r.reg(UC_X86_REG_RIP);
+    if (req.stopAt && rip == req.stopAt)
+      r.res.stopReason = formatv("reached {0:x}", req.stopAt).str();
+    else if (err != UC_ERR_OK)
+      r.res.stopReason = std::string("unicorn: ") + uc_strerror(err);
+    else
+      r.res.stopReason = "instruction limit";
+    r.res.stoppedAt = rip;
+  }
+  r.collect();
+  return std::move(r.res);
+}

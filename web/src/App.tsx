@@ -1,0 +1,149 @@
+import { useEffect, useRef } from 'react';
+import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
+import { api, big, hex } from './api';
+import {
+  applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setState, useStore, displayName, pollAnalysis,
+} from './store';
+import { Toolbar } from './components/Toolbar';
+import { FunctionsPane } from './components/FunctionsPane';
+import { DisasmPane, openXrefs } from './components/DisasmPane';
+import { HexPane } from './components/HexPane';
+import { OutputPane } from './components/OutputPane';
+import { AgentPane } from './components/AgentPane';
+import { StringsPane, XrefsPane } from './components/SmallPanes';
+import { Dialogs } from './components/Dialogs';
+
+const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
+  functions: () => <FunctionsPane />,
+  strings: () => <StringsPane />,
+  disasm: () => <DisasmPane />,
+  hex: () => <HexPane />,
+  xrefs: () => <XrefsPane />,
+  output: () => <OutputPane />,
+  agent: () => <AgentPane />,
+};
+
+const LAYOUT_KEY = 'kw.layout.v1';
+
+export const PANES: { id: string; title: string; place: () => any }[] = [
+  { id: 'disasm', title: 'IDA View · Disassembly', place: () => undefined },
+  { id: 'functions', title: 'Functions', place: () => ({ referencePanel: 'disasm', direction: 'left' }) },
+  { id: 'strings', title: 'Strings', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
+  { id: 'output', title: 'Lifted', place: () => ({ referencePanel: 'disasm', direction: 'right' }) },
+  { id: 'hex', title: 'Hex View', place: () => ({ referencePanel: 'disasm', direction: 'below' }) },
+  { id: 'xrefs', title: 'Xrefs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
+  { id: 'agent', title: 'Agent', place: () => ({ referencePanel: 'output', direction: 'below' }) },
+];
+
+let dockApi: DockviewApi | null = null;
+
+/** Shows a pane, re-adding it next to its usual neighbour if it was closed. */
+export function showPane(id: string) {
+  const a = dockApi;
+  if (!a) return;
+  const existing = a.getPanel(id);
+  if (existing) { existing.api.setActive(); return; }
+  const p = PANES.find((x) => x.id === id)!;
+  let position = p.place();
+  if (position && !a.getPanel(position.referencePanel))
+    position = a.panels.length ? { referencePanel: a.panels[0].id, direction: 'right' } : undefined;
+  a.addPanel({ id, component: id, title: p.title, position });
+}
+
+export function resetLayout() {
+  try { localStorage.removeItem(LAYOUT_KEY); } catch { /* ignore */ }
+  if (dockApi) defaultLayout(dockApi);
+}
+
+function defaultLayout(a: DockviewApi) {
+  a.clear();
+  a.addPanel({ id: 'disasm', component: 'disasm', title: 'IDA View · Disassembly' });
+  a.addPanel({ id: 'functions', component: 'functions', title: 'Functions', position: { referencePanel: 'disasm', direction: 'left' }, initialWidth: 280 });
+  a.addPanel({ id: 'strings', component: 'strings', title: 'Strings', position: { referencePanel: 'functions', direction: 'within' } });
+  a.addPanel({ id: 'output', component: 'output', title: 'Lifted', position: { referencePanel: 'disasm', direction: 'right' } });
+  a.addPanel({ id: 'hex', component: 'hex', title: 'Hex View', position: { referencePanel: 'disasm', direction: 'below' }, initialHeight: 240 });
+  a.addPanel({ id: 'xrefs', component: 'xrefs', title: 'Xrefs', position: { referencePanel: 'hex', direction: 'within' } });
+  a.addPanel({ id: 'agent', component: 'agent', title: 'Agent', position: { referencePanel: 'output', direction: 'below' }, initialHeight: 380 });
+  const w = a.width || window.innerWidth;
+  a.getPanel('functions')?.group.api.setSize({ width: Math.round(w * 0.22) });
+  a.getPanel('output')?.group.api.setSize({ width: Math.round(w * 0.36) });
+  a.getPanel('functions')?.api.setActive();
+  a.getPanel('hex')?.api.setActive();
+  a.getPanel('disasm')?.api.setActive();
+}
+
+export function App() {
+  const dock = useRef<DockviewApi | null>(null);
+  const session = useStore((s) => s.session);
+  const status = useStore((s) => s.status);
+  const cursor = useStore((s) => s.cursor);
+  const func = useStore((s) => s.func);
+  const lift = useStore((s) => s.lift);
+  const theme = useStore((s) => s.theme);
+
+  useEffect(() => {
+    applyTheme(theme);
+    api.state().then(async (r) => {
+      setState({ agent: r.agent });
+      if (r.session) { await loadSession(r.session); pollAnalysis(); }
+      else setState({ dialog: { kind: 'open' } });
+    }).catch((e) => setState({ status: 'server not reachable: ' + e.message }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+      if (getState().dialog) return;
+      const s = getState();
+      if (e.key === 'F5') { e.preventDefault(); liftCurrent(e.shiftKey); }
+      else if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) { e.preventDefault(); goBack(); }
+      else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); goForward(); }
+      else if (e.ctrlKey || e.metaKey || e.altKey) return;
+      else if (e.key === 'g') { e.preventDefault(); setState({ dialog: { kind: 'goto' } }); }
+      else if (e.key === 'n' && s.cursor !== null) {
+        e.preventDefault();
+        setState({ dialog: { kind: 'rename', addr: s.func ? big(s.func.addr) : s.cursor } });
+      } else if (e.key === 'N' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'rename', addr: s.cursor } }); }
+      else if (e.key === ';' && s.cursor !== null) { e.preventDefault(); setState({ dialog: { kind: 'comment', addr: s.cursor } }); }
+      else if (e.key === 'x') { e.preventDefault(); openXrefs(); dock.current?.getPanel('xrefs')?.api.setActive(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const onReady = (e: DockviewReadyEvent) => {
+    dock.current = e.api;
+    dockApi = e.api;
+    let restored = false;
+    try {
+      const saved = localStorage.getItem(LAYOUT_KEY);
+      if (saved) { e.api.fromJSON(JSON.parse(saved)); restored = e.api.panels.length > 0; }
+    } catch { restored = false; }
+    if (!restored) defaultLayout(e.api);
+    e.api.onDidLayoutChange(() => {
+      try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(e.api.toJSON())); } catch { /* ignore */ }
+    });
+  };
+
+  return (
+    <div className="app">
+      <Toolbar />
+      <div className="dock">
+        <DockviewReact components={components} onReady={onReady}
+                       theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+      </div>
+      <div className="statusbar">
+        <span className="grow">{status}</span>
+        {session && <span>{session.format} · {session.name}{session.loader ? ' · loader applied' : ''}</span>}
+        {func && <span>{displayName(big(func.addr))}</span>}
+        {cursor !== null && <span>{hex(cursor)}</span>}
+        {lift?.running && <span>lifting… {lift.elapsed.toFixed(1)}s</span>}
+        <span title="Keys">F5 lift · g goto · n rename · ; comment · x xrefs · Esc back</span>
+        <a className="addr-link" style={{ fontFamily: 'inherit' }} onClick={resetLayout}>reset layout</a>
+      </div>
+      <Dialogs />
+    </div>
+  );
+}

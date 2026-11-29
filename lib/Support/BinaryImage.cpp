@@ -147,6 +147,10 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     }
     Segment seg;
     addSection(seg, sec);
+    if (auto name = sec.getName())
+      seg.name = name->str();
+    else
+      consumeError(name.takeError());
     if (isa<ELFObjectFileBase>(obj)) {
       uint64_t flags = ELFSectionRef(sec).getFlags();
       seg.executable = flags & ELF::SHF_EXECINSTR;

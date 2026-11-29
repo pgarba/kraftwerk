@@ -11,6 +11,8 @@
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Target/X86/Passes.h"
 
+#include <atomic>
+
 namespace kraftwerk::x86 {
 
 struct ResolveOptions {
@@ -19,12 +21,17 @@ struct ResolveOptions {
   /// Largest jump table (entries) that is enumerated.
   unsigned maxTableEntries = 4096;
   /// Tables whose index has no bound in sight are scanned from index 0
-  /// while entries point at code within this distance of the jump.
+  /// while entries point at code within this distance of the jump, and
+  /// not into a known function start (MSVC puts tables in .text, right
+  /// before the next function).
   unsigned maxScannedEntries = 512;
   uint64_t scanDistance = 0x10000;
   /// Stack promotion during resolution (computed targets often go through
   /// the stack); with a convention also state pruning.
   PromoteStackOptions stack;
+  /// Checked before every iteration; set from another thread to give up
+  /// (the lift then fails).
+  const std::atomic<bool> *cancel = nullptr;
 };
 
 struct ResolveStats {

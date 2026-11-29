@@ -30,6 +30,7 @@ public:
     std::vector<uint8_t> bytes; // size == mapped size (zero-filled bss)
     bool executable = false;
     bool writable = false;
+    std::string name; // section name (".text"), empty if unknown
   };
 
   static llvm::Expected<BinaryImage> load(llvm::StringRef path);

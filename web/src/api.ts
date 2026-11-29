@@ -1,0 +1,146 @@
+// Client for kraftwerk-server's JSON API (docs/webui.md). Addresses are hex
+// strings ("0x401000") on the wire and BigInt in the UI.
+
+export type Hex = string;
+
+export interface Segment { addr: Hex; name: string; size: number; exec: boolean; write: boolean }
+export interface SessionInfo {
+  path: string; name: string; format: 'PE' | 'ELF'; abi: string;
+  entry: Hex; base: Hex; functions: number; imports: number;
+  segments: Segment[];
+  loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };
+}
+export interface AgentConfig {
+  endpoint: string; model: string; temperature: number; maxSteps: number;
+  maxToolChars: number; hasApiKey: boolean;
+}
+export interface FunctionRow { addr: Hex; name: string; size: number; insns: number }
+export interface Insn {
+  addr: Hex; len: number; bytes: string; text: string; mnemonic: string;
+  kind: 'other' | 'jump' | 'cjump' | 'call' | 'ret' | 'ijump' | 'icall' | 'invalid' | 'trap' | 'data';
+  target?: Hex; targetName?: string; ref?: Hex; refName?: string;
+  label?: string; comment?: string;
+}
+export interface TextView { text: string; addrs: string[] }
+export interface Diagnostic { addr: Hex; kind: string; message: string }
+export interface LiftResult {
+  done: true; ok: boolean; error: string; addr: Hex;
+  mach: TextView; llvm: TextView; llvmOpt: TextView; asm: TextView;
+  diagnostics: Diagnostic[];
+  stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number };
+  instructions: number; ops: number; seconds: number;
+}
+export interface LiftOptions {
+  abi: string; resolve: boolean; mba: boolean; optimize: boolean; optLevel: number;
+  returns?: 'state' | 'rax';
+  calleeArity?: boolean;
+}
+export interface Summary { addr: Hex; intArgs: number; fpArgs: number; stackArgs: number; returnsRax: boolean; complete: boolean; source: string; proto: string }
+export interface AnalysisStatus { running: boolean; phase?: string; total?: number; done?: number; incomplete?: number; failed?: number; seconds?: number }
+export interface NamingStatus {
+  running: boolean; phase?: string; current?: string; error?: string;
+  total?: number; done?: number; renamed?: number; skipped?: number; failed?: number; seconds?: number;
+  log?: { addr: Hex; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean }[];
+}
+export interface NamingOptions { onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number }
+export interface RecentFile { path: string; name: string; format: string; opened: number; exists: boolean }
+export interface Xref { from: Hex; function: Hex; functionName: string; kind: string }
+export interface FunctionExtent { addr: Hex; end: Hex; name: string; instructions: Hex[] }
+
+export const hex = (a: bigint) => '0x' + a.toString(16);
+export const big = (h: string) => BigInt(h.startsWith('0x') ? h : '0x' + h);
+
+async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const r = await fetch(url, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await r.text();
+  let data: any = null;
+  try { data = text ? JSON.parse(text) : null; } catch { throw new Error(text || r.statusText); }
+  if (!r.ok) throw new Error(data?.error ?? r.statusText);
+  return data as T;
+}
+
+export const api = {
+  state: () => req<{ session: SessionInfo | null; agent: AgentConfig }>('GET', '/api/state'),
+  summaries: async (abi: string) => {
+    const rows = await req<[Hex, number, number, number, boolean, boolean, string, string][]>('GET', `/api/summaries?abi=${abi}`);
+    return rows.map(([addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto]) =>
+      ({ addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto }) as Summary);
+  },
+  analyze: (abi: string, redo = false) => req<{ ok: boolean }>('POST', '/api/analyze', { abi, redo }),
+  analysis: () => req<AnalysisStatus>('GET', '/api/analyze'),
+  cancelAnalysis: () => req<{ ok: boolean }>('DELETE', '/api/analyze'),
+  recent: () => req<RecentFile[]>('GET', '/api/recent'),
+  open: (path: string) => req<SessionInfo>('POST', '/api/open', { path }),
+  upload: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const r = await fetch('/api/upload', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data?.error ?? r.statusText);
+    return data as SessionInfo;
+  },
+  loader: (args: string, stopAt: string, anyway: boolean) =>
+    req<any>('POST', '/api/loader', { args, stopAt, anyway }),
+  functions: async () => {
+    const rows = await req<[Hex, string, number, number][]>('GET', '/api/functions');
+    return rows.map(([addr, name, size, insns]) => ({ addr, name, size, insns }));
+  },
+  bytes: (addr: bigint, len: number) =>
+    req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),
+  disasm: (addr: bigint, count: number) =>
+    req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}`),
+  functionAt: (addr: bigint) => req<FunctionExtent | null>('GET', `/api/function?addr=${hex(addr)}`),
+  xrefs: (addr: bigint) => req<Xref[]>('GET', `/api/xrefs?addr=${hex(addr)}`),
+  strings: (filter: string) =>
+    req<[Hex, string, boolean][]>('GET', `/api/strings?filter=${encodeURIComponent(filter)}`),
+  annotations: () => req<{ names: Record<Hex, string>; comments: Record<Hex, string> }>('GET', '/api/annotations'),
+  annotate: (addr: bigint, a: { name?: string; comment?: string }) =>
+    req<{ ok: boolean }>('POST', '/api/annotate', { addr: hex(addr), ...a }),
+  lift: (addr: bigint, o: LiftOptions) => req<{ job: string }>('POST', '/api/lift', { addr: hex(addr), ...o }),
+  job: (id: string) => req<LiftResult | { done: false; elapsed: number; phase?: string }>('GET', `/api/jobs/${id}`),
+  cancelJob: (id: string) => req<{ ok: boolean }>('DELETE', `/api/jobs/${id}`),
+  getExtra: (key: string) => req<any>('GET', `/api/extra?key=${encodeURIComponent(key)}`),
+  setExtra: (key: string, value: unknown) => req<any>('POST', `/api/extra?key=${encodeURIComponent(key)}`, value),
+  agentConfig: () => req<AgentConfig>('GET', '/api/agent/config'),
+  setAgentConfig: (c: Partial<AgentConfig> & { apiKey?: string }) => req<AgentConfig>('POST', '/api/agent/config', c),
+  agentModels: () => req<{ reachable: boolean; local: boolean; models?: string[]; error?: string }>('GET', '/api/agent/models'),
+  nameAll: (o: NamingOptions) => req<{ ok: boolean }>('POST', '/api/agent/name-all', o),
+  naming: () => req<NamingStatus>('GET', '/api/agent/name-all'),
+  stopNaming: () => req<{ ok: boolean }>('DELETE', '/api/agent/name-all'),
+  agentStop: () => req<{ ok: boolean }>('POST', '/api/agent/stop', {}),
+};
+
+export interface AgentEvent { type: string; data: any }
+
+/** POSTs one agent turn and calls `onEvent` for each server-sent event. */
+export async function streamAgent(body: unknown, onEvent: (e: AgentEvent) => void,
+                                  signal: AbortSignal) {
+  const r = await fetch('/api/agent', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal,
+  });
+  if (!r.ok || !r.body) throw new Error(`agent request failed: ${r.status}`);
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n\n')) >= 0) {
+      const chunk = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      let type = 'message', data = '';
+      for (const line of chunk.split('\n')) {
+        if (line.startsWith('event: ')) type = line.slice(7);
+        else if (line.startsWith('data: ')) data += line.slice(6);
+      }
+      try { onEvent({ type, data: data ? JSON.parse(data) : null }); } catch { /* ignore */ }
+    }
+  }
+}

@@ -1,0 +1,93 @@
+//===- LiftPipeline.h - Lift a function into all output views --*- C++ -*-===//
+//
+// Lifts one function with the options the UI and the agent offer and
+// renders it as mach MLIR, LLVM IR, LLVM IR after -O2 and x86-64 assembly.
+// Every view comes with the instruction address of each line (0 when the
+// line has none), from the ops' NameLocs: in LLVM IR they travel as debug
+// line numbers (address - image base + 1) and are removed from the text.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef KRAFTWERK_SERVICE_LIFTPIPELINE_H
+#define KRAFTWERK_SERVICE_LIFTPIPELINE_H
+
+#include "kraftwerk/Service/CallSummary.h"
+#include "kraftwerk/Support/BinaryImage.h"
+#include "kraftwerk/Target/X86/Resolve.h"
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace kraftwerk::service {
+
+struct LiftRequest {
+  uint64_t addr = 0;
+  std::string name;          // function name in the output (default sub_ADDR)
+  std::string abi;           // "", "sysv", "win64"
+  bool optimize = true;      // canonicalize, CSE, image constants, vectorize
+  bool resolve = false;
+  unsigned resolveIterations = 256;
+  bool mba = false;
+  bool vectorize = true;
+  /// C signature: the LLVM views get `i64|void NAME(args...)`, a wrapper
+  /// taking the convention's argument registers (plus any other input the
+  /// code really reads) and returning rax if some return path sets it.
+  /// Needs `abi`.
+  bool returnRax = false;
+  /// With returnRax: summaries of callees (lifted or imports) that give
+  /// calls their real argument count; unknown callees keep all argument
+  /// registers.
+  SummaryLookup callees;
+  /// Names for call targets in the C view (user names); empty: symbols.
+  std::function<std::string(uint64_t)> nameOf;
+  bool wantLLVM = true, wantLLVMOpt = true, wantAsm = true;
+  unsigned llvmOptLevel = 2;
+  const std::atomic<bool> *cancel = nullptr;
+};
+
+struct TextView {
+  std::string text;
+  std::vector<uint64_t> lineAddrs; // per line, 0 = none
+};
+
+struct LiftDiagnostic {
+  uint64_t addr = 0;
+  std::string kind;    // "stub", "unresolved", "error", "note"
+  std::string message;
+};
+
+struct LiftResult {
+  bool ok = false;
+  std::string error;
+  TextView mach, llvm, llvmOpt, assembly;
+  std::vector<LiftDiagnostic> diagnostics;
+  x86::ResolveStats stats;
+  unsigned instructions = 0;   // lifted instructions (distinct addresses)
+  unsigned ops = 0;            // ops in the final mach function
+  double seconds = 0;
+};
+
+/// Call once per process before running lifts from several threads.
+void initializeLiftPipeline();
+
+LiftResult runLift(const BinaryImage &image, const LiftRequest &request);
+
+/// Lifts and simplifies the function at `addr` under `conv` (as runLift
+/// does for the mach view) and summarizes it for its callers. Nested calls
+/// use `callees`.
+CallSummary summarizeFunction(const BinaryImage &image, uint64_t addr,
+                              x86::Convention conv, const SummaryLookup &callees,
+                              bool resolve = true,
+                              const std::atomic<bool> *cancel = nullptr);
+
+/// Optimizes LLVM IR text (from the user or the agent) at `optLevel` and
+/// compiles it to x86-64 assembly; returns the assembly or an error message
+/// in `error`.
+std::string compileLLVM(const std::string &ir, unsigned optLevel,
+                        std::string &error, std::string *optimizedIR = nullptr);
+
+} // namespace kraftwerk::service
+
+#endif

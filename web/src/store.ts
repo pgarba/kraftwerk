@@ -1,0 +1,362 @@
+// Global UI state: one small store with subscriptions (useStore picks a
+// slice and re-renders when it changes).
+
+import { useSyncExternalStore } from 'react';
+import {
+  api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
+  type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
+} from './api';
+
+export type ThemeName =
+  | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'ida';
+
+export const THEMES: { id: ThemeName; label: string }[] = [
+  { id: 'dark', label: 'Dark' },
+  { id: 'light', label: 'Light' },
+  { id: 'solarized-dark', label: 'Solarized dark' },
+  { id: 'solarized-light', label: 'Solarized light' },
+  { id: 'nord', label: 'Nord' },
+  { id: 'monokai', label: 'Monokai' },
+  { id: 'ida', label: 'IDA classic' },
+];
+
+export interface ChatMessage {
+  role: 'user' | 'assistant' | 'tool' | 'system';
+  content: string;
+  tool_calls?: { id: string; type: 'function'; function: { name: string; arguments: string } }[];
+  tool_call_id?: string;
+  name?: string;
+}
+
+/** What the agent pane shows: chat history plus tool cards and live text. */
+export interface AgentItem {
+  kind: 'user' | 'assistant' | 'tool' | 'error' | 'reasoning';
+  text: string;
+  tool?: { id: string; name: string; args: string; result?: string; chars?: number; seconds?: number };
+}
+
+export interface LiftState {
+  key: string;
+  addr: bigint;
+  job?: string;
+  running: boolean;
+  elapsed: number;
+  phase?: string;
+  result?: LiftResult;
+  error?: string;
+}
+
+export interface State {
+  session: SessionInfo | null;
+  functions: FunctionRow[];
+  names: Map<bigint, string>;
+  comments: Map<bigint, string>;
+  annotationsVersion: number;
+  cursor: bigint | null;
+  cursorLen: number;
+  func: FunctionExtent | null;
+  history: bigint[];
+  future: bigint[];
+  liftOptions: LiftOptions;
+  lift: LiftState | null;
+  outputTab: 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag';
+  theme: ThemeName;
+  agent: AgentConfig | null;
+  chat: ChatMessage[];
+  agentItems: AgentItem[];
+  agentBusy: boolean;
+  status: string;
+  xrefsFor: bigint | null;
+  summaries: Map<string, Summary>;
+  analysis: AnalysisStatus | null;
+  naming: NamingStatus | null;
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll'; addr?: bigint };
+}
+
+const savedTheme = (() => {
+  try { return (localStorage.getItem('kw.theme') as ThemeName) || 'dark'; } catch { return 'dark'; }
+})();
+const savedLiftOptions = (() => {
+  try {
+    const s = localStorage.getItem('kw.liftOptions');
+    if (s) return JSON.parse(s) as LiftOptions;
+  } catch { /* ignore */ }
+  return null;
+})();
+
+let state: State = {
+  session: null,
+  functions: [],
+  names: new Map(),
+  comments: new Map(),
+  annotationsVersion: 0,
+  cursor: null,
+  cursorLen: 1,
+  func: null,
+  history: [],
+  future: [],
+  liftOptions: savedLiftOptions ?? { abi: '', resolve: true, mba: false, optimize: true, optLevel: 2, returns: 'rax', calleeArity: true },
+  lift: null,
+  outputTab: 'llvmOpt',
+  theme: savedTheme,
+  agent: null,
+  chat: [],
+  agentItems: [],
+  agentBusy: false,
+  status: '',
+  xrefsFor: null,
+  summaries: new Map(),
+  analysis: null,
+  naming: null,
+  dialog: null,
+};
+
+const listeners = new Set<() => void>();
+
+export function getState() { return state; }
+
+export function setState(patch: Partial<State> | ((s: State) => Partial<State>)) {
+  const p = typeof patch === 'function' ? patch(state) : patch;
+  state = { ...state, ...p };
+  listeners.forEach((l) => l());
+}
+
+export function useStore<T>(sel: (s: State) => T): T {
+  return useSyncExternalStore(
+    (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+    () => sel(state),
+  );
+}
+
+export function setStatus(status: string) { setState({ status }); }
+
+//===----------------------------------------------------------------------===//
+// Actions
+//===----------------------------------------------------------------------===//
+
+export function applyTheme(t: ThemeName) {
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem('kw.theme', t); } catch { /* ignore */ }
+  setState({ theme: t });
+}
+
+export function setLiftOptions(o: Partial<LiftOptions>) {
+  const liftOptions = { ...state.liftOptions, ...o };
+  try { localStorage.setItem('kw.liftOptions', JSON.stringify(liftOptions)); } catch { /* ignore */ }
+  setState({ liftOptions });
+}
+
+export async function loadSession(session: SessionInfo | null) {
+  setState({
+    session, functions: [], cursor: null, func: null, history: [], future: [],
+    lift: null, chat: [], agentItems: [], xrefsFor: null,
+  });
+  if (!session) return;
+  if (!state.liftOptions.abi) setLiftOptions({ abi: session.abi });
+  setStatus(`Loading ${session.name}…`);
+  const [functions] = await Promise.all([api.functions(), refreshAnnotations(), refreshSummaries()]);
+  setState({ functions });
+  setStatus(`${session.name}: ${functions.length} functions`);
+  // Restore the agent conversation for this binary.
+  try {
+    const saved = await api.getExtra('agent');
+    if (saved && Array.isArray(saved.chat))
+      setState({ chat: saved.chat, agentItems: saved.items ?? [] });
+  } catch { /* ignore */ }
+  let start: bigint | null = null;
+  try {
+    const last = await api.getExtra('cursor');
+    if (typeof last === 'string') start = big(last);
+  } catch { /* ignore */ }
+  if (start === null) {
+    const entry = big(session.entry);
+    start = entry !== 0n ? entry : functions.length ? big(functions[0].addr) : null;
+  }
+  if (start !== null) navigate(start, false);
+}
+
+export async function refreshAnnotations() {
+  const a = await api.annotations();
+  setState((s) => ({
+    names: new Map(Object.entries(a.names).map(([k, v]) => [big(k), v])),
+    comments: new Map(Object.entries(a.comments).map(([k, v]) => [big(k), v])),
+    annotationsVersion: s.annotationsVersion + 1,
+  }));
+}
+
+export async function refreshFunctions() {
+  setState({ functions: await api.functions() });
+}
+
+let saveCursorTimer: number | undefined;
+
+/** Moves the cursor; `record` pushes the old position on the history. */
+export async function navigate(addr: bigint, record = true) {
+  const s = state;
+  if (record && s.cursor !== null && s.cursor !== addr)
+    setState({ history: [...s.history.slice(-200), s.cursor], future: [] });
+  setState({ cursor: addr });
+  window.clearTimeout(saveCursorTimer);
+  saveCursorTimer = window.setTimeout(() => { api.setExtra('cursor', hex(addr)).catch(() => {}); }, 1000);
+  const f = state.func;
+  const inside = f && addr >= big(f.addr) && addr < big(f.end);
+  if (!inside) {
+    try {
+      const func = await api.functionAt(addr);
+      if (state.cursor === addr) setState({ func });
+    } catch { /* ignore */ }
+  }
+}
+
+export function setCursorLen(n: number) { if (n !== state.cursorLen) setState({ cursorLen: n }); }
+
+export function goBack() {
+  const s = state;
+  if (!s.history.length || s.cursor === null) return;
+  const prev = s.history[s.history.length - 1];
+  setState({ history: s.history.slice(0, -1), future: [s.cursor, ...s.future] });
+  navigate(prev, false);
+}
+
+export function goForward() {
+  const s = state;
+  if (!s.future.length || s.cursor === null) return;
+  const next = s.future[0];
+  setState({ future: s.future.slice(1), history: [...s.history, s.cursor] });
+  navigate(next, false);
+}
+
+export function nameOf(addr: bigint): string | undefined {
+  return state.names.get(addr);
+}
+
+const liftCache = new Map<string, LiftResult>();
+
+function liftKey(addr: bigint, o: LiftOptions) {
+  return `${hex(addr)}|${o.abi}|${o.resolve}|${o.mba}|${o.optimize}|${o.optLevel}|${o.returns ?? 'state'}|${o.calleeArity ?? true}|${state.session?.loader ? 'L' : ''}`;
+}
+
+export function clearLiftCache() { liftCache.clear(); }
+
+/** Lifts the function at the cursor (F5). */
+export async function liftCurrent(force = false) {
+  const s = state;
+  const addr = s.func ? big(s.func.addr) : s.cursor;
+  if (addr === null) return;
+  const key = liftKey(addr, s.liftOptions);
+  if (!force && liftCache.has(key)) {
+    setState({ lift: { key, addr, running: false, elapsed: 0, result: liftCache.get(key) } });
+    return;
+  }
+  if (s.lift?.running && s.lift.job) api.cancelJob(s.lift.job).catch(() => {});
+  setState({ lift: { key, addr, running: true, elapsed: 0 } });
+  try {
+    const { job } = await api.lift(addr, s.liftOptions);
+    setState((st) => ({ lift: st.lift && st.lift.key === key ? { ...st.lift, job } : st.lift }));
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 250));
+      if (state.lift?.key !== key || state.lift.job !== job) return; // superseded
+      const r = await api.job(job);
+      if (r.done) {
+        liftCache.set(key, r);
+        setState({ lift: { key, addr, job, running: false, elapsed: r.seconds, result: r } });
+        refreshSummaries();
+        if (!r.ok) setState({ outputTab: 'diag' });
+        return;
+      }
+      setState((st) => ({ lift: st.lift ? { ...st.lift, elapsed: r.elapsed, phase: r.phase } : st.lift }));
+    }
+  } catch (e: any) {
+    setState({ lift: { key, addr, running: false, elapsed: 0, error: String(e.message ?? e) } });
+  }
+}
+
+export function cancelLift() {
+  const l = state.lift;
+  if (l?.running && l.job) api.cancelJob(l.job).catch(() => {});
+  if (l) setState({ lift: { ...l, running: false, error: 'cancelled' } });
+}
+
+export async function rename(addr: bigint, name: string) {
+  await api.annotate(addr, { name });
+  await refreshAnnotations();
+  await refreshFunctions();
+  const f = state.func;
+  if (f && big(f.addr) === addr) setState({ func: { ...f, name: name || f.name } });
+}
+
+export async function comment(addr: bigint, text: string) {
+  await api.annotate(addr, { comment: text });
+  await refreshAnnotations();
+}
+
+export function displayName(addr: bigint): string {
+  return state.names.get(addr) ?? state.functions.find((f) => big(f.addr) === addr)?.name ?? 'sub_' + addr.toString(16);
+}
+
+/** Abi the summaries are shown for: the lift option, else the format's. */
+export function summaryAbi(): string {
+  const s = state;
+  return s.liftOptions.abi || s.session?.abi || 'win64';
+}
+
+export async function refreshSummaries() {
+  try {
+    const list = await api.summaries(summaryAbi());
+    setState({ summaries: new Map(list.map((x) => [x.addr, x])) });
+  } catch { /* ignore */ }
+}
+
+let analysisTimer: number | undefined;
+
+/** Whole-binary analysis (parallel, bottom-up over the call graph). */
+export async function startAnalysis(redo = false) {
+  try {
+    await api.analyze(summaryAbi(), redo);
+  } catch (e: any) {
+    setStatus(String(e.message ?? e));
+  }
+  pollAnalysis();
+}
+
+export function pollAnalysis() {
+  window.clearTimeout(analysisTimer);
+  api.analysis().then((a) => {
+    setState({ analysis: a });
+    if (a.running) {
+      if ((a.done ?? 0) % 50 === 0) refreshSummaries();
+      analysisTimer = window.setTimeout(pollAnalysis, 500);
+    } else {
+      refreshSummaries();
+      if (a.phase) setStatus(`analysis ${a.phase}: ${a.done}/${a.total} functions in ${(a.seconds ?? 0).toFixed(1)}s, ${a.incomplete} incomplete, ${a.failed} failed`);
+    }
+  }).catch(() => {});
+}
+
+export function cancelAnalysis() { api.cancelAnalysis().catch(() => {}); }
+
+/** Short argument column text: "2", "1+s2", "?" (not reliable). */
+export function argText(s: Summary | undefined): string {
+  if (!s) return '';
+  const n = s.intArgs + s.fpArgs;
+  return (s.complete ? '' : '?') + n + (s.stackArgs ? `+s${s.stackArgs}` : '');
+}
+
+let namingTimer: number | undefined;
+let lastRenamed = -1;
+
+/** Polls the agent's naming job; refreshes names as they arrive. */
+export function pollNaming() {
+  window.clearTimeout(namingTimer);
+  api.naming().then(async (n) => {
+    setState({ naming: n });
+    if ((n.renamed ?? 0) !== lastRenamed) {
+      lastRenamed = n.renamed ?? 0;
+      await refreshAnnotations();
+      await refreshFunctions();
+      await refreshSummaries();
+    }
+    if (n.running) namingTimer = window.setTimeout(pollNaming, 1000);
+    else if (n.phase) setStatus(`naming ${n.phase}: ${n.renamed} renamed, ${n.failed} failed, ${n.skipped} skipped of ${n.total}${n.error ? ' — ' + n.error : ''}`);
+  }).catch(() => {});
+}

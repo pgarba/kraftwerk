@@ -146,14 +146,24 @@ public:
     unsigned w = v.getType().getIntOrFloatBitWidth();
     if (depth > 24)
       return ConstantRange::getFull(w);
-    ConstantRange r = structural(v, at, depth);
-    return refine(r, v, at);
+    // Memoized: without it, merges of merges (and table loads feeding
+    // tables) are re-evaluated once per path, exponentially. Every result
+    // is an over-approximation (also those cut short by the depth limit or
+    // a cycle), so reusing one is sound.
+    auto key = std::make_pair(v, at);
+    auto it = memo.find(key);
+    if (it != memo.end())
+      return it->second;
+    ConstantRange r = refine(structural(v, at, depth), v, at);
+    memo.try_emplace(key, r);
+    return r;
   }
 
 private:
   DominanceInfo dom;
   const BinaryImage &image;
   llvm::DenseSet<Value> active; // block arguments being evaluated
+  llvm::DenseMap<std::pair<Value, Block *>, ConstantRange> memo;
 
   /// Conditions on the single-predecessor edges from `at` up the chain.
   ConstantRange refine(ConstantRange r, Value v, Block *at) {
@@ -416,25 +426,41 @@ public:
     };
     ConstantRange r = ra.rangeAt(idx, at);
     std::vector<uint64_t> out;
+    // A table is contiguous and does not reach into the next known
+    // function (MSVC puts tables in .text, right before it). An index range
+    // wider than the table (a proven but loose bound) ends at the first
+    // entry that is not a code address. Cases only say "if the target is
+    // X, continue at X", so dropping some keeps the lift exact.
+    const std::vector<uint64_t> &starts = image.functions();
+    auto nextStart = std::upper_bound(starts.begin(), starts.end(),
+                                      uint64_t(a.c));
+    uint64_t limit = nextStart == starts.end() ? ~0ull : *nextStart;
+    auto inTable = [&](uint64_t i) {
+      return uint64_t(a.c) + i * uint64_t(scale) + ew / 8 <= limit;
+    };
     bool bounded = !r.isFullSet() && !r.isWrappedSet() && !r.isEmptySet() &&
                    !(r.getUnsignedMax() - r.getUnsignedMin())
                         .ugt(opts.maxTableEntries);
     if (bounded) {
       uint64_t lo = r.getUnsignedMin().getZExtValue();
       uint64_t hi = r.getUnsignedMax().getZExtValue();
-      for (uint64_t i = lo; i <= hi; ++i) {
+      for (uint64_t i = lo; i <= hi && inTable(i); ++i) {
         auto t = tableEntry(i);
-        if (!t)
+        if (!t && i == lo)
           return {}; // not a constant table
-        if (image.isExecutable(*t) && !llvm::is_contained(out, *t))
+        if (!t || !image.isExecutable(*t))
+          break;
+        if (!llvm::is_contained(out, *t))
           out.push_back(*t);
       }
+      if (out.empty())
+        return {};
     } else {
       // No bound in sight (often checked by the caller). Cases are only
       // "if target == X go to X", so any set is correct: take entries from
       // index 0 while they point at code near the jump.
       uint64_t jmp = jumpAddr;
-      for (uint64_t i = 0; i < opts.maxScannedEntries; ++i) {
+      for (uint64_t i = 0; i < opts.maxScannedEntries && inTable(i); ++i) {
         auto t = tableEntry(i);
         if (!t || !image.isExecutable(*t) ||
             (*t > jmp ? *t - jmp : jmp - *t) > opts.scanDistance)
@@ -595,6 +621,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   std::set<uint64_t> revokedBranches;
 
   for (unsigned iter = 0; iter < resolve.maxIterations; ++iter) {
+    if (resolve.cancel && resolve.cancel->load())
+      return emitError(UnknownLoc::get(ctx), "resolution cancelled");
     st.iterations = iter + 1;
     OwningOpRef<ModuleOp> scratch = ModuleOp::create(UnknownLoc::get(ctx));
     LiftOptions::Info info;

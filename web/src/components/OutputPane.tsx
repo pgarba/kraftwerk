@@ -1,0 +1,99 @@
+// Lift output: mach MLIR, LLVM IR, LLVM IR -O2, recompiled assembly and
+// diagnostics, with addresses linked to the disassembly cursor.
+
+import { big, hex } from '../api';
+import { asmLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
+import { cancelLift, liftCurrent, navigate, setState, useStore, displayName, type State } from '../store';
+import { CodeView } from './CodeView';
+
+const TABS: { id: State['outputTab']; label: string }[] = [
+  { id: 'mach', label: 'mach (MLIR)' },
+  { id: 'llvm', label: 'LLVM IR' },
+  { id: 'llvmOpt', label: 'LLVM IR -O2' },
+  { id: 'asm', label: 'Assembly' },
+  { id: 'diag', label: 'Diagnostics' },
+];
+
+export function OutputPane() {
+  const lift = useStore((s) => s.lift);
+  const tab = useStore((s) => s.outputTab);
+  const cursor = useStore((s) => s.cursor);
+  const func = useStore((s) => s.func);
+  const session = useStore((s) => s.session);
+  const r = lift?.result;
+  const problems = r ? r.diagnostics.filter((d) => d.kind === 'unresolved' || d.kind === 'error').length : 0;
+
+  let body: React.ReactNode;
+  if (!session) body = <div className="empty">No binary</div>;
+  else if (!lift)
+    body = (
+      <div className="empty">
+        Press <span className="kbd">F5</span> or <button className="btn small" onClick={() => liftCurrent()}>Lift</button> to lift{' '}
+        {func ? displayName(big(func.addr)) : 'the function at the cursor'}.
+      </div>
+    );
+  else if (lift.running)
+    body = (
+      <div className="progress">
+        <div className="spinner" /> Lifting {displayName(lift.addr)}… {lift.elapsed.toFixed(1)}s {lift.phase && <span>({lift.phase})</span>}
+        <button className="btn small" onClick={cancelLift}>Cancel</button>
+      </div>
+    );
+  else if (lift.error) body = <div className="error-box">{lift.error}</div>;
+  else if (r && !r.ok && tab !== 'diag') body = <div className="error-box">{r.error}</div>;
+  else if (r) {
+    if (tab === 'diag') {
+      body = (
+        <div className="diag mono">
+          {!r.ok && <div className="error-box">{r.error}</div>}
+          <div className="stats">
+            {r.instructions} instructions → {r.ops} ops · {r.seconds.toFixed(2)}s · resolution: {r.stats.iterations} iterations,{' '}
+            {r.stats.tables} tables, {r.stats.constantTargets} constant targets, {r.stats.foldedBranches} constant branches
+            ({r.stats.revoked} revoked)
+          </div>
+          {r.diagnostics.length === 0 ? <div className="empty">Nothing left: no unresolved jumps or stubs.</div> : (
+            <table>
+              <tbody>
+                {r.diagnostics.map((d, i) => (
+                  <tr key={i}>
+                    <td>{d.addr ? <a className="addr-link" onClick={() => navigate(big(d.addr))}>{d.addr}</a> : '–'}</td>
+                    <td className={'k-' + d.kind}>{d.kind}</td>
+                    <td>{d.message}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      );
+    } else {
+      const v = tab === 'mach' ? r.mach : tab === 'llvm' ? r.llvm : tab === 'llvmOpt' ? r.llvmOpt : r.asm;
+      const lang = tab === 'mach' ? mlirLanguage : tab === 'asm' ? asmLanguage : llvmLanguage;
+      body = (
+        <CodeView text={v.text} addrs={v.addrs} language={lang}
+                  highlight={cursor !== null ? hex(cursor) : null}
+                  onAddrClick={(a) => navigate(big(a), false)} />
+      );
+    }
+  }
+
+  return (
+    <div className="pane">
+      <div className="pane-header">
+        <div className="tabs">
+          {TABS.map((t) => (
+            <div key={t.id} className={'tab' + (tab === t.id ? ' active' : '')} onClick={() => setState({ outputTab: t.id })}>
+              {t.label}{t.id === 'diag' && problems > 0 && <span className="badge">{problems}</span>}
+            </div>
+          ))}
+        </div>
+        <span style={{ flex: 1 }} />
+        {r && r.ok && <span style={{ color: 'var(--fg-dim)', fontSize: 12 }}>{displayName(lift!.addr)} · {r.instructions} insns · {r.seconds.toFixed(2)}s</span>}
+      </div>
+      <div className="pane-body">{body}</div>
+      <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 11.5 }}>
+        Double-click or Alt+click a line (or click its address) to jump there · Ctrl+F searches
+      </div>
+    </div>
+  );
+}

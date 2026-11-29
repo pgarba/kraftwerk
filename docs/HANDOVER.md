@@ -332,6 +332,16 @@ Earlier sessions:
 - The memory token lowers to an extra i1 argument in LLVM signatures.
 - Block arguments carry the full 57-value state until canonicalization prunes them, which makes canonicalization the most expensive step (about 1 ms per function). Going from 41 to 57 values cost about 18% on the ABI pipeline (Qt5Core `--survey --survey-promote=win64`: 21.8 s -> 25.8 s, first canonicalization 9.2 s -> 11.1 s; same results).
 
+## Session 5 (2026-11-29): Kraftwerk Studio, open regression
+
+- **Kraftwerk Studio** (design and API in `docs/webui.md`): `kraftwerk-server [BINARY]` serves an IDA-style web UI on `http://127.0.0.1:8765`: functions, strings, disassembly, hex, xrefs, lift output (`mach`, LLVM IR, LLVM IR -O2, recompiled assembly, diagnostics) with every line mapped to its instruction address, themes, and an agent pane that drives a local OpenAI-compatible LLM (`llama-server --jinja`) with Kraftwerk tools (lift, disassemble, emulate, run_loader, simplify_mba, compile_llvm, search, xrefs, rename/comment, navigate).
+  - Code: `lib/Service` (`Session`, `Disassembler`, `LiftPipeline`, `FunctionEmulator`, `Tools`), `tools/kraftwerk-server` (cpp-httplib vendored in `third_party/httplib`, MIT), `web/` (Vite + React + dockview + CodeMirror; `npm install && npm run build` produces `web/dist`, which the server finds by itself).
+  - Addresses through LLVM: NameLocs become debug lines (`addr - base + 1`) before translation, survive -O2 and come back as `.loc` in the assembly; the text views strip the debug info.
+  - `ResolveOptions::cancel` lets a lift job be cancelled between resolution iterations.
+  - C-signature lifts (`returns: rax`), callee summaries and the parallel whole-binary analysis, SQLite project database: see `docs/webui.md`.
+  - Not yet: lit tests for the service (a replayed agent conversation against a fake endpoint was tested by hand), a CFG graph view, MCP export, `kraftwerk-lift` built on `LiftPipeline`.
+- **Jump tables bounded, range analysis memoized** (`Resolve.cpp`): table entries are read only up to the first one that is not code and never past the next known function start (MSVC puts tables in `.text` before the next function; reading on pulled neighbouring code into functions). That exposed an exponential blow-up in `RangeAnalysis::rangeAt` (merges of merges and table loads feeding tables were re-evaluated per path; Qt5Core `0x1802AB480` went from 1.3 s to >300 s); `rangeAt` is now memoized per (value, block), which is sound because every range is an over-approximation. Qt5Core `--survey --resolve --survey-promote=win64`: 71 s (was about 2 min), unresolved 157 -> 151, stubs 882 -> 877.
+
 ## Next steps
 
 1. **Instruction gaps left** (all small now): x87 (57 functions, mostly one MinGW DLL; needs an FPU stack model), pcmpistri/pcmpestri, AES-NI (S-box as a constant table), AVX-512 if a target needs it. The protected samples have no gaps left.

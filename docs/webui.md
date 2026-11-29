@@ -1,0 +1,152 @@
+# Kraftwerk Studio: web UI and agent
+
+A local web interface for Kraftwerk, laid out like IDA: load a binary, browse
+its functions, disassembly and bytes, lift a function and read the result as
+`mach` MLIR, LLVM IR, optimized LLVM IR and recompiled x86-64 assembly. An
+agent pane connects to a local LLM (llama.cpp's `llama-server` or any
+OpenAI-compatible endpoint) that can use Kraftwerk's tools on the binary.
+
+## Architecture
+
+```
+browser (web/, React SPA)  ──HTTP/JSON, SSE──▶  kraftwerk-server (C++)
+  dockable panes                                  │
+  CodeMirror views + hex view                     ├─ lib/Service: Session, Disassembler,
+  themes                                          │   LiftPipeline, FunctionEmulator,
+                                                  │   ToolRegistry
+                                                  ├─ jobs (thread pool, cancel, timeout)
+                                                  └─ agent loop ──HTTP──▶ llama-server
+                                                                         /v1/chat/completions
+```
+
+- **`lib/Service` (`KraftwerkService`)**: the logic, with no HTTP in it.
+  - `Session`: one loaded binary (`BinaryImage`, the file name, an optional loader run), plus annotations (names, comments) saved in a sidecar file `BINARY.kraftwerk.json`.
+  - `Disassembler`: Zydis decoding and Intel formatting (instruction text, bytes, branch targets), used for the listing and by the tools.
+  - `LiftPipeline`: lift options → MLIR passes → `mach` text, LLVM IR, LLVM IR after `-O2` and x86-64 assembly (LLVM's X86 backend), each with an address map; plus diagnostics (unsupported instructions, unresolved jumps, resolve statistics).
+  - `FunctionEmulator`: runs a function in Unicorn from chosen arguments and registers (for PE images inside the minimal Windows environment, so API calls are bridged) and reports the final registers, API calls, memory writes and the executed addresses.
+  - `ToolRegistry`: tools with a name, a description, a JSON schema and a handler over a `Session`. The agent loop uses it, and it can be exported over MCP later.
+- **`tools/kraftwerk-server`**: cpp-httplib (vendored in `third_party/httplib`), `llvm::json`, jobs and the agent loop. It listens on `127.0.0.1` only, and serves the built frontend from `web/dist` so nothing loads from the network at run time (private samples).
+- **`web/`**: Vite, TypeScript and React; dockview for the IDA-style docking layout; CodeMirror 6 for the code views (lighter than Monaco, and its highlighting styles take CSS variables, which keeps theming in one place); a custom virtualized hex view.
+
+## Panes
+
+| Pane | Content |
+|---|---|
+| Functions | Known function starts and symbols with argument count and return kind from the summaries; filter, sort (address, name, size, arguments); double-click or right-click renames. |
+| Disassembly | Linear listing in Intel syntax with function headers, names and comments; jump and call targets can be clicked to follow; back/forward history (Esc / Alt+Right); `n` renames, `;` comments. |
+| Hex | Offset, bytes, ASCII; section colours; follows the cursor; the selected instruction's bytes are highlighted. |
+| Output | Tabs: `mach`, LLVM IR, LLVM IR -O2, Assembly, Diagnostics. Clicking a line that carries an address moves the cursor, and the cursor highlights its lines. |
+| Agent | Chat with the local model; tool calls as collapsible cards; addresses in answers can be clicked; Stop. |
+| Toolbar | Open binary, lift options (`abi`, `resolve`, `mba`, `-O`, emulate loader), Lift (F5), theme, agent settings. |
+
+Themes: dark, light, Solarized dark, Solarized light, Nord, Monokai, and IDA classic. Each theme is a set of CSS variables. The app chrome, the hex view and the syntax highlighting (MLIR, LLVM IR, assembly) all read them.
+
+## API
+
+| Method and path | Purpose |
+|---|---|
+| `POST /api/open` `{path}` or upload | Load a binary; returns the session: format, segments, entry point, function count. |
+| `POST /api/loader` `{args, stopAt}` | Run the loader emulation on the session and use its state. |
+| `GET /api/functions` | Function starts with names and sizes. |
+| `GET /api/bytes?addr&len` | Bytes for the hex view. |
+| `GET /api/disasm?addr&count` | Instructions starting at an address. |
+| `POST /api/lift` `{addr, options}` | Starts a lift job; returns a job id. |
+| `GET /api/jobs/{id}` / `DELETE` | Job state and result / cancel. |
+| `POST /api/annotate` `{addr, name?, comment?}` | Rename or comment; saved in the sidecar. |
+| `POST /api/agent` `{messages, context}` | One agent turn; streams server-sent events: `token`, `tool_call`, `tool_result`, `navigate`, `annotate`, `done`, `error`. |
+| `GET/POST /api/agent/config` | Endpoint, model, temperature, context size, step cap. |
+
+Lifts run on a small thread pool with one `MLIRContext` per job, a timeout,
+and a cancel flag that resolution checks between iterations.
+
+## Address maps
+
+Lifted ops carry a `NameLoc` with the instruction address (see
+`Lifter.cpp`, `locFor`). The pipeline prints the module, walks the ops in
+print order and attaches the address to each printed line (the op's
+location, inherited down from the nearest enclosing op that has one). For
+LLVM IR the translation turns `NameLoc`s into nothing, so the pipeline gives
+each function a `DISubprogram` and the address as the line of every
+`DILocation`; they survive `-O2` where LLVM keeps them, and in the assembly
+they come back as `.loc` lines that map instructions to addresses. The views
+show addresses in a gutter and leave the debug metadata out.
+
+## C signature ("returns: rax")
+
+With a calling convention, the LLVM views can show a C function instead of
+the machine state (`LiftRequest::returnRax`, toolbar "returns", agent `lift`
+default):
+
+- Parameters: the convention's argument registers up to the last one used (named `rcx`, `rdx`, ...), then any other input the code really reads. "Reads" is a backward slice in `mach` from the returned rax, the returned memory (stores), branch conditions and side effects; a `mach.call` reads only argument registers, rsp, the segment bases and memory; Win64 home-space spills don't count.
+- Return: `i64` (rax) if some return path sets rax (not the incoming value, not undef), else `void`.
+- The wrapper gives the code its own 64 KB stack (rsp is a parameter only when stack arguments are read) and reads fs/gs bases from `@__kraftwerk_fsbase/gsbase`. The state function is internal and always inlined; the wrapper has its own `DISubprogram`, so address mapping survives.
+- After -O2, `__kraftwerk_call.*` state calls become `i64 NAME(args)` calls (symbol, import or `sub_ADDR`), with callee-saved registers, rsp and memory passed through and the rest poison.
+- Callee arity comes from summaries (below); unknown callees (indirect calls, incomplete lifts, recursion) still take every argument register.
+
+## Callee summaries and the whole-binary analysis
+
+`CallSummary` (`include/kraftwerk/Service/CallSummary.h`): argument registers read (as a C prefix), stack argument slots, returns rax, and whether it is `complete` (lifted without unresolved jumps or stubs, no non-argument register read on entry, tail callees known). Only complete summaries drop arguments.
+
+- `summarizeFunction` lifts a function with the mach pipeline of the view and runs the signature slice with the summaries of its callees. Imports use a table of Windows API prototypes (`importSummary`).
+- Slice rules beyond the basic one: saving a callee-saved register's incoming value (`push rbx`) is not a use; Win64 home-space spills are not uses unless read back (va_start); narrow writes (al/ax) on the way to the returned rax keep only the written value; tail calls use the tail callee's summary; switch defaults are ignored.
+- `runAnalysis` (`lib/Service/Analysis.cpp`) builds the direct call graph (calls and tail calls, walks in parallel), schedules strongly connected components bottom-up on a thread pool (one MLIR context per function), treats calls inside a component as unknown, and stores summaries in the session in batches. Qt5Core: 11862 functions in about 6 s on 32 threads.
+- Lift jobs with "callee arity" summarize the callees two levels deep first (skipping the root); the toolbar's "Analyze all" runs the whole binary. The Functions pane shows argument count (`?` = not reliable, `+sN` = stack slots) and return kind.
+
+## Naming all functions (agent)
+
+"Name functions…" in the agent pane starts a batch job in the server (`runNaming`, `/api/agent/name-all`), not a chat, so a small context is enough:
+
+- Signatures are analyzed first if there are none; then functions are visited bottom-up (`bottomUpOrder`: every known function plus everything reachable through calls, callees before callers).
+- Per function the model gets the C view at -O2 (exact call arguments, callees under their current names), the signature, referenced strings and imports, and answers `{"name", "comment", "confidence"}` (JSON mode where the server supports it; the first `{...}` of the reply otherwise). Thunks (`jmp named`) become `j_named` without a request.
+- Names are sanitized and made unique, stored with the comment (`[AI, 0.70]`) in the project database, and the UI picks them up while the job runs. Options: only unnamed functions, comments, a limit, parallel requests (each function waits for its earlier-ordered callees, so callers still see the new names; needs `llama-server -np N`), a minimum confidence. A failed connection stops the job.
+
+## Project database
+
+`BINARY.kraftwerk.db` (SQLite, WAL) next to the binary holds names, comments, summaries (per convention and image state: as loaded or after the loader emulation), agent conversations and UI state; it is written as things change and loaded on open. Summaries are dropped when the binary's size or mtime changes. An old `BINARY.kraftwerk.json` is imported on first open.
+
+## Agent
+
+The agent loop runs in the server, not in the browser: the tools run
+in-process on the loaded binary, long tools reuse the job machinery, and
+large results stay on the server.
+
+- **Model**: any OpenAI-compatible endpoint with tool calls. For llama.cpp: `llama-server -m MODEL.gguf --jinja -c 32768 --port 8080` (`--jinja` enables tool calls). The default endpoint is `http://127.0.0.1:8080/v1`; the UI warns before a non-local endpoint is used.
+- **Loop**: send the history and the tool schemas, stream the answer, run each tool call, append the result, repeat until the model answers without tool calls or the step cap (default 24) is reached.
+- **Small contexts**: tool results longer than a limit are stored as `result#N`; the model gets the first part and a note, and `read_result(id, offset)` pages through the rest. `lift` defaults to the LLVM IR at -O2 view, which models know; the system prompt carries a short primer on `mach` and the machine state.
+- **Context**: each question carries the current function, the cursor address and the lift options, so "what does this do?" needs no pasting.
+
+### Tools
+
+| Group | Tools |
+|---|---|
+| Navigate | `list_functions(filter, offset, limit)`, `function_info(addr)`, `xrefs_to(addr)` (direct calls and jumps found by scanning executable sections), `search_strings(pattern)`, `search_bytes(hex)`, `list_imports(filter)`, `list_segments()` |
+| Read | `disassemble(addr, count)`, `read_bytes(addr, len)`, `read_qwords(addr, count)` |
+| Lift | `lift(addr, view, abi, resolve, mba)` with `view` one of `mach`, `llvm`, `llvm_o2`, `asm`; `lift_diagnostics(addr, abi)` (unsupported instructions, unresolved jumps with the shape of their target, resolve statistics) |
+| Transform | `simplify_mba(expr, bits)` (SiMBA, if built with it), `compile_llvm(ir, opt)` → assembly |
+| Emulate | `emulate(addr, args, regs, stop_at, max_insns, trace)` → final registers, return value, API calls, memory writes, stop reason, optionally the executed addresses; `run_loader(args, stop_at)` → API log, resolved slots |
+| Annotate | `rename(addr, name)`, `comment(addr, text)` |
+| UI | `navigate(addr)` moves the user's view |
+| Paging | `read_result(id, offset)` |
+
+Everything is read-only except the annotations. Emulation stays inside
+Unicorn; no tool runs target or lifted code natively. Every turn has a step
+cap and every tool a time limit.
+
+## Phases
+
+1. Viewer: service library, server, open, functions, disassembly, hex, synced cursor, themes.
+2. Lifting: lift jobs with options, the four output views, diagnostics, syntax highlighting.
+3. Address maps: `mach` lines, then debug locations through LLVM IR, -O2 and assembly.
+4. Agent: tool registry, loop against llama-server, agent pane, emulation and transform tools, annotations.
+5. Later: CFG graph view, a diff between two option sets, a difftest button, MCP export of the tool registry, `kraftwerk-lift` built on `LiftPipeline` so the two cannot drift apart.
+
+## Building and running
+
+```
+ninja -C build kraftwerk-server
+cd web && npm install && npm run build      # once, and after frontend changes
+build/bin/kraftwerk-server --web=web/dist [--port=8765] [BINARY]
+```
+
+Then open `http://127.0.0.1:8765`. For frontend development, `npm run dev`
+in `web/` serves on port 5173 and proxies `/api` to the server.

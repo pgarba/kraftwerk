@@ -1,0 +1,720 @@
+//===- Session.cpp - A loaded binary for the UI and the agent -------------===//
+
+#include "kraftwerk/Service/Session.h"
+
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+
+using namespace kraftwerk;
+using namespace kraftwerk::service;
+
+llvm::Expected<std::unique_ptr<Session>>
+Session::open(const std::string &path) {
+  auto img = BinaryImage::load(path);
+  if (!img)
+    return img.takeError();
+  if (img->arch() != BinaryImage::Arch::X86_64)
+    return llvm::createStringError("only x86-64 binaries are supported");
+  std::unique_ptr<Session> s(new Session());
+  s->filePath = path;
+  if (auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,
+                                             /*RequiresNullTerminator=*/false))
+    s->pe = (*buf)->getBufferSize() > 2 && (*buf)->getBuffer().starts_with("MZ");
+  s->original = std::move(*img);
+  s->current = std::make_shared<const BinaryImage>(s->original);
+  s->openDatabase();
+  return s;
+}
+
+std::shared_ptr<const BinaryImage> Session::image() const {
+  std::lock_guard<std::mutex> g(mu);
+  return current;
+}
+
+std::optional<LoaderRun> Session::loaderRun() const {
+  std::lock_guard<std::mutex> g(mu);
+  return loader;
+}
+
+uint64_t Session::imageBase() const {
+  auto img = image();
+  return img->segments().empty() ? 0
+                                 : img->segments().front().addr & ~0xFFFFull;
+}
+
+llvm::Expected<LoaderRun> Session::runLoader(const EmulateOptions &opts,
+                                             bool anyway) {
+  auto run = emulateLoader(original, opts);
+  if (!run)
+    return run.takeError();
+  if (run->handedOver || anyway) {
+    auto img = std::make_shared<BinaryImage>(original);
+    applyLoaderRun(*img, *run);
+    std::lock_guard<std::mutex> g(mu);
+    current = std::move(img);
+    loader = *run;
+    imageState = 1; // summaries of the emulated state are kept apart
+  }
+  std::lock_guard<std::mutex> g(indexMu);
+  functionsBuilt = xrefsBuilt = stringsBuilt = false;
+  return run;
+}
+
+//===----------------------------------------------------------------------===//
+// Annotations
+//===----------------------------------------------------------------------===//
+
+std::string Session::nameAt(uint64_t addr) const {
+  {
+    std::lock_guard<std::mutex> g(mu);
+    auto it = userNames.find(addr);
+    if (it != userNames.end())
+      return it->second;
+  }
+  auto img = image();
+  if (auto s = img->symbolAt(addr))
+    return *s;
+  if (auto imp = img->importAt(addr))
+    return "__imp_" + *imp;
+  return "";
+}
+
+std::string Session::displayName(uint64_t addr) const {
+  std::string n = nameAt(addr);
+  return n.empty() ? "sub_" + llvm::utohexstr(addr, /*LowerCase=*/true) : n;
+}
+
+std::optional<uint64_t> Session::addressOf(const std::string &s) const {
+  llvm::StringRef r = llvm::StringRef(s).trim();
+  uint64_t a = 0;
+  llvm::StringRef hex = r;
+  if (hex.consume_front("0x") || hex.consume_front("0X")) {
+    if (!hex.getAsInteger(16, a))
+      return a;
+    return std::nullopt;
+  }
+  if (r.consume_front("sub_") || r.consume_front("loc_")) {
+    if (!r.getAsInteger(16, a))
+      return a;
+    return std::nullopt;
+  }
+  {
+    std::lock_guard<std::mutex> g(mu);
+    for (auto &[addr, name] : userNames)
+      if (name == s)
+        return addr;
+  }
+  if (auto a2 = image()->symbolAddress(s))
+    return *a2;
+  // Bare hex without a prefix.
+  if (!llvm::StringRef(s).getAsInteger(16, a))
+    return a;
+  return std::nullopt;
+}
+
+void Session::setName(uint64_t addr, const std::string &name) {
+  {
+    std::lock_guard<std::mutex> g(mu);
+    if (name.empty())
+      userNames.erase(addr);
+    else
+      userNames[addr] = name;
+  }
+  {
+    std::lock_guard<std::mutex> g(indexMu);
+    bool found = false;
+    for (FunctionInfo &f : funcs)
+      if (f.addr == addr) {
+        f.name = displayName(addr);
+        found = true;
+      }
+    // A newly named address in code becomes a function (rebuilt lazily).
+    if (!found && !name.empty() && image()->isExecutable(addr))
+      functionsBuilt = xrefsBuilt = false;
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  if (name.empty()) {
+    sqlite3_prepare_v2(db, "DELETE FROM names WHERE addr=?", -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, int64_t(addr));
+  } else {
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO names VALUES(?,?)", -1, &st,
+                       nullptr);
+    sqlite3_bind_int64(st, 1, int64_t(addr));
+    sqlite3_bind_text(st, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+  }
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+void Session::setComment(uint64_t addr, const std::string &text) {
+  {
+    std::lock_guard<std::mutex> g(mu);
+    if (text.empty())
+      userComments.erase(addr);
+    else
+      userComments[addr] = text;
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  if (text.empty()) {
+    sqlite3_prepare_v2(db, "DELETE FROM comments WHERE addr=?", -1, &st,
+                       nullptr);
+    sqlite3_bind_int64(st, 1, int64_t(addr));
+  } else {
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO comments VALUES(?,?)", -1,
+                       &st, nullptr);
+    sqlite3_bind_int64(st, 1, int64_t(addr));
+    sqlite3_bind_text(st, 2, text.c_str(), -1, SQLITE_TRANSIENT);
+  }
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+std::map<uint64_t, std::string> Session::names() const {
+  std::lock_guard<std::mutex> g(mu);
+  return userNames;
+}
+
+std::map<uint64_t, std::string> Session::comments() const {
+  std::lock_guard<std::mutex> g(mu);
+  return userComments;
+}
+
+std::string Session::extra(const std::string &key) const {
+  std::lock_guard<std::mutex> g(mu);
+  auto it = extras.find(key);
+  return it == extras.end() ? "" : it->second;
+}
+
+void Session::setExtra(const std::string &key, const std::string &json) {
+  {
+    std::lock_guard<std::mutex> g(mu);
+    extras[key] = json;
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO extra VALUES(?,?)", -1, &st,
+                     nullptr);
+  sqlite3_bind_text(st, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(st, 2, json.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+//===----------------------------------------------------------------------===//
+// Project database
+//===----------------------------------------------------------------------===//
+
+Session::~Session() {
+  std::lock_guard<std::mutex> g(dbMu);
+  if (db)
+    sqlite3_close(db);
+}
+
+bool Session::dbExec(const char *sql) const {
+  char *err = nullptr;
+  if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+    llvm::errs() << "database: " << (err ? err : "error") << "\n";
+    sqlite3_free(err);
+    return false;
+  }
+  return true;
+}
+
+void Session::openDatabase() {
+  dbPath = filePath + ".kraftwerk.db";
+  bool fresh = !llvm::sys::fs::exists(dbPath);
+  if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
+    llvm::errs() << dbPath << ": " << sqlite3_errmsg(db) << "\n";
+    sqlite3_close(db);
+    db = nullptr;
+    return;
+  }
+  sqlite3_busy_timeout(db, 5000);
+  dbExec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+         "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
+         "CREATE TABLE IF NOT EXISTS names(addr INTEGER PRIMARY KEY, name TEXT);"
+         "CREATE TABLE IF NOT EXISTS comments(addr INTEGER PRIMARY KEY, text TEXT);"
+         "CREATE TABLE IF NOT EXISTS extra(key TEXT PRIMARY KEY, json TEXT);"
+         "CREATE TABLE IF NOT EXISTS summaries(conv INTEGER, state INTEGER,"
+         " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
+         " returns_rax INTEGER, complete INTEGER, source TEXT,"
+         " PRIMARY KEY(conv, state, addr));");
+  // Summaries belong to the exact bytes: drop them if the file changed.
+  llvm::sys::fs::file_status stat;
+  std::string stamp;
+  if (!llvm::sys::fs::status(filePath, stat))
+    stamp = std::to_string(stat.getSize()) + ":" +
+            std::to_string(stat.getLastModificationTime()
+                               .time_since_epoch()
+                               .count());
+  std::string old;
+  {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='file'", -1, &st,
+                       nullptr);
+    if (sqlite3_step(st) == SQLITE_ROW)
+      old = reinterpret_cast<const char *>(sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+  }
+  if (!old.empty() && old != stamp)
+    dbExec("DELETE FROM summaries;");
+  {
+    sqlite3_stmt *st = nullptr;
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO meta VALUES('file', ?)", -1,
+                       &st, nullptr);
+    sqlite3_bind_text(st, 1, stamp.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+  }
+
+  auto text = [](sqlite3_stmt *st, int i) {
+    const unsigned char *t = sqlite3_column_text(st, i);
+    return t ? std::string(reinterpret_cast<const char *>(t)) : std::string();
+  };
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db, "SELECT addr, name FROM names", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    userNames[uint64_t(sqlite3_column_int64(st, 0))] = text(st, 1);
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db, "SELECT addr, text FROM comments", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    userComments[uint64_t(sqlite3_column_int64(st, 0))] = text(st, 1);
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db, "SELECT key, json FROM extra", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    extras[text(st, 0)] = text(st, 1);
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db,
+                     "SELECT conv, state, addr, int_args, fp_args, stack_args,"
+                     " returns_rax, complete, source FROM summaries",
+                     -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    CallSummary c;
+    c.intArgs = unsigned(sqlite3_column_int(st, 3));
+    c.fpArgs = unsigned(sqlite3_column_int(st, 4));
+    c.stackArgs = unsigned(sqlite3_column_int(st, 5));
+    c.returnsRax = sqlite3_column_int(st, 6);
+    c.complete = sqlite3_column_int(st, 7);
+    c.source = text(st, 8);
+    sums[{sqlite3_column_int(st, 0), sqlite3_column_int(st, 1)}]
+        [uint64_t(sqlite3_column_int64(st, 2))] = c;
+  }
+  sqlite3_finalize(st);
+  if (fresh)
+    importLegacyJson();
+}
+
+/// Names and comments from the JSON sidecar of earlier versions.
+void Session::importLegacyJson() {
+  auto buf = llvm::MemoryBuffer::getFile(filePath + ".kraftwerk.json");
+  if (!buf)
+    return;
+  auto v = llvm::json::parse((*buf)->getBuffer());
+  if (!v) {
+    llvm::consumeError(v.takeError());
+    return;
+  }
+  const llvm::json::Object *root = v->getAsObject();
+  if (!root)
+    return;
+  auto readMap = [&](llvm::StringRef key, bool names) {
+    if (const llvm::json::Object *o = root->getObject(key))
+      for (auto &[k, val] : *o) {
+        uint64_t a;
+        llvm::StringRef ks = k;
+        ks.consume_front("0x");
+        if (!ks.getAsInteger(16, a))
+          if (auto str = val.getAsString()) {
+            if (names)
+              setName(a, str->str());
+            else
+              setComment(a, str->str());
+          }
+      }
+  };
+  readMap("names", true);
+  readMap("comments", false);
+  if (const llvm::json::Object *o = root->getObject("extra"))
+    for (auto &[k, val] : *o) {
+      std::string t;
+      llvm::raw_string_ostream os(t);
+      os << val;
+      setExtra(k.str(), t);
+    }
+}
+
+std::optional<CallSummary> Session::summary(x86::Convention conv,
+                                            uint64_t addr) const {
+  std::lock_guard<std::mutex> g(mu);
+  auto it = sums.find({int(conv), imageState});
+  if (it == sums.end())
+    return std::nullopt;
+  auto s = it->second.find(addr);
+  if (s == it->second.end())
+    return std::nullopt;
+  return s->second;
+}
+
+std::map<uint64_t, CallSummary> Session::summaries(x86::Convention conv) const {
+  std::lock_guard<std::mutex> g(mu);
+  auto it = sums.find({int(conv), imageState});
+  return it == sums.end() ? std::map<uint64_t, CallSummary>{} : it->second;
+}
+
+void Session::setSummaries(
+    x86::Convention conv,
+    const std::vector<std::pair<uint64_t, CallSummary>> &list) {
+  int state;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    state = imageState;
+    auto &m = sums[{int(conv), state}];
+    for (auto &[a, c] : list)
+      m[a] = c;
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db || list.empty())
+    return;
+  dbExec("BEGIN;");
+  sqlite3_stmt *st = nullptr;
+  sqlite3_prepare_v2(db,
+                     "INSERT OR REPLACE INTO summaries VALUES(?,?,?,?,?,?,?,?,?)",
+                     -1, &st, nullptr);
+  for (auto &[a, c] : list) {
+    sqlite3_bind_int(st, 1, int(conv));
+    sqlite3_bind_int(st, 2, state);
+    sqlite3_bind_int64(st, 3, int64_t(a));
+    sqlite3_bind_int(st, 4, int(c.intArgs));
+    sqlite3_bind_int(st, 5, int(c.fpArgs));
+    sqlite3_bind_int(st, 6, int(c.stackArgs));
+    sqlite3_bind_int(st, 7, c.returnsRax);
+    sqlite3_bind_int(st, 8, c.complete);
+    sqlite3_bind_text(st, 9, c.source.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(st);
+    sqlite3_reset(st);
+  }
+  sqlite3_finalize(st);
+  dbExec("COMMIT;");
+}
+
+void Session::clearSummaries() {
+  {
+    std::lock_guard<std::mutex> g(mu);
+    sums.erase({0, imageState});
+    sums.erase({1, imageState});
+    sums.erase({2, imageState});
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (db)
+    dbExec("DELETE FROM summaries;");
+}
+
+//===----------------------------------------------------------------------===//
+// Indexes
+//===----------------------------------------------------------------------===//
+
+void Session::buildFunctions() {
+  if (functionsBuilt)
+    return;
+  auto img = image();
+  funcs.clear();
+  for (uint64_t a : img->functions()) {
+    FunctionExtent ext = disasm.walk(*img, a, 5000);
+    FunctionInfo f;
+    f.addr = a;
+    f.size = ext.end - a;
+    f.instructions = ext.instructions.size();
+    f.name = displayName(a);
+    funcs.push_back(std::move(f));
+  }
+  // User-named addresses that are not known starts count as functions.
+  for (auto &[a, n] : names())
+    if (img->isExecutable(a) &&
+        !std::binary_search(img->functions().begin(), img->functions().end(),
+                            a)) {
+      FunctionExtent ext = disasm.walk(*img, a, 5000);
+      funcs.push_back({a, ext.end - a, unsigned(ext.instructions.size()), n});
+    }
+  llvm::sort(funcs, [](auto &x, auto &y) { return x.addr < y.addr; });
+  functionsBuilt = true;
+}
+
+std::vector<FunctionInfo> Session::functions() {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildFunctions();
+  return funcs;
+}
+
+std::optional<uint64_t> Session::functionContaining(uint64_t addr) {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildFunctions();
+  auto it = std::upper_bound(
+      funcs.begin(), funcs.end(), addr,
+      [](uint64_t a, const FunctionInfo &f) { return a < f.addr; });
+  // Walk back a few entries: extents can overlap (shared tails).
+  for (int i = 0; i < 8 && it != funcs.begin(); ++i) {
+    --it;
+    if (addr >= it->addr && addr < it->addr + std::max<uint64_t>(it->size, 1))
+      return it->addr;
+  }
+  return std::nullopt;
+}
+
+void Session::buildXrefs() {
+  if (xrefsBuilt)
+    return;
+  buildFunctions();
+  auto img = image();
+  xrefs.clear();
+  for (const FunctionInfo &f : funcs) {
+    FunctionExtent ext = disasm.walk(*img, f.addr, 5000);
+    for (uint64_t a : ext.instructions) {
+      Insn in = disasm.decode(*img, a);
+      if (in.target) {
+        XrefKind k = in.kind == Insn::Kind::Call ? XrefKind::Call
+                                                 : XrefKind::Jump;
+        xrefs[*in.target].push_back({a, f.addr, k});
+      }
+      if (in.memRef)
+        xrefs[*in.memRef].push_back({a, f.addr, XrefKind::Data});
+    }
+  }
+  for (auto &[t, v] : xrefs) {
+    llvm::sort(v, [](auto &x, auto &y) { return x.from < y.from; });
+    v.erase(std::unique(v.begin(), v.end(),
+                        [](auto &x, auto &y) { return x.from == y.from; }),
+            v.end());
+  }
+  xrefsBuilt = true;
+}
+
+std::vector<Xref> Session::xrefsTo(uint64_t addr) {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildXrefs();
+  auto it = xrefs.find(addr);
+  return it == xrefs.end() ? std::vector<Xref>{} : it->second;
+}
+
+std::vector<StringRefInfo> Session::strings() {
+  std::lock_guard<std::mutex> g(indexMu);
+  if (stringsBuilt)
+    return strs;
+  strs.clear();
+  auto img = image();
+  auto printable = [](uint8_t c) {
+    return (c >= 0x20 && c < 0x7f) || c == '\t' || c == '\n' || c == '\r';
+  };
+  for (const auto &seg : img->segments()) {
+    const auto &b = seg.bytes;
+    // ASCII
+    for (size_t i = 0; i < b.size();) {
+      size_t j = i;
+      while (j < b.size() && printable(b[j]))
+        ++j;
+      if (j - i >= 5 && (j == b.size() || b[j] == 0))
+        strs.push_back(
+            {seg.addr + i, std::string(b.begin() + i, b.begin() + j), false});
+      i = j + 1;
+    }
+    // UTF-16LE (ASCII range)
+    for (size_t i = 0; i + 1 < b.size();) {
+      size_t j = i;
+      while (j + 1 < b.size() && printable(b[j]) && b[j + 1] == 0)
+        j += 2;
+      if ((j - i) / 2 >= 5) {
+        std::string t;
+        for (size_t k = i; k < j; k += 2)
+          t += char(b[k]);
+        strs.push_back({seg.addr + i, std::move(t), true});
+        i = j;
+      } else {
+        i += 2;
+      }
+    }
+  }
+  llvm::sort(strs, [](auto &x, auto &y) { return x.addr < y.addr; });
+  strIndex.clear();
+  for (size_t i = 0; i < strs.size(); ++i)
+    strIndex.emplace(strs[i].addr, i);
+  stringsBuilt = true;
+  return strs;
+}
+
+std::optional<StringRefInfo> Session::stringAt(uint64_t addr) {
+  strings();
+  std::lock_guard<std::mutex> g(indexMu);
+  auto it = strIndex.find(addr);
+  if (it == strIndex.end())
+    return std::nullopt;
+  return strs[it->second];
+}
+
+bool Session::hasDataRef(uint64_t addr) {
+  std::lock_guard<std::mutex> g(indexMu);
+  buildXrefs();
+  auto it = xrefs.find(addr);
+  if (it == xrefs.end())
+    return false;
+  for (const Xref &x : it->second)
+    if (x.kind == XrefKind::Data)
+      return true;
+  return false;
+}
+
+namespace {
+std::string quoteForListing(llvm::StringRef s) {
+  std::string out = "\"";
+  for (char c : s) {
+    if (c == '\n')
+      out += "\\n";
+    else if (c == '\r')
+      out += "\\r";
+    else if (c == '\t')
+      out += "\\t";
+    else if (c == '"')
+      out += "\\\"";
+    else
+      out += c;
+  }
+  return out + "\"";
+}
+} // namespace
+
+std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
+  auto img = image();
+  strings(); // build the string index before taking the lock below
+  std::vector<Insn> out;
+  const BinaryImage::Segment *seg = nullptr;
+  auto segFor = [&](uint64_t a) -> const BinaryImage::Segment * {
+    for (const auto &s : img->segments())
+      if (a >= s.addr && a < s.addr + s.bytes.size())
+        return &s;
+    return nullptr;
+  };
+  // Next string start at or after `a` (to stop folding runs before it).
+  auto nextString = [&](uint64_t a) -> uint64_t {
+    std::lock_guard<std::mutex> g(indexMu);
+    auto it = strIndex.lower_bound(a);
+    return it == strIndex.end() ? ~0ull : it->first;
+  };
+  uint64_t a = addr;
+  while (out.size() < count) {
+    if (!seg || a < seg->addr || a >= seg->addr + seg->bytes.size())
+      seg = segFor(a);
+    if (!seg)
+      break;
+    uint64_t segEnd = seg->addr + seg->bytes.size();
+    const uint8_t *p = seg->bytes.data() + (a - seg->addr);
+    uint64_t avail = segEnd - a;
+
+    // A detected string (in code only where referenced or asked for).
+    if (auto str = stringAt(a);
+        str && (!seg->executable || a == addr || hasDataRef(a))) {
+      Insn d;
+      d.addr = a;
+      d.kind = Insn::Kind::Data;
+      uint64_t n = str->text.size();
+      uint64_t len = str->wide ? 2 * n : n;
+      bool term = len + (str->wide ? 2 : 1) <= avail &&
+                  p[len] == 0 && (!str->wide || p[len + 1] == 0);
+      if (term)
+        len += str->wide ? 2 : 1;
+      d.length = unsigned(len);
+      d.mnemonic = str->wide ? "du" : "db";
+      d.text = d.mnemonic + " " + quoteForListing(str->text) + (term ? ", 0" : "");
+      d.bytes.assign(p, p + std::min<uint64_t>(len, 16));
+      out.push_back(std::move(d));
+      a += len;
+      continue;
+    }
+    if (seg->executable) {
+      Insn in = disasm.decode(*img, a);
+      a += in.length;
+      out.push_back(std::move(in));
+      continue;
+    }
+    Insn d;
+    d.addr = a;
+    d.kind = Insn::Kind::Data;
+    // Pointer into the image.
+    if (a % 8 == 0 && avail >= 8) {
+      uint64_t v = 0;
+      for (int j = 0; j < 8; ++j)
+        v |= uint64_t(p[j]) << (8 * j);
+      if (v && segFor(v)) {
+        d.length = 8;
+        d.mnemonic = "dq";
+        d.text = llvm::formatv("dq {0:x}", v).str();
+        d.memRef = v;
+        d.bytes.assign(p, p + 8);
+        out.push_back(std::move(d));
+        a += 8;
+        continue;
+      }
+    }
+    // Aligned 32-bit value: an RVA into the image (PE tables), or a small
+    // integer (upper byte zero).
+    if (a % 4 == 0 && avail >= 4 && p[0] | p[1] | p[2] | p[3]) {
+      uint32_t v = uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 |
+                   uint32_t(p[3]) << 24;
+      uint64_t base = imageBase();
+      bool rva = pe && base && v >= 0x1000 && segFor(base + v);
+      if (rva || p[3] == 0) {
+        d.length = 4;
+        d.mnemonic = "dd";
+        if (rva) {
+          d.text = llvm::formatv("dd rva {0:x}", base + v).str();
+          d.memRef = base + v;
+        } else {
+          d.text = llvm::formatv("dd {0:x}", v).str();
+        }
+        d.bytes.assign(p, p + 4);
+        out.push_back(std::move(d));
+        a += 4;
+        continue;
+      }
+    }
+    // Run of zeros, folded up to the next string or the end of the segment.
+    if (p[0] == 0) {
+      uint64_t stop = std::min(segEnd, nextString(a + 1));
+      uint64_t n = 1;
+      while (a + n < stop && p[n] == 0 && n < 0x100000)
+        ++n;
+      if (n >= 4) {
+        // Keep pointers visible: end the run at an 8-aligned non-zero qword.
+        d.length = unsigned(n);
+        d.mnemonic = "db";
+        d.text = llvm::formatv("db {0:x} dup(0)", n).str();
+        d.bytes.assign(p, p + std::min<uint64_t>(n, 8));
+        out.push_back(std::move(d));
+        a += n;
+        continue;
+      }
+    }
+    d.length = 1;
+    d.mnemonic = "db";
+    d.text = llvm::formatv("db 0x{0:x-2}", p[0]).str();
+    if (p[0] >= 0x20 && p[0] < 0x7f)
+      d.text += std::string("    ; '") + char(p[0]) + "'";
+    d.bytes = {p[0]};
+    out.push_back(std::move(d));
+    a += 1;
+  }
+  return out;
+}

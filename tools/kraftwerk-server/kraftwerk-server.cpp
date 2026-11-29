@@ -1,0 +1,1676 @@
+//===- kraftwerk-server.cpp - Kraftwerk Studio backend ---------------------===//
+//
+//   kraftwerk-server [BINARY] [--port=8765] [--web=web/dist]
+//                    [--llm=http://127.0.0.1:8080/v1] [--model=NAME]
+//
+// Serves the web UI (docs/webui.md) and its JSON API on 127.0.0.1: binary
+// browsing, lift jobs and the agent loop against a local OpenAI-compatible
+// LLM endpoint (llama.cpp's llama-server).
+//
+//===----------------------------------------------------------------------===//
+
+#include "kraftwerk/Service/Analysis.h"
+#include "kraftwerk/Service/Disassembler.h"
+#include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Service/Tools.h"
+
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include "httplib.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <chrono>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+using namespace kraftwerk;
+using namespace kraftwerk::service;
+namespace json = llvm::json;
+using llvm::formatv;
+
+static llvm::cl::opt<std::string> inputFile(llvm::cl::Positional,
+                                            llvm::cl::Optional,
+                                            llvm::cl::desc("[binary]"));
+static llvm::cl::opt<unsigned> port("port", llvm::cl::init(8765),
+                                    llvm::cl::desc("port on 127.0.0.1"));
+static llvm::cl::opt<std::string> host(
+    "host", llvm::cl::init("127.0.0.1"),
+    llvm::cl::desc("address to listen on (keep it local: the API reads and "
+                   "writes files)"));
+static llvm::cl::opt<std::string> webDir(
+    "web", llvm::cl::init(""),
+    llvm::cl::desc("directory of the built frontend (web/dist)"));
+static llvm::cl::opt<std::string> llmEndpoint(
+    "llm", llvm::cl::init("http://127.0.0.1:8080/v1"),
+    llvm::cl::desc("OpenAI-compatible endpoint (llama-server)"));
+static llvm::cl::opt<std::string> llmModel("model", llvm::cl::init(""),
+                                           llvm::cl::desc("model name"));
+
+namespace {
+
+std::string hex(uint64_t v) { return formatv("{0:x}", v).str(); }
+
+std::optional<uint64_t> parseAddr(llvm::StringRef s) {
+  s = s.trim();
+  uint64_t a;
+  if (s.consume_front("0x") || s.consume_front("0X")) {
+    if (!s.getAsInteger(16, a))
+      return a;
+    return std::nullopt;
+  }
+  if (!s.getAsInteger(16, a))
+    return a;
+  return std::nullopt;
+}
+
+void sendJson(httplib::Response &res, json::Value v, int status = 200) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  os << v;
+  res.status = status;
+  res.set_content(s, "application/json");
+}
+
+void sendError(httplib::Response &res, const std::string &msg,
+               int status = 400) {
+  sendJson(res, json::Object{{"error", msg}}, status);
+}
+
+std::optional<json::Object> parseBody(const httplib::Request &req,
+                                      httplib::Response &res) {
+  auto v = json::parse(req.body.empty() ? "{}" : req.body);
+  if (!v) {
+    sendError(res, "invalid JSON: " + llvm::toString(v.takeError()));
+    return std::nullopt;
+  }
+  if (auto *o = v->getAsObject())
+    return std::move(*o);
+  sendError(res, "expected a JSON object");
+  return std::nullopt;
+}
+
+json::Value viewJson(const TextView &v) {
+  json::Array addrs;
+  for (uint64_t a : v.lineAddrs)
+    addrs.push_back(a ? hex(a) : std::string());
+  return json::Object{{"text", v.text}, {"addrs", std::move(addrs)}};
+}
+
+json::Value insnJson(Session &s, const Insn &in,
+                     const std::map<uint64_t, std::string> &comments) {
+  static const char *kinds[] = {"other", "jump",  "cjump", "call",
+                                "ret",   "ijump", "icall", "invalid", "trap", "data"};
+  json::Object o{{"addr", hex(in.addr)},
+                 {"len", in.length},
+                 {"bytes", llvm::toHex(in.bytes, /*LowerCase=*/true)},
+                 {"text", in.text},
+                 {"mnemonic", in.mnemonic},
+                 {"kind", kinds[int(in.kind)]}};
+  if (in.target) {
+    o["target"] = hex(*in.target);
+    std::string n = s.nameAt(*in.target);
+    if (!n.empty())
+      o["targetName"] = n;
+  }
+  if (in.memRef) {
+    o["ref"] = hex(*in.memRef);
+    std::string n = s.nameAt(*in.memRef);
+    if (!n.empty())
+      o["refName"] = n;
+  }
+  std::string label = s.nameAt(in.addr);
+  if (!label.empty())
+    o["label"] = label;
+  auto c = comments.find(in.addr);
+  if (c != comments.end())
+    o["comment"] = c->second;
+  return o;
+}
+
+//===----------------------------------------------------------------------===//
+// Server state
+//===----------------------------------------------------------------------===//
+
+struct Job {
+  std::atomic<bool> cancel{false};
+  AnalysisProgress callees; // callee summaries before the lift
+  std::atomic<bool> done{false};
+  uint64_t addr = 0;
+  std::chrono::steady_clock::time_point started;
+  LiftResult result;
+};
+
+struct AgentConfig {
+  std::string endpoint;
+  std::string model;
+  double temperature = 0.2;
+  unsigned maxSteps = 24;
+  unsigned maxToolChars = 8000;
+  std::string apiKey;
+};
+
+struct State {
+  std::mutex mu;
+  std::shared_ptr<Session> session;
+  std::map<std::string, std::shared_ptr<Job>> jobs;
+  std::deque<std::string> jobOrder;
+  unsigned nextJob = 1;
+  AgentConfig agent;
+  ResultStore results;
+  std::atomic<bool> agentCancel{false};
+  std::shared_ptr<AnalysisProgress> analysis; // whole-binary analysis
+  std::shared_ptr<struct NamingJob> naming;   // agent naming of all functions
+  x86::Convention analysisConv = x86::Convention::Win64;
+
+  std::shared_ptr<Session> current() {
+    std::lock_guard<std::mutex> g(mu);
+    return session;
+  }
+};
+
+State state;
+
+json::Value sessionJson(Session &s) {
+  auto img = s.image();
+  json::Array segs;
+  for (const auto &seg : img->segments())
+    segs.push_back(json::Object{{"addr", hex(seg.addr)},
+                                {"name", seg.name},
+                                {"size", int64_t(seg.bytes.size())},
+                                {"exec", seg.executable},
+                                {"write", seg.writable}});
+  auto loader = s.loaderRun();
+  json::Object o{{"path", s.path()},
+                 {"name", llvm::sys::path::filename(s.path()).str()},
+                 {"format", s.isPE() ? "PE" : "ELF"},
+                 {"abi", s.isPE() ? "win64" : "sysv"},
+                 {"entry", hex(img->entryPoint())},
+                 {"base", hex(s.imageBase())},
+                 {"functions", int64_t(img->functions().size())},
+                 {"imports", int64_t(img->importSlots().size())},
+                 {"segments", std::move(segs)}};
+  if (loader)
+    o["loader"] = json::Object{{"stopReason", loader->stopReason},
+                               {"stoppedAt", hex(loader->stoppedAt)},
+                               {"apiCalls", int64_t(loader->apiLog.size())},
+                               {"slots", int64_t(loader->resolvedSlots.size())}};
+  else
+    o["loader"] = nullptr;
+  return o;
+}
+
+json::Value agentConfigJson() {
+  std::lock_guard<std::mutex> g(state.mu);
+  const AgentConfig &c = state.agent;
+  return json::Object{{"endpoint", c.endpoint},
+                      {"model", c.model},
+                      {"temperature", c.temperature},
+                      {"maxSteps", c.maxSteps},
+                      {"maxToolChars", c.maxToolChars},
+                      {"hasApiKey", !c.apiKey.empty()}};
+}
+
+//===--- Recently opened binaries (~/.config/kraftwerk/recent.json) -------===//
+
+std::string recentFile() {
+  llvm::SmallString<256> p;
+  if (const char *x = getenv("XDG_CONFIG_HOME"))
+    p = x;
+  else if (const char *home = getenv("HOME"))
+    llvm::sys::path::append(p, home, ".config");
+  else
+    return "";
+  llvm::sys::path::append(p, "kraftwerk", "recent.json");
+  return p.str().str();
+}
+
+json::Array loadRecent() {
+  std::string f = recentFile();
+  auto buf = llvm::MemoryBuffer::getFile(f);
+  if (!buf)
+    return {};
+  auto v = json::parse((*buf)->getBuffer());
+  if (!v) {
+    llvm::consumeError(v.takeError());
+    return {};
+  }
+  if (auto *a = v->getAsArray())
+    return std::move(*a);
+  return {};
+}
+
+void addRecent(Session &s) {
+  std::string f = recentFile();
+  if (f.empty())
+    return;
+  json::Array old = loadRecent();
+  json::Array out;
+  out.push_back(json::Object{
+      {"path", s.path()},
+      {"name", llvm::sys::path::filename(s.path()).str()},
+      {"format", s.isPE() ? "PE" : "ELF"},
+      {"opened", int64_t(std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count())}});
+  for (json::Value &v : old) {
+    auto *o = v.getAsObject();
+    if (!o || o->getString("path").value_or("") == s.path())
+      continue;
+    if (out.size() >= 10)
+      break;
+    out.push_back(std::move(v));
+  }
+  llvm::sys::fs::create_directories(llvm::sys::path::parent_path(f));
+  std::error_code ec;
+  llvm::raw_fd_ostream os(f, ec);
+  if (!ec)
+    os << llvm::formatv("{0:2}", json::Value(std::move(out)));
+}
+
+bool openSession(const std::string &path, std::string &err) {
+  auto s = Session::open(path);
+  if (!s) {
+    err = llvm::toString(s.takeError());
+    return false;
+  }
+  std::shared_ptr<Session> sp = std::move(*s);
+  addRecent(*sp);
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    state.session = sp;
+    state.results = {};
+  }
+  // Build the indexes in the background so the first requests are fast.
+  std::thread([sp] {
+    sp->functions();
+  }).detach();
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Agent loop
+//===----------------------------------------------------------------------===//
+
+struct Endpoint {
+  std::string origin; // scheme://host:port
+  std::string prefix; // path prefix, e.g. /v1
+};
+
+Endpoint splitEndpoint(llvm::StringRef url) {
+  Endpoint e;
+  size_t scheme = url.find("://");
+  size_t pathStart =
+      url.find('/', scheme == llvm::StringRef::npos ? 0 : scheme + 3);
+  if (pathStart == llvm::StringRef::npos) {
+    e.origin = url.str();
+  } else {
+    e.origin = url.substr(0, pathStart).str();
+    e.prefix = url.substr(pathStart).rtrim('/').str();
+  }
+  return e;
+}
+
+bool isLocalEndpoint(llvm::StringRef url) {
+  return url.contains("://127.") || url.contains("://localhost") ||
+         url.contains("://[::1]");
+}
+
+class EventStream {
+public:
+  explicit EventStream(httplib::DataSink &sink) : sink(sink) {}
+  bool send(llvm::StringRef type, json::Value data) {
+    std::string s;
+    llvm::raw_string_ostream os(s);
+    os << "event: " << type << "\ndata: " << data << "\n\n";
+    if (!ok)
+      return false;
+    if (!sink.is_writable() || !sink.write(s.data(), s.size()))
+      ok = false;
+    return ok;
+  }
+  bool alive() const { return ok; }
+
+private:
+  httplib::DataSink &sink;
+  bool ok = true;
+};
+
+/// One streamed chat completion. Returns the assistant message (content
+/// and tool_calls) or an error string.
+std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
+                                             const json::Array &messages,
+                                             EventStream &ev,
+                                             std::string &error) {
+  Endpoint ep = splitEndpoint(cfg.endpoint);
+  httplib::Client cli(ep.origin);
+  cli.set_connection_timeout(10);
+  cli.set_read_timeout(900);
+  cli.set_write_timeout(60);
+
+  json::Object body{{"messages", json::Array(messages)},
+                    {"tools", toolSchemas()},
+                    {"tool_choice", "auto"},
+                    {"stream", true},
+                    {"temperature", cfg.temperature}};
+  if (!cfg.model.empty())
+    body["model"] = cfg.model;
+  std::string bodyText;
+  {
+    llvm::raw_string_ostream os(bodyText);
+    os << json::Value(std::move(body));
+  }
+
+  std::string content, reasoning, pending;
+  struct Call {
+    std::string id, name, args;
+  };
+  std::map<int64_t, Call> calls;
+  std::string finish;
+
+  auto handleData = [&](llvm::StringRef data) {
+    if (data == "[DONE]")
+      return;
+    auto v = json::parse(data);
+    if (!v) {
+      llvm::consumeError(v.takeError());
+      return;
+    }
+    const json::Object *o = v->getAsObject();
+    if (!o)
+      return;
+    if (const json::Object *err = o->getObject("error")) {
+      if (auto m = err->getString("message"))
+        error = m->str();
+      return;
+    }
+    const json::Array *choices = o->getArray("choices");
+    if (!choices || choices->empty())
+      return;
+    const json::Object *ch = (*choices)[0].getAsObject();
+    if (!ch)
+      return;
+    if (auto f = ch->getString("finish_reason"))
+      finish = f->str();
+    const json::Object *delta = ch->getObject("delta");
+    if (!delta)
+      return;
+    if (auto c = delta->getString("content"); c && !c->empty()) {
+      content += c->str();
+      ev.send("token", json::Object{{"text", c->str()}});
+    }
+    if (auto r = delta->getString("reasoning_content"); r && !r->empty()) {
+      reasoning += r->str();
+      ev.send("reasoning", json::Object{{"text", r->str()}});
+    }
+    if (const json::Array *tcs = delta->getArray("tool_calls"))
+      for (const json::Value &tv : *tcs) {
+        const json::Object *tc = tv.getAsObject();
+        if (!tc)
+          continue;
+        int64_t idx = tc->getInteger("index").value_or(int64_t(calls.size()));
+        Call &call = calls[idx];
+        if (auto id = tc->getString("id"))
+          call.id = id->str();
+        if (const json::Object *fn = tc->getObject("function")) {
+          if (auto n = fn->getString("name"))
+            call.name += n->str();
+          if (auto a = fn->getString("arguments"))
+            call.args += a->str();
+        }
+      }
+  };
+
+  httplib::Request req;
+  req.method = "POST";
+  req.path = ep.prefix + "/chat/completions";
+  req.set_header("Content-Type", "application/json");
+  req.set_header("Accept", "text/event-stream");
+  if (!cfg.apiKey.empty())
+    req.set_header("Authorization", "Bearer " + cfg.apiKey);
+  req.body = bodyText;
+  std::string nonStream; // a server that ignores "stream" sends one JSON body
+  req.content_receiver = [&](const char *data, size_t len, uint64_t,
+                             uint64_t) {
+    pending.append(data, len);
+    size_t nl;
+    while ((nl = pending.find('\n')) != std::string::npos) {
+      std::string line = pending.substr(0, nl);
+      pending.erase(0, nl + 1);
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      llvm::StringRef l(line);
+      if (l.consume_front("data:"))
+        handleData(l.trim());
+      else if (!l.empty() && !l.starts_with("event:") && !l.starts_with(":"))
+        nonStream += line;
+    }
+    return ev.alive() && !state.agentCancel.load();
+  };
+  auto res = cli.send(req);
+  if (!pending.empty()) {
+    llvm::StringRef l(pending);
+    if (l.consume_front("data:"))
+      handleData(l.trim());
+    else
+      nonStream += pending;
+  }
+  if (!res) {
+    if (state.agentCancel.load() || !ev.alive()) {
+      error = "stopped";
+      return std::nullopt;
+    }
+    error = "cannot reach the LLM at " + cfg.endpoint + " (" +
+            httplib::to_string(res.error()) +
+            "). Start llama-server, e.g. `llama-server -m MODEL.gguf --jinja "
+            "-c 32768 --port 8080`, or change the endpoint in the agent "
+            "settings.";
+    return std::nullopt;
+  }
+  if (res->status != 200) {
+    error = formatv("LLM endpoint returned HTTP {0}: {1}", res->status,
+                    llvm::StringRef(nonStream.empty() ? res->body : nonStream)
+                        .take_front(2000))
+                .str();
+    return std::nullopt;
+  }
+  if (!error.empty())
+    return std::nullopt;
+  // Non-streaming fallback.
+  if (content.empty() && calls.empty() && !nonStream.empty()) {
+    auto v = json::parse(nonStream);
+    if (v)
+      if (auto *o = v->getAsObject())
+        if (auto *choices = o->getArray("choices"); choices && !choices->empty())
+          if (auto *ch = (*choices)[0].getAsObject())
+            if (auto *msg = ch->getObject("message")) {
+              if (auto c = msg->getString("content")) {
+                content = c->str();
+                ev.send("token", json::Object{{"text", content}});
+              }
+              if (auto *tcs = msg->getArray("tool_calls")) {
+                int64_t i = 0;
+                for (auto &tv : *tcs)
+                  if (auto *tc = tv.getAsObject()) {
+                    Call &call = calls[i++];
+                    if (auto id = tc->getString("id"))
+                      call.id = id->str();
+                    if (auto *fn = tc->getObject("function")) {
+                      if (auto n = fn->getString("name"))
+                        call.name = n->str();
+                      if (auto a = fn->getString("arguments"))
+                        call.args = a->str();
+                    }
+                  }
+              }
+            }
+    if (!v)
+      llvm::consumeError(v.takeError());
+  }
+
+  json::Object msg{{"role", "assistant"}, {"content", content}};
+  if (!calls.empty()) {
+    json::Array tcs;
+    unsigned n = 0;
+    for (auto &[idx, c] : calls) {
+      if (c.id.empty())
+        c.id = "call_" + std::to_string(n);
+      ++n;
+      tcs.push_back(json::Object{
+          {"id", c.id},
+          {"type", "function"},
+          {"function", json::Object{{"name", c.name},
+                                    {"arguments", c.args.empty() ? "{}" : c.args}}}});
+    }
+    msg["tool_calls"] = std::move(tcs);
+  }
+  if (!reasoning.empty())
+    msg["reasoning_content"] = reasoning;
+  return msg;
+}
+
+void runAgent(json::Object body, httplib::DataSink &sink) {
+  EventStream ev(sink);
+  std::shared_ptr<Session> session = state.current();
+  if (!session) {
+    ev.send("error", json::Object{{"message", "no binary is open"}});
+    ev.send("done", json::Object{});
+    return;
+  }
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  state.agentCancel = false;
+
+  json::Array messages;
+  messages.push_back(json::Object{{"role", "system"},
+                                  {"content", agentSystemPrompt(*session)}});
+  // Where the user is looking.
+  if (const json::Object *ctx = body.getObject("context")) {
+    std::string c = "Current view:";
+    if (auto f = ctx->getString("function")) {
+      std::optional<uint64_t> fa = parseAddr(*f);
+      c += " function " + (fa ? session->displayName(*fa) : f->str()) + " (" +
+           f->str() + ")";
+    }
+    if (auto a = ctx->getString("cursor"))
+      c += ", cursor at " + a->str();
+    if (auto abi = ctx->getString("abi"))
+      c += ", lift ABI " + (abi->empty() ? std::string("none") : abi->str());
+    if (auto sel = ctx->getString("selection"); sel && !sel->empty())
+      c += "\nSelected text:\n" + sel->substr(0, 4000).str();
+    messages.push_back(json::Object{{"role", "system"}, {"content", c}});
+  }
+  std::string defaultAbi;
+  if (const json::Object *ctx = body.getObject("context"))
+    if (auto abi = ctx->getString("abi"))
+      defaultAbi = abi->empty() ? "none" : abi->str();
+  if (const json::Array *hist = body.getArray("messages"))
+    for (const json::Value &m : *hist)
+      messages.push_back(m);
+
+  ToolContext tctx{*session, state.results, &state.agentCancel,
+                   [&](const std::string &type, json::Value data) {
+                     ev.send(type, std::move(data));
+                   },
+                   defaultAbi};
+
+  for (unsigned step = 0; step < cfg.maxSteps; ++step) {
+    std::string error;
+    auto msg = streamCompletion(cfg, messages, ev, error);
+    if (!msg) {
+      ev.send("error", json::Object{{"message", error}});
+      break;
+    }
+    // History for the client excludes the reasoning text.
+    json::Object forHistory = *msg;
+    forHistory.erase("reasoning_content");
+    ev.send("message", json::Object(forHistory));
+    messages.push_back(json::Object(forHistory));
+    const json::Array *tcs = msg->getArray("tool_calls");
+    if (!tcs || tcs->empty())
+      break;
+    for (const json::Value &tv : *tcs) {
+      const json::Object *tc = tv.getAsObject();
+      const json::Object *fn = tc ? tc->getObject("function") : nullptr;
+      if (!fn)
+        continue;
+      std::string id = tc->getString("id").value_or("").str();
+      std::string name = fn->getString("name").value_or("").str();
+      std::string args = fn->getString("arguments").value_or("{}").str();
+      ev.send("tool_call",
+              json::Object{{"id", id}, {"name", name}, {"arguments", args}});
+      auto t0 = std::chrono::steady_clock::now();
+      std::string out = runTool(tctx, name, args);
+      double secs = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+      std::string forModel = out;
+      if (out.size() > cfg.maxToolChars) {
+        unsigned rid = state.results.next++;
+        state.results.results[rid] = out;
+        forModel = out.substr(0, cfg.maxToolChars) +
+                   formatv("\n[cut: {0} of {1} characters shown; this is "
+                           "result#{2}, use read_result to read more]",
+                           cfg.maxToolChars, out.size(), rid)
+                       .str();
+      }
+      ev.send("tool_result", json::Object{{"id", id},
+                                          {"name", name},
+                                          {"content", out.substr(0, 200000)},
+                                          {"chars", int64_t(out.size())},
+                                          {"seconds", secs}});
+      json::Object toolMsg{{"role", "tool"},
+                           {"tool_call_id", id},
+                           {"name", name},
+                           {"content", forModel}};
+      ev.send("message", json::Object(toolMsg));
+      messages.push_back(std::move(toolMsg));
+      if (!ev.alive() || state.agentCancel.load())
+        break;
+    }
+    if (!ev.alive() || state.agentCancel.load())
+      break;
+    if (step + 1 == cfg.maxSteps)
+      ev.send("error", json::Object{{"message",
+                                     formatv("stopped after {0} steps (step cap)",
+                                             cfg.maxSteps)
+                                         .str()}});
+  }
+  ev.send("done", json::Object{});
+}
+
+
+//===----------------------------------------------------------------------===//
+// Agent naming of all functions
+//===----------------------------------------------------------------------===//
+
+struct NamingJob {
+  std::atomic<bool> running{true}, cancel{false};
+  std::atomic<unsigned> total{0}, done{0}, renamed{0}, skipped{0}, failed{0};
+  std::mutex mu;
+  std::string phase, error, current;
+  json::Array log; // recent {addr, name, comment, confidence|error}
+  std::chrono::steady_clock::time_point started =
+      std::chrono::steady_clock::now();
+};
+
+struct NamingOptions {
+  bool onlyUnnamed = true;   // skip functions with a user name or symbol
+  bool comments = true;      // also store the one-line description
+  unsigned maxFunctions = 0; // 0: all
+  unsigned parallel = 1;     // concurrent LLM requests
+  unsigned maxCodeChars = 7000;
+  double minConfidence = 0.0;
+};
+
+std::string sanitizeName(llvm::StringRef in) {
+  std::string out;
+  for (char c : in.trim()) {
+    if (std::isalnum((unsigned char)c) || c == '_')
+      out += c;
+    else if (c == ' ' || c == '-' || c == '.' || c == ':')
+      out += '_';
+  }
+  while (!out.empty() && std::isdigit((unsigned char)out[0]))
+    out.erase(0, 1);
+  if (out.size() > 64)
+    out.resize(64);
+  return out;
+}
+
+/// One non-streaming completion; returns the message content.
+std::optional<std::string> complete(const AgentConfig &cfg,
+                                    const json::Array &messages,
+                                    std::string &error, bool jsonMode) {
+  Endpoint ep = splitEndpoint(cfg.endpoint);
+  httplib::Client cli(ep.origin);
+  cli.set_connection_timeout(10);
+  cli.set_read_timeout(600);
+  json::Object body{{"messages", json::Array(messages)},
+                    {"stream", false},
+                    {"temperature", cfg.temperature}};
+  if (!cfg.model.empty())
+    body["model"] = cfg.model;
+  if (jsonMode)
+    body["response_format"] = json::Object{{"type", "json_object"}};
+  std::string text;
+  {
+    llvm::raw_string_ostream os(text);
+    os << json::Value(std::move(body));
+  }
+  httplib::Headers headers;
+  if (!cfg.apiKey.empty())
+    headers.emplace("Authorization", "Bearer " + cfg.apiKey);
+  auto res = cli.Post(ep.prefix + "/chat/completions", headers, text,
+                      "application/json");
+  if (!res) {
+    error = "cannot reach the LLM at " + cfg.endpoint + " (" +
+            httplib::to_string(res.error()) + ")";
+    return std::nullopt;
+  }
+  if (res->status != 200) {
+    error = formatv("LLM endpoint returned HTTP {0}: {1}", res->status,
+                    llvm::StringRef(res->body).take_front(500))
+                .str();
+    return std::nullopt;
+  }
+  auto v = json::parse(res->body);
+  if (!v) {
+    error = "bad response: " + llvm::toString(v.takeError());
+    return std::nullopt;
+  }
+  if (auto *o = v->getAsObject())
+    if (auto *choices = o->getArray("choices"); choices && !choices->empty())
+      if (auto *ch = (*choices)[0].getAsObject())
+        if (auto *msg = ch->getObject("message"))
+          if (auto c = msg->getString("content"))
+            return c->str();
+  error = "response without content";
+  return std::nullopt;
+}
+
+/// The first {...} in `text` as a JSON object (models wrap it in prose or
+/// code fences).
+std::optional<json::Object> extractJson(llvm::StringRef text) {
+  size_t a = text.find('{');
+  size_t b = text.rfind('}');
+  if (a == llvm::StringRef::npos || b == llvm::StringRef::npos || b < a)
+    return std::nullopt;
+  auto v = json::parse(text.slice(a, b + 1));
+  if (!v) {
+    llvm::consumeError(v.takeError());
+    return std::nullopt;
+  }
+  if (auto *o = v->getAsObject())
+    return std::move(*o);
+  return std::nullopt;
+}
+
+const char *kNamingPrompt =
+    "You name functions in a reverse-engineering tool. You get one function "
+    "of a binary: its C-like signature, its lifted code as LLVM IR (already "
+    "simplified; calls show the names of callees that were understood "
+    "before), and the strings and imports it references. Decide what the "
+    "function does and reply with ONLY a JSON object:\n"
+    "{\"name\": \"descriptive_snake_case_name\", \"comment\": \"one short "
+    "sentence: what it does\", \"confidence\": 0.0-1.0}\n"
+    "Rules: names are 2-5 words in snake_case, start with a verb when it "
+    "acts (parse_, init_, check_, copy_, alloc_, hash_, decrypt_, ...), "
+    "describe behaviour not syntax, no addresses, no 'sub_' or 'func'. "
+    "Known library routines get their usual name (memcpy, strlen, "
+    "__security_check_cookie, ...). If unsure, still give the best "
+    "descriptive guess with a low confidence.";
+
+void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
+               NamingOptions no) {
+  auto setPhase = [&](const std::string &p) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->phase = p;
+  };
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  x86::Convention conv =
+      s->isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+  // Signatures first: they make the code the model sees much clearer.
+  if (s->summaries(conv).empty()) {
+    setPhase("analyzing signatures");
+    AnalysisOptions ao;
+    ao.convention = conv;
+    AnalysisProgress prog;
+    std::atomic<bool> fin{false};
+    std::thread watch([&] {
+      while (!fin) {
+        if (job->cancel)
+          prog.cancel = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    });
+    runAnalysis(*s, ao, prog);
+    fin = true;
+    watch.join();
+  }
+  setPhase("ordering");
+  std::vector<uint64_t> order = bottomUpOrder(*s);
+  auto img = s->image();
+  std::vector<uint64_t> todo;
+  for (uint64_t a : order) {
+    if (!img->isExecutable(a))
+      continue;
+    if (no.onlyUnnamed && !s->nameAt(a).empty())
+      continue;
+    todo.push_back(a);
+    if (no.maxFunctions && todo.size() >= no.maxFunctions)
+      break;
+  }
+  job->total = todo.size();
+  setPhase("naming");
+
+  std::mutex nameMu; // unique names
+  auto uniqueName = [&](std::string n, uint64_t self) {
+    std::lock_guard<std::mutex> g(nameMu);
+    std::string base = n;
+    for (unsigned i = 2;; ++i) {
+      auto other = s->addressOf(n);
+      if (!other || *other == self)
+        return n;
+      n = base + "_" + std::to_string(i);
+    }
+  };
+  auto logEntry = [&](json::Object e) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->log.push_back(std::move(e));
+    if (job->log.size() > 200)
+      job->log.erase(job->log.begin());
+  };
+
+  auto nameOne = [&](uint64_t a) {
+    {
+      std::lock_guard<std::mutex> g(job->mu);
+      job->current = s->displayName(a);
+    }
+    const Disassembler &dis = s->disassembler();
+    // Thunks: jmp NAMED -> j_NAMED.
+    Insn first = dis.decode(*img, a);
+    if (first.kind == Insn::Kind::Jump && first.target) {
+      std::string t = s->nameAt(*first.target);
+      if (!t.empty()) {
+        std::string n = uniqueName("j_" + sanitizeName(t), a);
+        s->setName(a, n);
+        ++job->renamed;
+        logEntry(json::Object{{"addr", hex(a)}, {"name", n},
+                              {"comment", "thunk"}, {"confidence", 1.0}});
+        return;
+      }
+    }
+    // Code for the model: the C view with exact call arguments.
+    LiftRequest lr;
+    lr.addr = a;
+    lr.name = s->displayName(a);
+    lr.abi = conv == x86::Convention::Win64 ? "win64" : "sysv";
+    lr.resolve = true;
+    lr.returnRax = true;
+    lr.wantLLVM = false;
+    lr.wantAsm = false;
+    lr.wantLLVMOpt = true;
+    lr.cancel = &job->cancel;
+    lr.callees = [s, conv](uint64_t t) { return s->summary(conv, t); };
+    lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
+    LiftResult r = runLift(*img, lr);
+    std::string code, sigLine;
+    if (r.ok) {
+      llvm::StringRef t = r.llvmOpt.text;
+      size_t d = t.find("define ");
+      code = (d == llvm::StringRef::npos ? t : t.substr(d)).str();
+      // Drop the declarations and attributes at the end.
+      size_t attr = code.find("\nattributes #");
+      if (attr != std::string::npos)
+        code.resize(attr);
+      for (auto &dg : r.diagnostics)
+        if (llvm::StringRef(dg.message).starts_with("C signature"))
+          sigLine = dg.message;
+    } else {
+      for (const Insn &in : dis.linear(*img, a, 120))
+        code += in.text + "\n";
+    }
+    if (code.size() > no.maxCodeChars)
+      code = code.substr(0, no.maxCodeChars) + "\n... (cut)";
+    // Strings and imports it references.
+    std::set<std::string> strs, imps;
+    FunctionExtent ext = dis.walk(*img, a, 5000);
+    for (uint64_t ia : ext.instructions) {
+      Insn in = dis.decode(*img, ia);
+      if (in.memRef) {
+        if (auto str = s->stringAt(*in.memRef); str && strs.size() < 25)
+          strs.insert(str->text.substr(0, 120));
+        if (auto imp = img->importAt(*in.memRef))
+          imps.insert(*imp);
+      }
+    }
+    std::string user = "Function " + s->displayName(a) + " at " + hex(a) +
+                       "\n" + (sigLine.empty() ? "" : sigLine + "\n");
+    if (!imps.empty()) {
+      user += "Imports used:";
+      for (auto &i : imps)
+        user += " " + i;
+      user += "\n";
+    }
+    if (!strs.empty()) {
+      user += "Strings referenced:\n";
+      for (auto &x : strs)
+        user += "  \"" + x + "\"\n";
+    }
+    user += "\nCode:\n" + code;
+    json::Array msgs{json::Object{{"role", "system"}, {"content", kNamingPrompt}},
+                     json::Object{{"role", "user"}, {"content", user}}};
+    std::string err;
+    auto reply = complete(cfg, msgs, err, /*jsonMode=*/true);
+    if (!reply && err.find("HTTP 4") != std::string::npos) // no json mode
+      reply = complete(cfg, msgs, err, false);
+    if (!reply) {
+      ++job->failed;
+      logEntry(json::Object{{"addr", hex(a)}, {"error", err}});
+      if (err.rfind("cannot reach", 0) == 0) {
+        std::lock_guard<std::mutex> g(job->mu);
+        job->error = err;
+        job->cancel = true;
+      }
+      return;
+    }
+    auto obj = extractJson(*reply);
+    std::string n = obj ? sanitizeName(obj->getString("name").value_or("")) : "";
+    if (n.empty()) {
+      ++job->failed;
+      logEntry(json::Object{{"addr", hex(a)},
+                            {"error", "no name in reply: " +
+                                          llvm::StringRef(*reply).take_front(200).str()}});
+      return;
+    }
+    double conf = obj->getNumber("confidence").value_or(0.5);
+    if (conf < no.minConfidence) {
+      ++job->skipped;
+      logEntry(json::Object{{"addr", hex(a)}, {"name", n},
+                            {"confidence", conf}, {"skipped", true}});
+      return;
+    }
+    n = uniqueName(n, a);
+    s->setName(a, n);
+    std::string comment = obj->getString("comment").value_or("").str();
+    if (no.comments && !comment.empty())
+      s->setComment(a, comment + formatv(" [AI, {0:f2}]", conf).str());
+    ++job->renamed;
+    logEntry(json::Object{{"addr", hex(a)}, {"name", n},
+                          {"comment", comment}, {"confidence", conf}});
+  };
+
+  // With parallel requests a function waits for its callees that come
+  // earlier in the order (so it sees their new names). Those were claimed
+  // before it, so they finish; callees inside a recursive component may
+  // come later and are not waited for.
+  std::map<uint64_t, unsigned> pos;
+  for (unsigned i = 0; i < todo.size(); ++i)
+    pos[todo[i]] = i;
+  std::vector<std::vector<unsigned>> waitFor(todo.size());
+  for (unsigned i = 0; i < todo.size(); ++i) {
+    FunctionExtent ext = s->disassembler().walk(*img, todo[i], 5000);
+    for (const std::set<uint64_t> *set : {&ext.calls, &ext.tailCalls})
+      for (uint64_t c : *set) {
+        auto it = pos.find(c);
+        if (it != pos.end() && it->second < i)
+          waitFor[i].push_back(it->second);
+      }
+  }
+  std::vector<bool> finished(todo.size(), false);
+  std::mutex fmu;
+  std::condition_variable fcv;
+  std::atomic<unsigned> next{0};
+  std::vector<std::thread> pool;
+  for (unsigned t = 0; t < std::max(1u, no.parallel); ++t)
+    pool.emplace_back([&] {
+      for (unsigned i; (i = next++) < todo.size() && !job->cancel;) {
+        {
+          std::unique_lock<std::mutex> l(fmu);
+          fcv.wait(l, [&] {
+            if (job->cancel)
+              return true;
+            for (unsigned w : waitFor[i])
+              if (!finished[w])
+                return false;
+            return true;
+          });
+        }
+        if (job->cancel)
+          break;
+        nameOne(todo[i]);
+        ++job->done;
+        {
+          std::lock_guard<std::mutex> l(fmu);
+          finished[i] = true;
+        }
+        fcv.notify_all();
+      }
+      fcv.notify_all();
+    });
+  for (auto &th : pool)
+    th.join();
+  setPhase(job->cancel ? "stopped" : "done");
+  job->running = false;
+}
+
+//===----------------------------------------------------------------------===//
+// Routes
+//===----------------------------------------------------------------------===//
+
+#define NEED_SESSION(s)                                                        \
+  std::shared_ptr<Session> s = state.current();                                \
+  if (!s) {                                                                    \
+    sendError(res, "no binary is open", 409);                                  \
+    return;                                                                    \
+  }
+
+void addRoutes(httplib::Server &svr) {
+  svr.Get("/api/state", [](const httplib::Request &, httplib::Response &res) {
+    auto s = state.current();
+    sendJson(res, json::Object{{"session", s ? sessionJson(*s) : nullptr},
+                               {"agent", agentConfigJson()}});
+  });
+
+  svr.Get("/api/recent", [](const httplib::Request &, httplib::Response &res) {
+    json::Array out;
+    for (json::Value &v : loadRecent())
+      if (auto *o = v.getAsObject()) {
+        std::string p = o->getString("path").value_or("").str();
+        (*o)["exists"] = llvm::sys::fs::exists(p);
+        out.push_back(std::move(v));
+      }
+    sendJson(res, std::move(out));
+  });
+
+  svr.Post("/api/open", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string path = body->getString("path").value_or("").str();
+    if (llvm::StringRef(path).starts_with("~/"))
+      if (const char *home = getenv("HOME"))
+        path = std::string(home) + path.substr(1);
+    std::string err;
+    if (!openSession(path, err))
+      return sendError(res, path + ": " + err);
+    sendJson(res, sessionJson(*state.current()));
+  });
+
+  svr.Post("/api/upload", [](const httplib::Request &req, httplib::Response &res) {
+    if (!req.has_file("file"))
+      return sendError(res, "expected a multipart field 'file'");
+    const auto &f = req.get_file_value("file");
+    llvm::SmallString<256> dir;
+    if (const char *xdg = getenv("XDG_CACHE_HOME"))
+      dir = xdg;
+    else if (const char *home = getenv("HOME"))
+      llvm::sys::path::append(dir, home, ".cache");
+    else
+      dir = "/tmp";
+    llvm::sys::path::append(dir, "kraftwerk", "uploads");
+    llvm::sys::fs::create_directories(dir);
+    std::string name = llvm::sys::path::filename(f.filename).str();
+    if (name.empty())
+      name = "upload.bin";
+    llvm::SmallString<256> path = dir;
+    llvm::sys::path::append(path, name);
+    {
+      std::error_code ec;
+      llvm::raw_fd_ostream os(path, ec);
+      if (ec)
+        return sendError(res, "cannot write " + path.str().str(), 500);
+      os << f.content;
+    }
+    std::string err;
+    if (!openSession(path.str().str(), err))
+      return sendError(res, name + ": " + err);
+    sendJson(res, sessionJson(*state.current()));
+  });
+
+  svr.Post("/api/loader", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    if (!s->isPE())
+      return sendError(res, "loader emulation needs a PE image");
+    EmulateOptions eo;
+    if (auto st = body->getString("stopAt"); st && !st->empty())
+      if (auto a = s->addressOf(st->str()))
+        eo.stopAt = *a;
+    if (auto args = body->getString("args"); args && !args->empty())
+      eo.commandLine += " " + args->str();
+    bool anyway = body->getBoolean("anyway").value_or(false);
+    auto run = s->runLoader(eo, anyway);
+    if (!run)
+      return sendError(res, llvm::toString(run.takeError()));
+    json::Array api, slots;
+    for (auto &c : run->apiLog)
+      api.push_back(c);
+    for (auto &[slot, n] : run->resolvedSlots)
+      slots.push_back(json::Object{{"addr", hex(slot)}, {"name", n}});
+    sendJson(res, json::Object{{"stopReason", run->stopReason},
+                               {"stoppedAt", hex(run->stoppedAt)},
+                               {"handedOver", run->handedOver},
+                               {"applied", run->handedOver || anyway},
+                               {"api", std::move(api)},
+                               {"slots", std::move(slots)},
+                               {"session", sessionJson(*s)}});
+  });
+
+  svr.Get("/api/functions", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    json::Array arr;
+    for (const FunctionInfo &f : s->functions())
+      arr.push_back(json::Array{hex(f.addr), f.name, int64_t(f.size),
+                                int64_t(f.instructions)});
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Get("/api/bytes", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto addr = parseAddr(req.get_param_value("addr"));
+    if (!addr)
+      return sendError(res, "bad addr");
+    size_t len = 4096;
+    llvm::StringRef(req.get_param_value("len")).getAsInteger(10, len);
+    len = std::min<size_t>(len, 1 << 16);
+    auto img = s->image();
+    auto bytes = img->bytesAt(*addr).take_front(len);
+    sendJson(res, json::Object{{"addr", hex(*addr)},
+                               {"hex", llvm::toHex(bytes, true)}});
+  });
+
+  svr.Get("/api/disasm", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto addr = parseAddr(req.get_param_value("addr"));
+    if (!addr)
+      return sendError(res, "bad addr");
+    unsigned count = 200;
+    llvm::StringRef(req.get_param_value("count")).getAsInteger(10, count);
+    count = std::min(count, 5000u);
+    auto img = s->image();
+    auto comments = s->comments();
+    json::Array arr;
+    for (const Insn &in : s->listing(*addr, count))
+      arr.push_back(insnJson(*s, in, comments));
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Get("/api/function", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto addr = parseAddr(req.get_param_value("addr"));
+    if (!addr)
+      return sendError(res, "bad addr");
+    auto start = s->functionContaining(*addr);
+    if (!start)
+      return sendJson(res, nullptr);
+    auto img = s->image();
+    FunctionExtent ext = s->disassembler().walk(*img, *start);
+    json::Array insns;
+    for (uint64_t a : ext.instructions)
+      insns.push_back(hex(a));
+    sendJson(res, json::Object{{"addr", hex(*start)},
+                               {"end", hex(ext.end)},
+                               {"name", s->displayName(*start)},
+                               {"instructions", std::move(insns)}});
+  });
+
+  svr.Get("/api/xrefs", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto addr = parseAddr(req.get_param_value("addr"));
+    if (!addr)
+      return sendError(res, "bad addr");
+    json::Array arr;
+    for (const Xref &x : s->xrefsTo(*addr))
+      arr.push_back(json::Object{
+          {"from", hex(x.from)},
+          {"function", hex(x.function)},
+          {"functionName", s->displayName(x.function)},
+          {"kind", x.kind == XrefKind::Call   ? "call"
+                   : x.kind == XrefKind::Jump ? "jump"
+                                              : "data"}});
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Get("/api/strings", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::string filter = llvm::StringRef(req.get_param_value("filter")).lower();
+    json::Array arr;
+    for (const StringRefInfo &str : s->strings()) {
+      if (!filter.empty() &&
+          llvm::StringRef(str.text).lower().find(filter) == std::string::npos)
+        continue;
+      if (arr.size() >= 5000)
+        break;
+      arr.push_back(json::Array{hex(str.addr), str.text.substr(0, 300), str.wide});
+    }
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Get("/api/annotations", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    json::Object names, comments;
+    for (auto &[a, n] : s->names())
+      names[hex(a)] = n;
+    for (auto &[a, c] : s->comments())
+      comments[hex(a)] = c;
+    sendJson(res, json::Object{{"names", std::move(names)},
+                               {"comments", std::move(comments)}});
+  });
+
+  svr.Post("/api/annotate", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto addr = parseAddr(body->getString("addr").value_or(""));
+    if (!addr)
+      return sendError(res, "bad addr");
+    if (auto n = body->getString("name"))
+      s->setName(*addr, n->str());
+    if (auto c = body->getString("comment"))
+      s->setComment(*addr, c->str());
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::string v = s->extra(req.get_param_value("key"));
+    res.set_content(v.empty() ? "null" : v, "application/json");
+  });
+
+  svr.Post("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto v = json::parse(req.body);
+    if (!v) {
+      llvm::consumeError(v.takeError());
+      return sendError(res, "invalid JSON");
+    }
+    s->setExtra(req.get_param_value("key"), req.body);
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Post("/api/lift", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto addr = parseAddr(body->getString("addr").value_or(""));
+    if (!addr)
+      return sendError(res, "bad addr");
+    auto job = std::make_shared<Job>();
+    job->addr = *addr;
+    job->started = std::chrono::steady_clock::now();
+    LiftRequest lr;
+    lr.addr = *addr;
+    lr.name = s->displayName(*addr);
+    lr.abi = body->getString("abi").value_or("").str();
+    lr.optimize = body->getBoolean("optimize").value_or(true);
+    lr.resolve = body->getBoolean("resolve").value_or(false);
+    lr.resolveIterations =
+        unsigned(body->getInteger("resolveIterations").value_or(256));
+    lr.mba = body->getBoolean("mba").value_or(false);
+    lr.vectorize = body->getBoolean("vectorize").value_or(true);
+    lr.returnRax = body->getString("returns").value_or("state") == "rax";
+    lr.llvmOptLevel = unsigned(body->getInteger("optLevel").value_or(2));
+    lr.cancel = &job->cancel;
+    lr.nameOf = [s](uint64_t t) { return s->nameAt(t); };
+    std::string id;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      id = std::to_string(state.nextJob++);
+      state.jobs[id] = job;
+      state.jobOrder.push_back(id);
+      while (state.jobOrder.size() > 64) {
+        auto old = state.jobs.find(state.jobOrder.front());
+        if (old != state.jobs.end()) {
+          old->second->cancel = true;
+          state.jobs.erase(old);
+        }
+        state.jobOrder.pop_front();
+      }
+    }
+    bool calleeArity = body->getBoolean("calleeArity").value_or(true);
+    unsigned calleeDepth =
+        unsigned(body->getInteger("calleeDepth").value_or(2));
+    auto img = s->image();
+    std::thread([job, img, lr, s, calleeArity, calleeDepth]() mutable {
+      auto conv = x86::parseConvention(lr.abi);
+      if (lr.returnRax && calleeArity && conv &&
+          *conv != x86::Convention::None) {
+        AnalysisOptions ao;
+        ao.convention = *conv;
+        ao.roots = {lr.addr};
+        ao.depth = calleeDepth;
+        ao.skipRoots = true;
+        // The lift's cancel flag stops the callee analysis too.
+        std::thread watch([job] {
+          while (!job->done && !job->callees.cancel) {
+            if (job->cancel)
+              job->callees.cancel = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+        });
+        runAnalysis(*s, ao, job->callees);
+        job->callees.cancel = true; // ends the watcher
+        watch.join();
+        x86::Convention c = *conv;
+        lr.callees = [s, c](uint64_t t) { return s->summary(c, t); };
+      }
+      job->result = runLift(*img, lr);
+      job->done = true;
+    }).detach();
+    sendJson(res, json::Object{{"job", id}});
+  });
+
+  svr.Get(R"(/api/jobs/(\d+))", [](const httplib::Request &req, httplib::Response &res) {
+    std::shared_ptr<Job> job;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      auto it = state.jobs.find(req.matches[1]);
+      if (it != state.jobs.end())
+        job = it->second;
+    }
+    if (!job)
+      return sendError(res, "no such job", 404);
+    double elapsed = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - job->started)
+                         .count();
+    if (!job->done) {
+      std::string phase;
+      {
+        std::lock_guard<std::mutex> g(job->callees.mu);
+        phase = job->callees.phase;
+      }
+      json::Object o{{"done", false}, {"elapsed", elapsed}};
+      if (job->callees.running)
+        o["phase"] = formatv("callees: {0} {1}/{2}", phase,
+                             job->callees.done.load(), job->callees.total.load())
+                         .str();
+      return sendJson(res, std::move(o));
+    }
+    const LiftResult &r = job->result;
+    json::Array diags;
+    for (auto &d : r.diagnostics)
+      diags.push_back(json::Object{{"addr", d.addr ? hex(d.addr) : std::string()},
+                                   {"kind", d.kind},
+                                   {"message", d.message}});
+    sendJson(res, json::Object{
+                      {"done", true},
+                      {"ok", r.ok},
+                      {"error", r.error},
+                      {"addr", hex(job->addr)},
+                      {"mach", viewJson(r.mach)},
+                      {"llvm", viewJson(r.llvm)},
+                      {"llvmOpt", viewJson(r.llvmOpt)},
+                      {"asm", viewJson(r.assembly)},
+                      {"diagnostics", std::move(diags)},
+                      {"stats", json::Object{{"iterations", r.stats.iterations},
+                                             {"tables", r.stats.tables},
+                                             {"constantTargets", r.stats.constantTargets},
+                                             {"foldedBranches", r.stats.foldedBranches},
+                                             {"revoked", r.stats.revoked}}},
+                      {"instructions", r.instructions},
+                      {"ops", r.ops},
+                      {"seconds", r.seconds}});
+  });
+
+  svr.Delete(R"(/api/jobs/(\d+))", [](const httplib::Request &req, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    auto it = state.jobs.find(req.matches[1]);
+    if (it != state.jobs.end())
+      it->second->cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Post("/api/analyze", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto conv = x86::parseConvention(
+        body->getString("abi").value_or(s->isPE() ? "win64" : "sysv"));
+    if (!conv || *conv == x86::Convention::None)
+      return sendError(res, "the analysis needs a calling convention");
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.analysis && state.analysis->running)
+      return sendError(res, "an analysis is already running", 409);
+    auto prog = std::make_shared<AnalysisProgress>();
+    prog->running = true;
+    state.analysis = prog;
+    state.analysisConv = *conv;
+    AnalysisOptions ao;
+    ao.convention = *conv;
+    ao.reuse = !body->getBoolean("redo").value_or(false);
+    ao.threads = unsigned(body->getInteger("threads").value_or(0));
+    std::thread([s, prog, ao] { runAnalysis(*s, ao, *prog); }).detach();
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/analyze", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<AnalysisProgress> p;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      p = state.analysis;
+    }
+    if (!p)
+      return sendJson(res, json::Object{{"running", false}});
+    std::string phase;
+    {
+      std::lock_guard<std::mutex> g(p->mu);
+      phase = p->phase;
+    }
+    double secs = p->running
+                      ? std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - p->started)
+                            .count()
+                      : p->seconds;
+    sendJson(res, json::Object{{"running", p->running.load()},
+                               {"phase", phase},
+                               {"total", p->total.load()},
+                               {"done", p->done.load()},
+                               {"incomplete", p->incomplete.load()},
+                               {"failed", p->failed.load()},
+                               {"seconds", secs}});
+  });
+
+  svr.Delete("/api/analyze", [](const httplib::Request &, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.analysis)
+      state.analysis->cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/summaries", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::string abi = req.get_param_value("abi");
+    if (abi.empty())
+      abi = s->isPE() ? "win64" : "sysv";
+    auto conv = x86::parseConvention(abi);
+    if (!conv || *conv == x86::Convention::None)
+      return sendJson(res, json::Array{});
+    json::Array arr;
+    for (auto &[a, c] : s->summaries(*conv))
+      arr.push_back(json::Array{hex(a), c.intArgs, c.fpArgs, c.stackArgs,
+                                c.returnsRax, c.complete, c.source,
+                                c.prototype(*conv)});
+    sendJson(res, std::move(arr));
+  });
+
+  svr.Post("/api/agent/name-all", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.naming && state.naming->running)
+      return sendError(res, "naming is already running", 409);
+    NamingOptions no;
+    no.onlyUnnamed = body->getBoolean("onlyUnnamed").value_or(true);
+    no.comments = body->getBoolean("comments").value_or(true);
+    no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
+    no.parallel = unsigned(std::clamp<int64_t>(body->getInteger("parallel").value_or(1), 1, 16));
+    no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
+    auto job = std::make_shared<NamingJob>();
+    state.naming = job;
+    std::thread([s, job, no] { runNaming(s, job, no); }).detach();
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/agent/name-all", [](const httplib::Request &, httplib::Response &res) {
+    std::shared_ptr<NamingJob> j;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      j = state.naming;
+    }
+    if (!j)
+      return sendJson(res, json::Object{{"running", false}});
+    std::lock_guard<std::mutex> g(j->mu);
+    sendJson(res, json::Object{
+                      {"running", j->running.load()},
+                      {"phase", j->phase},
+                      {"current", j->current},
+                      {"error", j->error},
+                      {"total", j->total.load()},
+                      {"done", j->done.load()},
+                      {"renamed", j->renamed.load()},
+                      {"skipped", j->skipped.load()},
+                      {"failed", j->failed.load()},
+                      {"seconds", std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() - j->started)
+                                      .count()},
+                      {"log", json::Array(j->log)}});
+  });
+
+  svr.Delete("/api/agent/name-all", [](const httplib::Request &, httplib::Response &res) {
+    std::lock_guard<std::mutex> g(state.mu);
+    if (state.naming)
+      state.naming->cancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Get("/api/agent/config", [](const httplib::Request &, httplib::Response &res) {
+    sendJson(res, agentConfigJson());
+  });
+
+  svr.Post("/api/agent/config", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      AgentConfig &c = state.agent;
+      if (auto e = body->getString("endpoint"))
+        c.endpoint = e->str();
+      if (auto m = body->getString("model"))
+        c.model = m->str();
+      if (auto t = body->getNumber("temperature"))
+        c.temperature = *t;
+      if (auto n = body->getInteger("maxSteps"))
+        c.maxSteps = unsigned(std::clamp<int64_t>(*n, 1, 200));
+      if (auto n = body->getInteger("maxToolChars"))
+        c.maxToolChars = unsigned(std::clamp<int64_t>(*n, 500, 200000));
+      if (auto k = body->getString("apiKey"))
+        c.apiKey = k->str();
+    }
+    sendJson(res, agentConfigJson());
+  });
+
+  svr.Get("/api/agent/models", [](const httplib::Request &, httplib::Response &res) {
+    std::string endpoint;
+    {
+      std::lock_guard<std::mutex> g(state.mu);
+      endpoint = state.agent.endpoint;
+    }
+    Endpoint ep = splitEndpoint(endpoint);
+    httplib::Client cli(ep.origin);
+    cli.set_connection_timeout(3);
+    cli.set_read_timeout(10);
+    auto r = cli.Get(ep.prefix + "/models");
+    if (!r)
+      return sendJson(res, json::Object{{"reachable", false},
+                                        {"local", isLocalEndpoint(endpoint)},
+                                        {"error", httplib::to_string(r.error())}});
+    json::Array names;
+    auto v = json::parse(r->body);
+    if (v) {
+      if (auto *o = v->getAsObject())
+        if (auto *data = o->getArray("data"))
+          for (auto &m : *data)
+            if (auto *mo = m.getAsObject())
+              if (auto id = mo->getString("id"))
+                names.push_back(id->str());
+    } else {
+      llvm::consumeError(v.takeError());
+    }
+    sendJson(res, json::Object{{"reachable", r->status == 200},
+                               {"local", isLocalEndpoint(endpoint)},
+                               {"models", std::move(names)}});
+  });
+
+  svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
+    sendJson(res, toolSchemas());
+  });
+
+  svr.Post("/api/agent/stop", [](const httplib::Request &, httplib::Response &res) {
+    state.agentCancel = true;
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
+  svr.Post("/api/agent/tool", [](const httplib::Request &req, httplib::Response &res) {
+    // Run one tool directly (UI testing and debugging of tools).
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string name = body->getString("name").value_or("").str();
+    std::string args = "{}";
+    if (const json::Value *a = body->get("arguments")) {
+      llvm::raw_string_ostream os(args);
+      args.clear();
+      os << *a;
+    }
+    std::atomic<bool> cancel{false};
+    ToolContext tctx{*s, state.results, &cancel, nullptr, ""};
+    sendJson(res, json::Object{{"output", runTool(tctx, name, args)}});
+  });
+
+  svr.Post("/api/agent", [](const httplib::Request &req, httplib::Response &res) {
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto shared = std::make_shared<json::Object>(std::move(*body));
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_chunked_content_provider(
+        "text/event-stream", [shared](size_t, httplib::DataSink &sink) {
+          runAgent(std::move(*shared), sink);
+          sink.done();
+          return true;
+        });
+  });
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  llvm::InitLLVM init(argc, argv);
+  llvm::cl::ParseCommandLineOptions(argc, argv, "Kraftwerk Studio server\n");
+  initializeLiftPipeline();
+  state.agent.endpoint = llmEndpoint;
+  state.agent.model = llmModel;
+
+  if (!inputFile.empty()) {
+    std::string err;
+    if (!openSession(inputFile, err)) {
+      llvm::errs() << inputFile << ": " << err << "\n";
+      return 1;
+    }
+  }
+
+  httplib::Server svr;
+  // No SO_REUSEPORT (httplib's default): a second server on the same port
+  // must fail instead of silently sharing connections with the first.
+  svr.set_socket_options([](socket_t sock) {
+    int yes = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  });
+  svr.set_payload_max_length(512ull << 20);
+  svr.set_read_timeout(60);
+  svr.set_write_timeout(900);
+  addRoutes(svr);
+
+  std::string web = webDir;
+  if (web.empty()) {
+    // Next to the source tree when run from the build directory.
+    llvm::SmallString<256> guess(KRAFTWERK_WEB_DIST);
+    if (llvm::sys::fs::is_directory(guess))
+      web = guess.str().str();
+  }
+  if (!web.empty() && llvm::sys::fs::is_directory(web)) {
+    svr.set_mount_point("/", web);
+  } else {
+    svr.Get("/", [](const httplib::Request &, httplib::Response &res) {
+      res.set_content(
+          "<h1>Kraftwerk Studio</h1><p>The frontend is not built. Run "
+          "<code>npm install &amp;&amp; npm run build</code> in "
+          "<code>web/</code>, or pass <code>--web=DIR</code>.</p>",
+          "text/html");
+    });
+  }
+
+  if (host != "127.0.0.1" && host != "localhost" && host != "::1")
+    llvm::errs() << "warning: listening on " << host
+                 << "; the API can read any file this user can read\n";
+  llvm::outs() << "Kraftwerk Studio on http://" << host << ":" << port
+               << (web.empty() ? " (frontend not built)" : "") << "\n";
+  llvm::outs().flush();
+  if (!svr.listen(host.c_str(), int(port))) {
+    llvm::errs() << "cannot listen on " << host << ":" << port
+                 << " (is another kraftwerk-server running?)\n";
+    return 1;
+  }
+  return 0;
+}
