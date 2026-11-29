@@ -1,0 +1,19 @@
+# Function signatures from the parallel analysis (Win64): argument registers
+# as a C prefix, stack arguments, rax returned or not; callers use their
+# callees' summaries.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe
+# RUN: kraftwerk-server --analyze %t.exe | FileCheck %s
+# CHECK: helper: i64 (rcx){{$}}
+# CHECK: store_global: void (rcx){{$}}
+# CHECK: caller: i64 (rcx, rdx){{$}}
+# CHECK: sum_to: i64 (rcx){{$}}
+# CHECK: classify: i64 (rcx){{$}}
+# CHECK: divide: i64 (rcx, rdx){{$}}
+# A bool result writes al only: not a read of the incoming rax.
+# CHECK: is_even: i64 (rcx){{$}}
+# CHECK: five_args: i64 (rcx, rdx, r8, r9, stack+1){{$}}
+# calls_five passes five arguments but takes one itself.
+# CHECK: calls_five: i64 (rcx){{$}}
+# rax is used as scratch, so it counts as returned.
+# CHECK: no_result: i64 (rcx){{$}}

@@ -16,7 +16,7 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server"], tool_dirs)
 
 if getattr(config, "kraftwerk_have_simba", False):
     config.available_features.add("simba")

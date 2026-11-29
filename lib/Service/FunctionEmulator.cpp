@@ -154,6 +154,11 @@ struct Runner {
       uc_mem_write(uc, sp + 8 + shadow + 8 * i, &stackArgs[i], 8);
     setReg(UC_X86_REG_RSP, sp);
     setReg(UC_X86_REG_RBP, sp + 0x100);
+    // Threads start with the default MXCSR (round to nearest, all
+    // exceptions masked); Unicorn starts with 0, which unmasks them and
+    // disagrees with the lifter's FP semantics.
+    uint32_t mxcsr = 0x1f80;
+    uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
     for (auto &[name, v] : req.regs) {
       bool found = false;
       for (auto &[n, r] : kRegs)

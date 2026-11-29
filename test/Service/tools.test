@@ -1,0 +1,22 @@
+# Agent tools in one-shot mode: the C view with callee arity, the emulator,
+# names that persist in the project database.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe
+# RUN: rm -f %t.exe.kraftwerk.db*
+
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"calls_five"}' | FileCheck %s --check-prefix=LIFT
+# LIFT: C signature: i64 calls_five(rcx)
+# LIFT: define {{.*}}i64 @calls_five(i64 %rcx)
+# The callee's five arguments: four registers and a stack slot.
+# LIFT: call i64 @five_args(i64 {{.*}}, i64 {{.*}}, i64 {{.*}}, i64 {{.*}}, i64 {{.*}})
+
+# helper(2) + 3 * helper(3) = 14 + 63
+# RUN: kraftwerk-server %t.exe --tool=emulate --tool-args='{"addr":"caller","args":["2","3"]}' | FileCheck %s --check-prefix=EMU
+# EMU: stop: the entry point returned
+# EMU: rax=0x4d
+# EMU: {{0x[0-9a-f]+}} +8: 0200000000000000
+
+# RUN: kraftwerk-server %t.exe --tool=rename --tool-args='{"addr":"helper","name":"times_seven"}' | FileCheck %s --check-prefix=REN
+# REN: renamed 0x401000 to times_seven
+# RUN: kraftwerk-server %t.exe --tool=list_functions --tool-args='{"filter":"seven"}' | FileCheck %s --check-prefix=LIST
+# LIST: 0x401000  times_seven

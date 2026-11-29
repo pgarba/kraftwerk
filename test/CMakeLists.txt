@@ -5,7 +5,7 @@ configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.cfg.py
 )
 
-set(KRAFTWERK_TEST_DEPENDS kraftwerk-opt kraftwerk-flagcheck kraftwerk-lift kraftwerk-difftest)
+set(KRAFTWERK_TEST_DEPENDS kraftwerk-opt kraftwerk-flagcheck kraftwerk-lift kraftwerk-difftest kraftwerk-server)
 
 add_lit_testsuite(check-kraftwerk "Running the Kraftwerk regression tests"
   ${CMAKE_CURRENT_BINARY_DIR}

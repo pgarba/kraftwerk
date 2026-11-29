@@ -121,6 +121,8 @@ struct Emulator {
     uint64_t ret = WinEnvironment::kExitThunk;
     uc_mem_write(uc, sp, &ret, 8);
     uc_reg_write(uc, UC_X86_REG_RSP, &sp);
+    uint32_t mxcsr = 0x1f80; // the default a new thread starts with
+    uc_reg_write(uc, UC_X86_REG_MXCSR, &mxcsr);
     return Error::success();
   }
 

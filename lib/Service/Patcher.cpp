@@ -573,18 +573,30 @@ unsigned lowerWideDivisions(llvm::Module &m) {
                 bo->getOpcode() == llvm::Instruction::SRem;
     bool rem = bo->getOpcode() == llvm::Instruction::URem ||
                bo->getOpcode() == llvm::Instruction::SRem;
-    llvm::Value *d = bo->getOperand(1);
-    llvm::Value *d64 = nullptr;
-    if (auto *c = llvm::dyn_cast<llvm::CastInst>(d))
-      if ((sign ? llvm::isa<llvm::SExtInst>(c) : llvm::isa<llvm::ZExtInst>(c)) &&
-          c->getSrcTy() == i64)
-        d64 = c->getOperand(0);
-    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(d))
-      if (sign ? k->getValue().isSignedIntN(64) : k->getValue().isIntN(64))
-        d64 = llvm::ConstantInt::get(i64, k->getValue().trunc(64));
+    llvm::IRBuilder<> b(bo);
+    // The divisor as a 64-bit value: an extension from i64, a constant that
+    // fits, or a select of those (the lifter's guard against dividing by
+    // zero: select(d == 0, 1, ext d)).
+    std::function<llvm::Value *(llvm::Value *, int)> as64 =
+        [&](llvm::Value *d, int depth) -> llvm::Value * {
+      if (auto *c = llvm::dyn_cast<llvm::CastInst>(d))
+        if ((sign ? llvm::isa<llvm::SExtInst>(c) : llvm::isa<llvm::ZExtInst>(c)) &&
+            c->getSrcTy() == i64)
+          return c->getOperand(0);
+      if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(d))
+        if (sign ? k->getValue().isSignedIntN(64) : k->getValue().isIntN(64))
+          return llvm::ConstantInt::get(i64, k->getValue().trunc(64));
+      if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(d); sel && depth < 4) {
+        llvm::Value *t = as64(sel->getTrueValue(), depth + 1);
+        llvm::Value *f = t ? as64(sel->getFalseValue(), depth + 1) : nullptr;
+        if (t && f)
+          return b.CreateSelect(sel->getCondition(), t, f);
+      }
+      return nullptr;
+    };
+    llvm::Value *d64 = as64(bo->getOperand(1), 0);
     if (!d64)
       continue;
-    llvm::IRBuilder<> b(bo);
     llvm::Value *x = bo->getOperand(0);
     llvm::Value *lo = b.CreateTrunc(x, i64);
     llvm::Value *hi = b.CreateTrunc(b.CreateLShr(x, 64), i64);
@@ -1031,7 +1043,8 @@ bool linkObject(llvm::StringRef obj, uint32_t sectionRva, Linked &out,
 
 //===--- Verification -----------------------------------------------------===//
 
-std::string compareRuns(const EmulateResult &a, const EmulateResult &b) {
+std::string compareRuns(const EmulateResult &a, const EmulateResult &b,
+                        const BinaryImage &image) {
   // Both crash on unmapped memory (the compiled code may order independent
   // accesses differently, or turn a read-modify-write into one access).
   if (!a.returned && !b.returned &&
@@ -1070,12 +1083,27 @@ std::string compareRuns(const EmulateResult &a, const EmulateResult &b) {
     }
     return m;
   };
+  // Compare final contents: an address one side did not write still holds
+  // its initial value (the optimizer may drop a store of the value that is
+  // already there).
   auto ma = filtered(a), mb = filtered(b);
-  for (auto &[addr, v] : ma) {
-    auto it = mb.find(addr);
-    if (it == mb.end() || it->second != v)
+  auto initial = [&](uint64_t addr) -> uint8_t {
+    auto bytes = image.bytesAt(addr);
+    return bytes.empty() ? 0 : bytes[0];
+  };
+  auto finalOf = [&](const std::map<uint64_t, std::vector<uint8_t>> &m,
+                     uint64_t addr) {
+    auto it = m.find(addr);
+    return it == m.end() ? initial(addr) : it->second[0];
+  };
+  std::set<uint64_t> addrs;
+  for (auto &[addr, v] : ma)
+    addrs.insert(addr);
+  for (auto &[addr, v] : mb)
+    addrs.insert(addr);
+  for (uint64_t addr : addrs)
+    if (finalOf(ma, addr) != finalOf(mb, addr))
       return formatv("memory at {0:x} differs", addr).str();
-  }
   return "";
 }
 
@@ -1311,7 +1339,7 @@ PatchResult service::buildPatchedBinary(Session &session,
             ++inconclusive;
             continue;
           }
-          std::string d = compareRuns(*orig, *mine);
+          std::string d = compareRuns(*orig, *mine, session.originalImage());
           if (!d.empty())
             mismatch = formatv("trial {0}: {1}", t + 1, d).str();
           else if (orig->returned)

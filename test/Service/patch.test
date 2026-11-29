@@ -1,0 +1,24 @@
+# Exact-mode recompiling into a PE: every function is patched (and its
+# original code wiped), and each matches the original in the emulator.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe
+# RUN: kraftwerk-server %t.exe --patch-wipe --patch-out=%t.patched.exe \
+# RUN:   --patch=helper,store_global,caller,sum_to,classify,divide,is_even,five_args,calls_five,no_result \
+# RUN:   | FileCheck %s
+# CHECK: helper: patched, wiped; ok (6 returned)
+# CHECK: store_global: patched, wiped; ok (6 returned)
+# CHECK: caller: patched, wiped; ok (6 returned)
+# sum_to runs past the original's instruction limit for large n.
+# CHECK: sum_to: patched, wiped; ok (
+# CHECK: classify: patched, wiped; ok (6 returned)
+# CHECK: divide: patched, wiped; ok (6 returned)
+# CHECK: is_even: patched, wiped; ok (6 returned)
+# CHECK: five_args: patched, wiped; ok (6 returned)
+# CHECK: calls_five: patched, wiped; ok (6 returned)
+# CHECK: no_result: patched, wiped; ok (6 returned)
+# CHECK: note: new section .kwtext at
+
+# The entry jumps to the new section, the rest is int3.
+# RUN: kraftwerk-server %t.patched.exe --tool=disassemble --tool-args='{"addr":"caller","count":2}' | FileCheck %s --check-prefix=DIS
+# DIS: jmp 0x405
+# DIS-NEXT: int3

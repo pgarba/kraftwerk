@@ -59,6 +59,22 @@ static llvm::cl::opt<std::string> llmEndpoint(
     llvm::cl::desc("OpenAI-compatible endpoint (llama-server)"));
 static llvm::cl::opt<std::string> llmModel("model", llvm::cl::init(""),
                                            llvm::cl::desc("model name"));
+// One-shot modes (tests, scripts): run, print, exit without serving.
+static llvm::cl::opt<std::string> oneTool(
+    "tool", llvm::cl::desc("run one agent tool on BINARY and print its output"));
+static llvm::cl::opt<std::string> oneToolArgs(
+    "tool-args", llvm::cl::init("{}"),
+    llvm::cl::desc("JSON arguments for --tool"));
+static llvm::cl::opt<bool> oneAnalyze(
+    "analyze", llvm::cl::desc("analyze every function of BINARY and print "
+                              "the signatures"));
+static llvm::cl::opt<std::string> onePatch(
+    "patch", llvm::cl::desc("comma-separated functions (names or 0x...) to "
+                            "recompile into a patched copy of BINARY"));
+static llvm::cl::opt<bool> onePatchWipe(
+    "patch-wipe", llvm::cl::desc("with --patch: wipe the original code"));
+static llvm::cl::opt<std::string> onePatchOut(
+    "patch-out", llvm::cl::desc("with --patch: output path"));
 
 namespace {
 
@@ -1743,6 +1759,66 @@ int main(int argc, char **argv) {
   initializeLiftPipeline();
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
+
+  if (!oneTool.empty() || oneAnalyze || !onePatch.empty()) {
+    if (inputFile.empty()) {
+      llvm::errs() << "need BINARY\n";
+      return 1;
+    }
+    auto opened = Session::open(inputFile);
+    if (!opened) {
+      llvm::errs() << inputFile << ": " << llvm::toString(opened.takeError())
+                   << "\n";
+      return 1;
+    }
+    Session &s = **opened;
+    x86::Convention conv =
+        s.isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+    if (!oneTool.empty()) {
+      std::atomic<bool> cancel{false};
+      ToolContext tctx{s, state.results, &cancel, nullptr, ""};
+      llvm::outs() << runTool(tctx, oneTool, oneToolArgs);
+      return 0;
+    }
+    if (oneAnalyze) {
+      AnalysisOptions ao;
+      ao.convention = conv;
+      ao.reuse = false;
+      AnalysisProgress prog;
+      runAnalysis(s, ao, prog);
+      for (auto &[a, c] : s.summaries(conv))
+        llvm::outs() << hex(a) << " " << s.displayName(a) << ": "
+                     << c.prototype(conv)
+                     << (c.complete ? "" : "  ? " + c.source) << "\n";
+      return 0;
+    }
+    PatchOptions po;
+    llvm::SmallVector<llvm::StringRef> parts;
+    llvm::StringRef(onePatch).split(parts, ',', -1, false);
+    for (llvm::StringRef p : parts) {
+      auto a = s.addressOf(p.trim().str());
+      if (!a) {
+        llvm::errs() << "unknown function " << p << "\n";
+        return 1;
+      }
+      po.functions.push_back(*a);
+    }
+    po.wipeOriginal = onePatchWipe;
+    po.output = onePatchOut;
+    PatchResult r = buildPatchedBinary(s, po);
+    if (!r.ok) {
+      llvm::outs() << "error: " << r.error << "\n";
+      for (auto &f : r.functions)
+        llvm::outs() << f.name << ": " << f.status << "\n";
+      return 1;
+    }
+    for (auto &f : r.functions)
+      llvm::outs() << f.name << ": " << f.status << (f.wiped ? ", wiped" : "")
+                   << "; " << f.verification << "\n";
+    for (auto &n : r.notes)
+      llvm::outs() << "note: " << n << "\n";
+    return 0;
+  }
 
   if (!inputFile.empty()) {
     std::string err;
