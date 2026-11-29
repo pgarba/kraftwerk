@@ -110,8 +110,10 @@ struct Slot {
   int64_t off;
   unsigned size;
   bool promote = true;
-  bool saveOnly = true; // every store writes a callee-saved entry value
-  unsigned index = 0;   // among promoted slots
+  bool saveOnly = true;      // every store writes a callee-saved entry value
+  bool nonSaveStore = false; // some store writes anything else
+  Slot *parent = nullptr;    // the widest access of its region, if nested
+  unsigned index = 0;        // among promoted slots
   int64_t end() const { return off + int64_t(size); }
 };
 
@@ -555,16 +557,52 @@ private:
     if (!ok)
       return false;
     markSaveSlots();
-    // Slots must lie below the entry rsp (or in the Win64 home space) and
-    // not partially overlap others. Slots are sorted by offset, so each one
-    // only needs checking against the following slots that start before it
-    // ends.
     static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
-    for (auto it = slots.begin(); it != slots.end(); ++it) {
-      Slot &a = it->second;
+    // Overlapping accesses form regions. A region whose widest access
+    // covers all the others (an 8-byte half of a 16-byte slot, a field of
+    // a qword) is promoted as one value of that width: narrower loads
+    // extract from it and narrower stores insert into it. Other overlaps
+    // (two misaligned qwords) stay in memory.
+    for (auto it = slots.begin(); it != slots.end();) {
+      int64_t lo = it->second.off, hi = it->second.end();
+      auto last = std::next(it);
+      while (last != slots.end() && last->second.off < hi) {
+        hi = std::max(hi, last->second.end());
+        ++last;
+      }
+      if (std::next(it) != last) {
+        Slot *container = nullptr;
+        for (auto jt = it; jt != last; ++jt)
+          if (jt->second.off == lo && jt->second.end() == hi)
+            container = &jt->second;
+        if (!container || container->size > 16) {
+          if (debug)
+            llvm::errs() << "promote-slot " << fn.getSymName() << " rsp" << lo
+                         << "+" << (hi - lo)
+                         << ": overlapping accesses without a widest one\n";
+          for (auto jt = it; jt != last; ++jt)
+            jt->second.promote = false;
+        } else {
+          for (auto jt = it; jt != last; ++jt) {
+            Slot &m = jt->second;
+            if (&m == container)
+              continue;
+            m.parent = container;
+            m.promote = false; // reached through the container
+            if (m.nonSaveStore)
+              container->saveOnly = false;
+          }
+        }
+      }
+      it = last;
+    }
+    // Slots must lie below the entry rsp (or in the Win64 home space).
+    for (auto &[key, a] : slots) {
+      if (a.parent || !a.promote)
+        continue;
       if ((a.end() > 0 && !homeSlot(a)) ||
           (a.end() > escapeFloor && !saveSlot(a))) {
-        if (debug && a.promote)
+        if (debug)
           llvm::errs() << "promote-slot " << fn.getSymName() << " rsp"
                        << a.off << "+" << a.size << ": "
                        << (a.end() > 0 ? "above the entry rsp"
@@ -572,28 +610,57 @@ private:
                        << "\n";
         a.promote = false;
       }
-      for (auto jt = std::next(it); jt != slots.end(); ++jt) {
-        Slot &b = jt->second;
-        if (b.off >= a.end())
-          break;
-        if (debug && (a.promote || b.promote))
-          llvm::errs() << "promote-slot " << fn.getSymName() << " rsp"
-                       << a.off << "+" << a.size << ": overlaps rsp" << b.off
-                       << "+" << b.size << "\n";
-        a.promote = b.promote = false;
-      }
     }
     return true;
   }
 
-  Slot *promotedSlot(Value addr, Type t) {
+  /// The promoted slot an access goes to: the access's own slot, or the
+  /// widest access of its region (then `byteOff` is the offset into it).
+  Slot *promotedSlot(Value addr, Type t, unsigned *byteOff = nullptr) {
     Lat l = get(addr);
     if (l.kind != Lat::SP)
       return nullptr;
     auto it = slots.find({l.off, t.getIntOrFloatBitWidth() / 8});
-    if (it == slots.end() || !it->second.promote)
+    if (it == slots.end())
       return nullptr;
-    return &it->second;
+    Slot *s = it->second.parent ? it->second.parent : &it->second;
+    if (!s->promote)
+      return nullptr;
+    if (byteOff)
+      *byteOff = unsigned(l.off - s->off);
+    return s;
+  }
+
+  /// Bytes [off, off + width) of the slot value v.
+  Value extract(OpBuilder &b, Location loc, Value v, unsigned off,
+                Type t) {
+    auto vt = cast<IntegerType>(v.getType());
+    if (t == vt)
+      return v;
+    if (off)
+      v = arith::ShRUIOp::create(
+          b, loc, v,
+          arith::ConstantOp::create(
+              b, loc, IntegerAttr::get(vt, APInt(vt.getWidth(), off * 8))));
+    return arith::TruncIOp::create(b, loc, t, v);
+  }
+
+  /// The slot value v with bytes [off, off + width(x)) replaced by x.
+  Value insert(OpBuilder &b, Location loc, Value v, unsigned off, Value x) {
+    auto vt = cast<IntegerType>(v.getType());
+    unsigned w = cast<IntegerType>(x.getType()).getWidth();
+    if (w == vt.getWidth())
+      return x;
+    Value wide = arith::ExtUIOp::create(b, loc, vt, x);
+    if (off)
+      wide = arith::ShLIOp::create(
+          b, loc, wide,
+          arith::ConstantOp::create(
+              b, loc, IntegerAttr::get(vt, APInt(vt.getWidth(), off * 8))));
+    APInt mask = ~(APInt::getLowBitsSet(vt.getWidth(), w) << (off * 8));
+    Value kept = arith::AndIOp::create(
+        b, loc, v, arith::ConstantOp::create(b, loc, IntegerAttr::get(vt, mask)));
+    return arith::OrIOp::create(b, loc, kept, wide);
   }
 
   Value slotAddr(OpBuilder &b, Location loc, const Slot &s) {
@@ -639,8 +706,10 @@ private:
       bool save = arg && arg.getOwner() == &fn.getBody().front() &&
                   arg.getArgNumber() < kNumGPRs &&
                   calleeSaved(arg.getArgNumber());
-      if (!save)
+      if (!save) {
         it->second.saveOnly = false;
+        it->second.nonSaveStore = true;
+      }
     });
     for (auto &[key, slot] : slots)
       if (!stored.contains(key))
@@ -727,7 +796,9 @@ private:
             if (Slot *s = promotedSlot(st.getAddr(), st.getValue().getType())) {
               if (live[s->index])
                 needed.insert(&op);
-              live.reset(s->index);
+              // Only a store of the whole slot ends its liveness.
+              if (st.getValue().getType() == slotType(*s))
+                live.reset(s->index);
             }
             continue;
           }
@@ -847,13 +918,20 @@ private:
 
       for (Operation &op : llvm::make_early_inc_range(block)) {
         if (auto ld = dyn_cast<mach::LoadOp>(op)) {
-          if (Slot *s = promotedSlot(ld.getAddr(), ld.getType())) {
-            ld.getResult().replaceAllUsesWith(cur[s->index]);
+          unsigned off = 0;
+          if (Slot *s = promotedSlot(ld.getAddr(), ld.getType(), &off)) {
+            OpBuilder b(ld);
+            ld.getResult().replaceAllUsesWith(
+                extract(b, ld.getLoc(), cur[s->index], off, ld.getType()));
             ld.erase();
           }
         } else if (auto st = dyn_cast<mach::StoreOp>(op)) {
-          if (Slot *s = promotedSlot(st.getAddr(), st.getValue().getType())) {
-            cur[s->index] = st.getValue();
+          unsigned off = 0;
+          if (Slot *s = promotedSlot(st.getAddr(), st.getValue().getType(),
+                                     &off)) {
+            OpBuilder b(st);
+            cur[s->index] =
+                insert(b, st.getLoc(), cur[s->index], off, st.getValue());
             if (!keep.contains(&op)) {
               st.getResult().replaceAllUsesWith(st.getMem());
               st.erase();

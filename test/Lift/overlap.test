@@ -1,0 +1,33 @@
+# Overlapping stack accesses whose widest access covers the others are
+# promoted as one value of that width: narrower loads extract, narrower
+# stores insert. Other overlaps stay in memory.
+# RUN: clang -c -target x86_64-linux-gnu %S/../Inputs/overlap.s -o %t.o
+# RUN: ld.lld -e 0 -static %t.o -o %t
+
+# A 16-byte store read back as two qwords: the halves of xmm0 (%arg22).
+# RUN: kraftwerk-lift %t --func=halves --abi=win64 | FileCheck %s --check-prefix=HALVES
+# HALVES-LABEL: func.func @halves
+# HALVES-NOT: mach.load
+# HALVES-NOT: mach.store
+# HALVES: arith.trunci %arg22 : i128 to i64
+# HALVES: arith.shrui
+# HALVES: return
+
+# A qword with a dword and a byte stored into it, read whole and as a word.
+# RUN: kraftwerk-lift %t --func=field --abi=win64 | FileCheck %s --check-prefix=FIELD
+# FIELD-LABEL: func.func @field
+# FIELD-NOT: mach.load
+# FIELD-NOT: mach.store
+# FIELD: arith.andi %arg1, %c4294967295_i64
+# FIELD: arith.andi %{{.*}}, %c-256_i64
+# FIELD: arith.trunci %{{.*}} : i64 to i16
+# FIELD: return
+
+# RUN: kraftwerk-lift %t --func=misaligned --abi=win64 | FileCheck %s --check-prefix=MIS
+# MIS: mach.store
+# MIS: mach.load
+
+# RUN: kraftwerk-difftest %t --abi=win64 --trials=200 --func=halves --func=field --func=misaligned | FileCheck %s --check-prefix=DIFF
+# DIFF: PASS halves
+# DIFF: PASS field
+# DIFF: PASS misaligned
