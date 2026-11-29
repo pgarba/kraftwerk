@@ -323,3 +323,11 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .gnode .gline:hover { background: var(--cur); }
 .gnode .gline.cursor { background: var(--sel); }
 .gstub { color: var(--call); border-style: dashed; cursor: pointer; }
+.gnode.unreached { opacity: 0.4; border-style: dashed;
+  background: repeating-linear-gradient(135deg, var(--bg2) 0 6px, var(--bg) 6px 12px); }
+.gnode.unresolved { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
+.gnode .gbadge { margin-left: 8px; padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 500;
+  color: var(--func); border: 1px solid currentColor; }
+.gnode .gbadge.bad { color: var(--danger); }
+.gnode .gbadge.dead { color: var(--fg-dim); }
+.graph-summary { color: var(--func); font-size: 11px; margin-left: 10px; }

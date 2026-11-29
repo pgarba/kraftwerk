@@ -65,6 +65,14 @@ static llvm::cl::opt<std::string> oneTool(
 static llvm::cl::opt<std::string> oneToolArgs(
     "tool-args", llvm::cl::init("{}"),
     llvm::cl::desc("JSON arguments for --tool"));
+static llvm::cl::opt<std::string> oneCfg(
+    "cfg", llvm::cl::desc("print the graph view's basic blocks of this "
+                          "function (address or name) as JSON and exit"));
+static llvm::cl::opt<bool> oneCfgResolve(
+    "cfg-resolve", llvm::cl::desc("with --cfg: lift with resolution first "
+                                  "and include its decisions"));
+static llvm::cl::opt<bool> oneCfgMBA(
+    "cfg-mba", llvm::cl::desc("with --cfg-resolve: prove opaque predicates"));
 static llvm::cl::opt<bool> oneAnalyze(
     "analyze", llvm::cl::desc("analyze every function of BINARY and print "
                               "the signatures"));
@@ -117,6 +125,23 @@ std::optional<json::Object> parseBody(const httplib::Request &req,
     return std::move(*o);
   sendError(res, "expected a JSON object");
   return std::nullopt;
+}
+
+/// Resolution decisions of a lift, for the graph view.
+json::Object resolutionJson(const x86::ResolveStats &st) {
+  json::Array branches, indirect;
+  for (auto &[at, taken] : st.branchTaken)
+    branches.push_back(json::Object{{"at", hex(at)},
+                                    {"taken", hex(taken)},
+                                    {"proven", st.branchProven.count(at) > 0}});
+  for (auto &[at, targets] : st.indirectTargets) {
+    json::Array t;
+    for (uint64_t x : targets)
+      t.push_back(hex(x));
+    indirect.push_back(json::Object{{"at", hex(at)}, {"targets", std::move(t)}});
+  }
+  return json::Object{{"branches", std::move(branches)},
+                      {"indirect", std::move(indirect)}};
 }
 
 json::Value viewJson(const TextView &v) {
@@ -1099,6 +1124,199 @@ json::Value patchResultJson(const PatchResult &r) {
     return;                                                                    \
   }
 
+/// The basic blocks of a function for the graph view.
+// GET ?addr=...[&resolution=<json>] or POST {"addr", "resolution"} (a
+// lift's decisions can exceed the URL length limit).
+void handleCfg(const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    std::string addrText = req.get_param_value("addr");
+    std::optional<json::Value> resolutionValue;
+    if (req.method == "POST") {
+      auto body = json::parse(req.body);
+      if (!body || !body->getAsObject())
+        return sendError(res, "bad request body");
+      addrText = body->getAsObject()->getString("addr").value_or("").str();
+      if (const json::Value *r = body->getAsObject()->get("resolution"))
+        resolutionValue = *r;
+    } else if (req.has_param("resolution")) {
+      auto parsed = json::parse(req.get_param_value("resolution"));
+      if (!parsed)
+        return sendError(res, "bad resolution: " + toString(parsed.takeError()));
+      resolutionValue = std::move(*parsed);
+    }
+    auto addr = parseAddr(addrText);
+    if (!addr)
+      return sendError(res, "bad addr");
+    uint64_t start = s->functionContaining(*addr).value_or(*addr);
+    auto img = s->image();
+    const Disassembler &dis = s->disassembler();
+    // Optional resolution decisions of a lift (the lift result's
+    // "resolution"): indirect targets add code and edges, decided branches
+    // mark their untaken side dead.
+    std::map<uint64_t, std::vector<uint64_t>> indirect;
+    std::map<uint64_t, std::pair<uint64_t, bool>> decided; // taken, proven
+    bool withResolution = false;
+    if (resolutionValue) {
+      if (const json::Object *o = resolutionValue->getAsObject()) {
+        withResolution = true;
+        if (const json::Array *a = o->getArray("branches"))
+          for (const json::Value &v : *a)
+            if (const json::Object *b = v.getAsObject()) {
+              auto at = parseAddr(b->getString("at").value_or("").str());
+              auto taken = parseAddr(b->getString("taken").value_or("").str());
+              if (at && taken)
+                decided[*at] = {*taken, b->getBoolean("proven").value_or(false)};
+            }
+        if (const json::Array *a = o->getArray("indirect"))
+          for (const json::Value &v : *a)
+            if (const json::Object *j = v.getAsObject()) {
+              auto at = parseAddr(j->getString("at").value_or("").str());
+              if (!at)
+                continue;
+              auto &list = indirect[*at];
+              if (const json::Array *t = j->getArray("targets"))
+                for (const json::Value &x : *t)
+                  if (auto ta = parseAddr(x.getAsString().value_or("").str()))
+                    list.push_back(*ta);
+            }
+      }
+    }
+    FunctionExtent ext = dis.walk(*img, start, 20000);
+    std::map<uint64_t, Insn> insns;
+    for (uint64_t a : ext.instructions)
+      insns.emplace(a, dis.decode(*img, a));
+    // Code reached only through resolved indirect jumps.
+    for (bool grew = true; grew && insns.size() < 20000;) {
+      grew = false;
+      for (auto &[at, targets] : indirect) {
+        if (!insns.count(at))
+          continue;
+        for (uint64_t t : targets) {
+          if (insns.count(t))
+            continue;
+          FunctionExtent more = dis.walk(*img, t, 20000 - insns.size());
+          for (uint64_t a : more.instructions)
+            grew |= insns.emplace(a, dis.decode(*img, a)).second;
+          ext.truncated |= more.truncated;
+        }
+      }
+    }
+    std::set<uint64_t> leaders{start};
+    for (auto &[at, targets] : indirect)
+      for (uint64_t t : targets)
+        if (insns.count(t))
+          leaders.insert(t);
+    for (auto &[a, in] : insns) {
+      bool branch = in.kind == Insn::Kind::Jump || in.kind == Insn::Kind::CondJump;
+      if (branch && in.target && insns.count(*in.target))
+        leaders.insert(*in.target);
+      if (branch || in.endsFlow())
+        if (insns.count(a + in.length))
+          leaders.insert(a + in.length);
+    }
+    auto comments = s->comments();
+    json::Array blocks;
+    std::map<uint64_t, std::vector<uint64_t>> liveSuccs;
+    unsigned count = 0;
+    for (auto it = insns.begin(); it != insns.end() && count < 3000;) {
+      uint64_t bstart = it->first;
+      json::Array lines;
+      const Insn *last = nullptr;
+      while (it != insns.end()) {
+        last = &it->second;
+        lines.push_back(insnJson(*s, it->second, comments));
+        uint64_t next = it->first + it->second.length;
+        ++it;
+        if (last->endsFlow() || last->kind == Insn::Kind::CondJump ||
+            last->kind == Insn::Kind::Jump || it == insns.end() ||
+            it->first != next || leaders.count(it->first))
+          break;
+      }
+      json::Array succs;
+      std::vector<uint64_t> &live = liveSuccs[bstart];
+      auto edge = [&](uint64_t to, const char *kind, bool dead = false) {
+        bool inside = insns.count(to) > 0;
+        succs.push_back(json::Object{{"to", hex(to)},
+                                     {"kind", kind},
+                                     {"inside", inside},
+                                     {"dead", dead},
+                                     {"name", inside ? std::string() : s->displayName(to)}});
+        if (!dead && inside)
+          live.push_back(to);
+      };
+      uint64_t next = last->addr + last->length;
+      json::Object extra;
+      switch (last->kind) {
+      case Insn::Kind::CondJump: {
+        auto d = decided.find(last->addr);
+        bool isDecided = d != decided.end();
+        if (isDecided) {
+          extra["decided"] = d->second.second ? "proven" : "constant";
+        }
+        if (last->target)
+          edge(*last->target, "true", isDecided && d->second.first != *last->target);
+        edge(next, "false", isDecided && d->second.first != next);
+        break;
+      }
+      case Insn::Kind::Jump:
+        if (last->target)
+          edge(*last->target, insns.count(*last->target) ? "jump" : "tail");
+        break;
+      case Insn::Kind::IndirectJump: {
+        auto it2 = indirect.find(last->addr);
+        if (it2 != indirect.end() && !it2->second.empty()) {
+          for (uint64_t t : it2->second)
+            edge(t, it2->second.size() > 1 ? "table" : "computed");
+        } else if (withResolution) {
+          extra["unresolved"] = true;
+        }
+        break;
+      }
+      case Insn::Kind::Ret:
+      case Insn::Kind::Trap:
+      case Insn::Kind::Invalid:
+        break;
+      default:
+        if (insns.count(next))
+          edge(next, "next");
+        break;
+      }
+      static const char *terms[] = {"other", "jump",  "cjump", "call", "ret",
+                                    "ijump", "icall", "invalid", "trap", "data"};
+      json::Object block{{"addr", hex(bstart)},
+                         {"insns", std::move(lines)},
+                         {"succs", std::move(succs)},
+                         {"term", terms[int(last->kind)]}};
+      for (auto &kv : extra)
+        block[kv.first] = kv.second;
+      blocks.push_back(std::move(block));
+      ++count;
+    }
+    // With resolution: blocks only reachable over dead edges are dead code
+    // (the junk sides of opaque predicates).
+    if (withResolution) {
+      std::set<uint64_t> reached{start};
+      std::vector<uint64_t> work{start};
+      while (!work.empty()) {
+        uint64_t b = work.back();
+        work.pop_back();
+        for (uint64_t t : liveSuccs[b])
+          if (reached.insert(t).second)
+            work.push_back(t);
+      }
+      for (json::Value &v : blocks)
+        if (json::Object *o = v.getAsObject())
+          if (auto a = parseAddr(o->getString("addr").value_or("").str());
+              a && !reached.count(*a))
+            (*o)["unreached"] = true;
+    }
+    sendJson(res, json::Object{{"addr", hex(start)},
+                               {"name", s->displayName(start)},
+                               {"truncated", ext.truncated || count >= 3000},
+                               {"resolved", withResolution},
+                               {"blocks", std::move(blocks)}});
+}
+
 void addRoutes(httplib::Server &svr) {
   svr.Get("/api/state", [](const httplib::Request &, httplib::Response &res) {
     auto s = state.current();
@@ -1254,86 +1472,8 @@ void addRoutes(httplib::Server &svr) {
   // Basic blocks of the function containing `addr`, for the graph view:
   // leaders are the entry, jump targets inside the function and what
   // follows a jump; edges are taken/fallthrough/jump, plus exits.
-  svr.Get("/api/cfg", [](const httplib::Request &req, httplib::Response &res) {
-    NEED_SESSION(s);
-    auto addr = parseAddr(req.get_param_value("addr"));
-    if (!addr)
-      return sendError(res, "bad addr");
-    uint64_t start = s->functionContaining(*addr).value_or(*addr);
-    auto img = s->image();
-    const Disassembler &dis = s->disassembler();
-    FunctionExtent ext = dis.walk(*img, start, 20000);
-    std::map<uint64_t, Insn> insns;
-    for (uint64_t a : ext.instructions)
-      insns.emplace(a, dis.decode(*img, a));
-    std::set<uint64_t> leaders{start};
-    for (auto &[a, in] : insns) {
-      bool branch = in.kind == Insn::Kind::Jump || in.kind == Insn::Kind::CondJump;
-      if (branch && in.target && insns.count(*in.target))
-        leaders.insert(*in.target);
-      if (branch || in.endsFlow())
-        if (insns.count(a + in.length))
-          leaders.insert(a + in.length);
-    }
-    auto comments = s->comments();
-    json::Array blocks;
-    unsigned count = 0;
-    for (auto it = insns.begin(); it != insns.end() && count < 3000;) {
-      uint64_t bstart = it->first;
-      json::Array lines;
-      const Insn *last = nullptr;
-      while (it != insns.end()) {
-        last = &it->second;
-        lines.push_back(insnJson(*s, it->second, comments));
-        uint64_t next = it->first + it->second.length;
-        ++it;
-        if (last->endsFlow() || last->kind == Insn::Kind::CondJump ||
-            last->kind == Insn::Kind::Jump || it == insns.end() ||
-            it->first != next || leaders.count(it->first))
-          break;
-      }
-      json::Array succs;
-      auto edge = [&](uint64_t to, const char *kind) {
-        bool inside = insns.count(to) > 0;
-        succs.push_back(json::Object{{"to", hex(to)},
-                                     {"kind", kind},
-                                     {"inside", inside},
-                                     {"name", inside ? std::string() : s->displayName(to)}});
-      };
-      uint64_t next = last->addr + last->length;
-      switch (last->kind) {
-      case Insn::Kind::CondJump:
-        if (last->target)
-          edge(*last->target, "true");
-        edge(next, "false");
-        break;
-      case Insn::Kind::Jump:
-        if (last->target)
-          edge(*last->target, insns.count(*last->target) ? "jump" : "tail");
-        break;
-      case Insn::Kind::Ret:
-      case Insn::Kind::IndirectJump:
-      case Insn::Kind::Trap:
-      case Insn::Kind::Invalid:
-        break;
-      default:
-        if (insns.count(next))
-          edge(next, "next");
-        break;
-      }
-      static const char *terms[] = {"other", "jump",  "cjump", "call", "ret",
-                                    "ijump", "icall", "invalid", "trap", "data"};
-      blocks.push_back(json::Object{{"addr", hex(bstart)},
-                                    {"insns", std::move(lines)},
-                                    {"succs", std::move(succs)},
-                                    {"term", terms[int(last->kind)]}});
-      ++count;
-    }
-    sendJson(res, json::Object{{"addr", hex(start)},
-                               {"name", s->displayName(start)},
-                               {"truncated", ext.truncated || count >= 3000},
-                               {"blocks", std::move(blocks)}});
-  });
+  svr.Get("/api/cfg", handleCfg);
+  svr.Post("/api/cfg", handleCfg);
 
   svr.Get("/api/xrefs", [](const httplib::Request &req, httplib::Response &res) {
     NEED_SESSION(s);
@@ -1529,7 +1669,14 @@ void addRoutes(httplib::Server &svr) {
                                              {"tables", r.stats.tables},
                                              {"constantTargets", r.stats.constantTargets},
                                              {"foldedBranches", r.stats.foldedBranches},
+                                             {"provenBranches", r.stats.provenBranches},
+                                             {"unresolved", r.stats.unresolved},
                                              {"revoked", r.stats.revoked}}},
+                      // Only when resolution ran (otherwise every indirect
+                      // jump would look unresolved).
+                      {"resolution", r.stats.iterations
+                                         ? json::Value(resolutionJson(r.stats))
+                                         : json::Value(nullptr)},
                       {"instructions", r.instructions},
                       {"ops", r.ops},
                       {"seconds", r.seconds}});
@@ -1844,7 +1991,7 @@ int main(int argc, char **argv) {
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
 
-  if (!oneTool.empty() || oneAnalyze || !onePatch.empty()) {
+  if (!oneTool.empty() || oneAnalyze || !onePatch.empty() || !oneCfg.empty()) {
     if (inputFile.empty()) {
       llvm::errs() << "need BINARY\n";
       return 1;
@@ -1863,6 +2010,34 @@ int main(int argc, char **argv) {
       ToolContext tctx{s, state.results, &cancel, nullptr, ""};
       llvm::outs() << runTool(tctx, oneTool, oneToolArgs);
       return 0;
+    }
+    if (!oneCfg.empty()) {
+      auto a = s.addressOf(oneCfg);
+      if (!a) {
+        llvm::errs() << "unknown function " << oneCfg << "\n";
+        return 1;
+      }
+      std::shared_ptr<Session> sp = std::move(*opened);
+      state.session = sp;
+      json::Object body{{"addr", hex(*a)}};
+      if (oneCfgResolve) {
+        LiftRequest lr;
+        lr.addr = *a;
+        lr.abi = sp->isPE() ? "win64" : "sysv";
+        lr.resolve = true;
+        lr.mba = oneCfgMBA;
+        lr.wantLLVM = lr.wantLLVMOpt = lr.wantAsm = false;
+        LiftResult r = runLift(*sp->image(), lr);
+        if (r.stats.iterations)
+          body["resolution"] = resolutionJson(r.stats);
+      }
+      httplib::Request rq;
+      rq.method = "POST";
+      rq.body = formatv("{0}", json::Value(std::move(body))).str();
+      httplib::Response rs;
+      handleCfg(rq, rs);
+      llvm::outs() << rs.body << "\n";
+      return rs.status >= 400 ? 1 : 0;
     }
     if (oneAnalyze) {
       AnalysisOptions ao;

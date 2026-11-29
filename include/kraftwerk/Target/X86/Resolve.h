@@ -13,6 +13,9 @@
 
 #include <atomic>
 #include <functional>
+#include <vector>
+#include <set>
+#include <map>
 #include <optional>
 
 namespace kraftwerk::x86 {
@@ -49,6 +52,12 @@ struct ResolveStats {
   unsigned revoked = 0;         // branch decisions taken back
   unsigned provenBranches = 0;  // opaque predicates proven constant
   unsigned unresolved = 0;      // jump_indirect left in the final lift
+  /// The decisions of the final lift (for views): targets per indirect
+  /// jump, the taken successor per decided conditional branch, and which
+  /// of those decisions are proven opaque predicates.
+  std::map<uint64_t, std::vector<uint64_t>> indirectTargets;
+  std::map<uint64_t, uint64_t> branchTaken;
+  std::set<uint64_t> branchProven;
 };
 
 /// liftFunction with resolution of indirect jumps (jump tables, constant

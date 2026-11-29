@@ -27,8 +27,14 @@ export interface LiftResult {
   done: true; ok: boolean; error: string; addr: Hex;
   mach: TextView; llvm: TextView; llvmOpt: TextView; asm: TextView;
   diagnostics: Diagnostic[];
-  stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number };
+  stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number; provenBranches?: number; unresolved?: number };
+  resolution?: Resolution | null;
   instructions: number; ops: number; seconds: number;
+}
+/** Decisions of a resolved lift: decided branches and indirect targets. */
+export interface Resolution {
+  branches: { at: Hex; taken: Hex; proven: boolean }[];
+  indirect: { at: Hex; targets: Hex[] }[];
 }
 export interface LiftOptions {
   abi: string; resolve: boolean; mba: boolean; optimize: boolean; optLevel: number;
@@ -96,7 +102,8 @@ export const api = {
     req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),
   disasm: (addr: bigint, count: number) =>
     req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}`),
-  cfg: (addr: Hex) => req<any>('GET', `/api/cfg?addr=${addr}`),
+  cfg: (addr: Hex, resolution?: Resolution) =>
+    resolution ? req<any>('POST', '/api/cfg', { addr, resolution }) : req<any>('GET', `/api/cfg?addr=${addr}`),
   functionAt: (addr: bigint) => req<FunctionExtent | null>('GET', `/api/function?addr=${hex(addr)}`),
   xrefs: (addr: bigint) => req<Xref[]>('GET', `/api/xrefs?addr=${hex(addr)}`),
   strings: (filter: string) =>

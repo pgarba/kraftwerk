@@ -930,8 +930,55 @@ unsigned pushBitcastsThroughBitwise(llvm::Function &fn) {
 
 } // namespace
 
+/// The cone below v as text (KRAFTWERK_MBA_DEBUG): leaves are x0, x1, ...
+std::string coneText(llvm::Value *v, const Cone &c, unsigned depth = 0) {
+  if (auto *k = constInt(v)) {
+    llvm::SmallString<32> s;
+    k->getValue().toStringSigned(s, 10);
+    return std::string(s);
+  }
+  for (unsigned i = 0; i < c.leaves.size(); ++i)
+    if (c.leaves[i] == v)
+      return "x" + std::to_string(i);
+  auto *i = llvm::dyn_cast<llvm::Instruction>(v);
+  if (!i || depth > 40)
+    return "?";
+  auto sub = [&](unsigned k) { return coneText(i->getOperand(k), c, depth + 1); };
+  const char *op = nullptr;
+  switch (i->getOpcode()) {
+  case llvm::Instruction::Add: op = "+"; break;
+  case llvm::Instruction::Sub: op = "-"; break;
+  case llvm::Instruction::Mul: op = "*"; break;
+  case llvm::Instruction::And: op = "&"; break;
+  case llvm::Instruction::Or: op = "|"; break;
+  case llvm::Instruction::Xor: op = "^"; break;
+  case llvm::Instruction::Shl: op = "<<"; break;
+  case llvm::Instruction::LShr: op = ">>"; break;
+  case llvm::Instruction::AShr: op = ">>s"; break;
+  default: break;
+  }
+  if (op && i->getNumOperands() == 2)
+    return "(" + sub(0) + op + sub(1) + ")";
+  std::string r = std::string(i->getOpcodeName()) + "(";
+  for (unsigned k = 0; k < i->getNumOperands(); ++k)
+    r += (k ? "," : "") + sub(k);
+  return r + ")";
+}
+
 unsigned service::simplifyLLVMMBA(llvm::Module &m,
                                   std::vector<std::string> *examples) {
+  static const bool debug = getenv("KRAFTWERK_MBA_DEBUG") != nullptr;
+  auto reject = [&](llvm::Instruction *root, const Cone &c, const char *why) {
+    if (!debug)
+      return;
+    for (llvm::User *u : root->users())
+      if (auto *ui = llvm::dyn_cast<llvm::Instruction>(u); ui && supported(ui))
+        return; // part of a bigger cone
+    llvm::errs() << "mba-reject " << root->getFunction()->getName() << " w"
+                 << laneWidth(root->getType()) << " leaves="
+                 << c.leaves.size() << " ops=" << c.ops.size() << " " << why
+                 << ": " << coneText(root, c) << "\n";
+  };
   unsigned done = 0;
   z3::context z;
   for (llvm::Function &fn : m) {
@@ -955,16 +1002,21 @@ unsigned service::simplifyLLVMMBA(llvm::Module &m,
       // mixed cones with more.
       if (c.leaves.size() <= 2 ? !mixed || c.ops.size() < 4
           : c.leaves.size() <= 4 ? !c.arith
-                                 : !mixed)
+                                 : !mixed) {
+        if (mixed || c.leaves.size() > 2)
+          reject(root, c, "filtered");
         continue;
+      }
       auto form = fit(c, root);
       if (!form) {
         // Not one of the fitted shapes: SiMBA (more inputs, nonlinear).
         unsigned newOps = 0;
         std::string text;
         llvm::Value *v = simbaReplace(root, newOps, text);
-        if (!v)
+        if (!v) {
+          reject(root, c, "no form");
           continue;
+        }
         std::set<llvm::Instruction *> dead{root};
         for (auto it = c.ops.rbegin(); it != c.ops.rend(); ++it) {
           llvm::Instruction *op = *it;
@@ -1024,8 +1076,10 @@ unsigned service::simplifyLLVMMBA(llvm::Module &m,
       p.set("timeout", 3000u);
       s.set(p);
       s.add(*lhs != rhs);
-      if (s.check() != z3::unsat)
+      if (s.check() != z3::unsat) {
+        reject(root, c, "not proven");
         continue;
+      }
       // Only operations used by nothing outside the cone disappear.
       std::set<llvm::Instruction *> dead{root};
       for (auto it = c.ops.rbegin(); it != c.ops.rend(); ++it) {

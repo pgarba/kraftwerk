@@ -754,5 +754,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     st.unresolved = 0;
     fn->walk([&](mach::JumpIndirectOp) { ++st.unresolved; });
   }
+  st.indirectTargets = opts.indirectTargets;
+  st.branchTaken = opts.branchTaken;
+  st.branchProven = opts.branchProven;
   return fn;
 }

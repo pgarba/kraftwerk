@@ -1,0 +1,27 @@
+# Graph view blocks (/api/cfg, here through the one-shot --cfg): the static
+# walk stops at indirect jumps; with a resolved lift's decisions the graph
+# gets jump-table and computed-jump edges plus the code only they reach,
+# decided branches mark their untaken side dead, and blocks reached only
+# that way are dead code.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/switch.c -o %t
+
+# Static: interp ends at its jump-table jump.
+# RUN: kraftwerk-server %t --cfg=interp | %python -m json.tool --sort-keys | FileCheck %s --check-prefix=STATIC
+# STATIC: "resolved": false
+# STATIC-NOT: "table"
+
+# Resolved: eight table edges from the jump and the cases behind them.
+# RUN: kraftwerk-server %t --cfg=interp --cfg-resolve | %python -m json.tool --sort-keys | FileCheck %s --check-prefix=TABLE
+# TABLE-COUNT-8: "kind": "table"
+# TABLE: "resolved": true
+
+# opaque: a computed jump to a constant branch whose untaken side is a
+# junk byte.
+# RUN: kraftwerk-server %t --cfg=opaque --cfg-resolve | %python -m json.tool --sort-keys | FileCheck %s --check-prefix=OPAQUE
+# OPAQUE: "kind": "computed"
+# OPAQUE: "decided": "constant"
+# OPAQUE: "dead": true
+# OPAQUE-NEXT: "inside": true
+# OPAQUE-NEXT: "kind": "false"
+# OPAQUE: "term": "invalid",
+# OPAQUE-NEXT: "unreached": true

@@ -24,3 +24,9 @@
 # MACH-NOT: 48879
 # MACH-NOT: cf.cond_br
 # MACH: arith.subi %arg6, %arg7
+
+# The graph view marks the proven predicate and its dead side.
+# RUN: kraftwerk-server %t --cfg=opaque_even --cfg-resolve --cfg-mba | %python -m json.tool --sort-keys | FileCheck %s --check-prefix=GRAPH
+# GRAPH: "decided": "proven"
+# GRAPH: "dead": true
+# GRAPH: "unreached": true
