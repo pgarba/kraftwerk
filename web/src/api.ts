@@ -31,6 +31,9 @@ export interface LiftResult {
   resolution?: Resolution | null;
   instructions: number; ops: number; seconds: number;
 }
+export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number; demangled?: string; prototype?: string; source?: string }
+export interface ExportInfo { name: string; addr: Hex; ordinal: number; forwarder?: string; demangled?: string; prototype?: string; source?: string }
+
 /** Decisions of a resolved lift: decided branches and indirect targets. */
 export interface Resolution {
   branches: { at: Hex; taken: Hex; proven: boolean }[];
@@ -102,6 +105,8 @@ export const api = {
     req<{ addr: Hex; hex: string }>('GET', `/api/bytes?addr=${hex(addr)}&len=${len}`),
   disasm: (addr: bigint, count: number) =>
     req<Insn[]>('GET', `/api/disasm?addr=${hex(addr)}&count=${count}`),
+  imports: () => req<{ imports: ImportInfo[] }>('GET', '/api/imports').then((r) => r.imports),
+  exports: () => req<{ exports: ExportInfo[] }>('GET', '/api/exports').then((r) => r.exports),
   cfg: (addr: Hex, resolution?: Resolution) =>
     resolution ? req<any>('POST', '/api/cfg', { addr, resolution }) : req<any>('GET', `/api/cfg?addr=${addr}`),
   functionAt: (addr: bigint) => req<FunctionExtent | null>('GET', `/api/function?addr=${hex(addr)}`),

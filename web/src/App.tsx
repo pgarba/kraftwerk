@@ -14,6 +14,7 @@ import { StringsPane, XrefsPane } from './components/SmallPanes';
 import { Dialogs } from './components/Dialogs';
 import { PatchPane } from './components/PatchPane';
 import { GraphPane } from './components/GraphPane';
+import { ImportsPane, ExportsPane } from './components/ImportsPane';
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
@@ -25,6 +26,8 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   agent: () => <AgentPane />,
   patch: () => <PatchPane />,
   graph: () => <GraphPane />,
+  imports: () => <ImportsPane />,
+  exports: () => <ExportsPane />,
 };
 
 const LAYOUT_KEY = 'kw.layout.v1';
@@ -34,6 +37,8 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
   { id: 'graph', title: 'Graph', place: () => ({ referencePanel: 'disasm', direction: 'within' }) },
   { id: 'functions', title: 'Functions', place: () => ({ referencePanel: 'disasm', direction: 'left' }) },
   { id: 'strings', title: 'Strings', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
+  { id: 'imports', title: 'Imports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
+  { id: 'exports', title: 'Exports', place: () => ({ referencePanel: 'functions', direction: 'within' }) },
   { id: 'output', title: 'Lifted', place: () => ({ referencePanel: 'disasm', direction: 'right' }) },
   { id: 'hex', title: 'Hex View', place: () => ({ referencePanel: 'disasm', direction: 'below' }) },
   { id: 'xrefs', title: 'Xrefs', place: () => ({ referencePanel: 'hex', direction: 'within' }) },
@@ -67,6 +72,8 @@ function defaultLayout(a: DockviewApi) {
   a.addPanel({ id: 'graph', component: 'graph', title: 'Graph', position: { referencePanel: 'disasm', direction: 'within' } });
   a.addPanel({ id: 'functions', component: 'functions', title: 'Functions', position: { referencePanel: 'disasm', direction: 'left' }, initialWidth: 280 });
   a.addPanel({ id: 'strings', component: 'strings', title: 'Strings', position: { referencePanel: 'functions', direction: 'within' } });
+  a.addPanel({ id: 'imports', component: 'imports', title: 'Imports', position: { referencePanel: 'functions', direction: 'within' } });
+  a.addPanel({ id: 'exports', component: 'exports', title: 'Exports', position: { referencePanel: 'functions', direction: 'within' } });
   a.addPanel({ id: 'output', component: 'output', title: 'Lifted', position: { referencePanel: 'disasm', direction: 'right' } });
   a.addPanel({ id: 'hex', component: 'hex', title: 'Hex View', position: { referencePanel: 'disasm', direction: 'below' }, initialHeight: 240 });
   a.addPanel({ id: 'xrefs', component: 'xrefs', title: 'Xrefs', position: { referencePanel: 'hex', direction: 'within' } });

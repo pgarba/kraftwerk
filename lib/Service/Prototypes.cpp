@@ -1,0 +1,459 @@
+//===- Prototypes.cpp - C prototypes and types from system headers --------===//
+//
+// The databases are gzip-compressed JSON files in data/protos (see
+// scripts/gen-protos.py), embedded by PrototypeData.c and parsed on first
+// use.
+//
+//===----------------------------------------------------------------------===//
+
+#include "kraftwerk/Service/Prototypes.h"
+
+#include "llvm/Demangle/Demangle.h"
+#include "llvm/Demangle/MicrosoftDemangle.h"
+#include "llvm/Demangle/MicrosoftDemangleNodes.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
+
+#include <zlib.h>
+
+#include <mutex>
+
+using namespace kraftwerk;
+using namespace kraftwerk::service;
+namespace json = llvm::json;
+
+extern "C" {
+extern const unsigned char kraftwerk_protos_win64[];
+extern const unsigned char kraftwerk_protos_win64_end[];
+extern const unsigned char kraftwerk_protos_linux64[];
+extern const unsigned char kraftwerk_protos_linux64_end[];
+}
+
+namespace {
+
+bool gunzip(const unsigned char *data, size_t size, std::string &out,
+            std::string &error) {
+  z_stream zs{};
+  if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+    error = "inflateInit2 failed";
+    return false;
+  }
+  zs.next_in = const_cast<unsigned char *>(data);
+  zs.avail_in = unsigned(size);
+  char buf[1 << 16];
+  int rc;
+  do {
+    zs.next_out = reinterpret_cast<unsigned char *>(buf);
+    zs.avail_out = sizeof(buf);
+    rc = inflate(&zs, Z_NO_FLUSH);
+    if (rc != Z_OK && rc != Z_STREAM_END) {
+      error = zs.msg ? zs.msg : "inflate failed";
+      inflateEnd(&zs);
+      return false;
+    }
+    out.append(buf, sizeof(buf) - zs.avail_out);
+  } while (rc != Z_STREAM_END);
+  inflateEnd(&zs);
+  return true;
+}
+
+CType typeFrom(const json::Value *v) {
+  CType t;
+  const json::Object *o = v ? v->getAsObject() : nullptr;
+  if (!o)
+    return t;
+  t.spelling = o->getString("spelling").value_or("").str();
+  llvm::StringRef cls = o->getString("class").value_or("int");
+  t.cls = cls == "fp" ? CType::FP
+          : cls == "record" ? CType::Record
+          : cls == "void" ? CType::Void
+                          : CType::Int;
+  t.size = unsigned(o->getInteger("size").value_or(0));
+  t.pointer = o->getBoolean("pointer").value_or(false);
+  return t;
+}
+
+/// "kernel32.dll!Sleep", "__imp_Sleep", "Sleep@4" -> "Sleep".
+llvm::StringRef plainName(llvm::StringRef name) {
+  if (size_t bang = name.rfind('!'); bang != llvm::StringRef::npos)
+    name = name.substr(bang + 1);
+  name.consume_front("__imp_");
+  return name;
+}
+
+} // namespace
+
+std::string Prototype::text() const {
+  // Constructors and destructors (a member without return type) show none.
+  std::string s = ret.spelling.empty() ? (hasThis ? "" : "void ") : ret.spelling + " ";
+  s += name + "(";
+  // `this` and the hidden return pointer are implied by the C++ syntax.
+  size_t first = (hasThis ? 1 : 0) + (hiddenReturn ? 1 : 0);
+  for (size_t i = first; i < params.size(); ++i) {
+    if (i > first)
+      s += ", ";
+    s += params[i].second.spelling;
+    if (!params[i].first.empty())
+      s += " " + params[i].first;
+  }
+  if (variadic)
+    s += params.size() == first ? "..." : ", ...";
+  else if (params.size() == first && !hasThis && !hiddenReturn)
+    s += "void";
+  return s + ")";
+}
+
+std::string RecordType::text() const {
+  std::string s = (isUnion ? "union " : "struct ") + name + " { // " +
+                  std::to_string(size) + " bytes\n";
+  for (const RecordField &f : fields) {
+    s += "  " + f.type.spelling + " " + f.name + ";";
+    if (f.bitOffset >= 0) {
+      s += " // +" + llvm::formatv("{0:x}", f.bitOffset / 8).str();
+      if (f.bitOffset % 8)
+        s += llvm::formatv(" bit {0}", f.bitOffset % 8).str();
+    }
+    s += "\n";
+  }
+  return s + "};";
+}
+
+void PrototypeDB::load(const unsigned char *begin, const unsigned char *end,
+                       const std::string &source) {
+  sourceName = source;
+  std::string text;
+  if (!gunzip(begin, size_t(end - begin), text, loadError))
+    return;
+  auto parsed = json::parse(text);
+  if (!parsed) {
+    loadError = llvm::toString(parsed.takeError());
+    return;
+  }
+  const json::Object *root = parsed->getAsObject();
+  if (!root) {
+    loadError = "not an object";
+    return;
+  }
+  if (const json::Object *fs = root->getObject("functions"))
+    for (const auto &[name, v] : *fs) {
+      const json::Object *o = v.getAsObject();
+      if (!o)
+        continue;
+      Prototype p;
+      p.name = name.str();
+      p.ret = typeFrom(o->get("ret"));
+      p.variadic = o->getBoolean("variadic").value_or(false);
+      p.source = source;
+      if (const json::Array *ps = o->getArray("params"))
+        for (const json::Value &pv : *ps)
+          if (const json::Array *pa = pv.getAsArray(); pa && pa->size() == 2)
+            p.params.push_back(
+                {(*pa)[0].getAsString().value_or("").str(), typeFrom(&(*pa)[1])});
+      functions.emplace(p.name, std::move(p));
+    }
+  if (const json::Object *rs = root->getObject("records"))
+    for (const auto &[name, v] : *rs) {
+      const json::Object *o = v.getAsObject();
+      if (!o)
+        continue;
+      RecordType r;
+      r.name = name.str();
+      r.isUnion = o->getString("kind").value_or("") == "union";
+      r.size = unsigned(o->getInteger("size").value_or(0));
+      r.align = unsigned(o->getInteger("align").value_or(0));
+      if (const json::Array *fs = o->getArray("fields"))
+        for (const json::Value &fv : *fs)
+          if (const json::Array *fa = fv.getAsArray(); fa && fa->size() == 3)
+            r.fields.push_back({(*fa)[0].getAsString().value_or("").str(),
+                                typeFrom(&(*fa)[1]),
+                                (*fa)[2].getAsInteger().value_or(-1)});
+      records.emplace(r.name, std::move(r));
+    }
+  if (const json::Object *ts = root->getObject("typedefs"))
+    for (const auto &[name, v] : *ts)
+      typedefs.emplace(name.str(), typeFrom(&v));
+  if (const json::Object *es = root->getObject("enums"))
+    for (const auto &[name, v] : *es) {
+      auto &list = enums[name.str()];
+      if (const json::Array *a = v.getAsArray())
+        for (const json::Value &cv : *a)
+          if (const json::Array *c = cv.getAsArray(); c && c->size() == 2)
+            list.push_back({(*c)[0].getAsString().value_or("").str(),
+                            (*c)[1].getAsInteger().value_or(0)});
+    }
+  ok = true;
+}
+
+const PrototypeDB &PrototypeDB::forConvention(x86::Convention conv) {
+  static PrototypeDB win, glibc;
+  static std::once_flag winOnce, glibcOnce;
+  if (conv == x86::Convention::Win64) {
+    std::call_once(winOnce, [] {
+      win.load(kraftwerk_protos_win64, kraftwerk_protos_win64_end,
+               "win64 headers");
+    });
+    return win;
+  }
+  std::call_once(glibcOnce, [] {
+    glibc.load(kraftwerk_protos_linux64, kraftwerk_protos_linux64_end,
+               "glibc headers");
+  });
+  return glibc;
+}
+
+std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
+  llvm::StringRef plain = plainName(name);
+  if (plain.starts_with("?") || plain.starts_with("_Z"))
+    return prototypeFromMangledName(plain);
+  auto it = functions.find(plain);
+  if (it == functions.end()) {
+    // stdcall-decorated or underscore-prefixed spellings.
+    llvm::StringRef base = plain.split('@').first;
+    it = functions.find(base);
+    if (it == functions.end() && base.consume_front("_"))
+      it = functions.find(base);
+    if (it == functions.end())
+      return std::nullopt;
+  }
+  return it->second;
+}
+
+const RecordType *PrototypeDB::record(llvm::StringRef name) const {
+  auto it = records.find(name);
+  return it == records.end() ? nullptr : &it->second;
+}
+
+std::optional<CType> PrototypeDB::typedefOf(llvm::StringRef name) const {
+  auto it = typedefs.find(name);
+  if (it == typedefs.end())
+    return std::nullopt;
+  return it->second;
+}
+
+const RecordType *PrototypeDB::recordForType(llvm::StringRef name,
+                                             bool throughPointer) const {
+  std::string cur = name.str();
+  for (int depth = 0; depth < 16; ++depth) {
+    llvm::StringRef s = llvm::StringRef(cur).trim();
+    s.consume_front("const ");
+    s.consume_front("struct ");
+    s.consume_front("union ");
+    s = s.trim();
+    if (throughPointer && s.ends_with("*")) {
+      s = s.drop_back().trim();
+      throughPointer = false;
+    }
+    if (const RecordType *r = record(s))
+      return r;
+    auto t = typedefOf(s);
+    if (!t || t->spelling == s)
+      return nullptr;
+    cur = t->spelling;
+  }
+  return nullptr;
+}
+
+const std::vector<std::pair<std::string, int64_t>> *
+PrototypeDB::enumConstants(llvm::StringRef name) const {
+  auto it = enums.find(name);
+  return it == enums.end() ? nullptr : &it->second;
+}
+
+std::vector<std::string> PrototypeDB::search(llvm::StringRef prefix,
+                                             unsigned limit) const {
+  std::vector<std::string> out;
+  auto scan = [&](const auto &map) {
+    for (auto it = map.lower_bound(prefix);
+         it != map.end() && out.size() < limit &&
+         llvm::StringRef(it->first).starts_with(prefix);
+         ++it)
+      out.push_back(it->first);
+  };
+  scan(functions);
+  scan(records);
+  scan(typedefs);
+  return out;
+}
+
+//===----------------------------------------------------------------------===//
+// C++ manglings
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+using namespace llvm::ms_demangle;
+
+CType msType(TypeNode *t) {
+  CType c;
+  if (!t)
+    return c;
+  c.spelling = t->toString();
+  if (t->kind() == NodeKind::PrimitiveType) {
+    switch (static_cast<PrimitiveTypeNode *>(t)->PrimKind) {
+    case PrimitiveKind::Void: c.cls = CType::Void; break;
+    case PrimitiveKind::Float: c.cls = CType::FP; c.size = 4; break;
+    case PrimitiveKind::Double:
+    case PrimitiveKind::Ldouble: c.cls = CType::FP; c.size = 8; break;
+    case PrimitiveKind::Bool:
+    case PrimitiveKind::Char:
+    case PrimitiveKind::Schar:
+    case PrimitiveKind::Uchar:
+    case PrimitiveKind::Char8: c.size = 1; break;
+    case PrimitiveKind::Short:
+    case PrimitiveKind::Ushort:
+    case PrimitiveKind::Char16:
+    case PrimitiveKind::Wchar: c.size = 2; break;
+    case PrimitiveKind::Int64:
+    case PrimitiveKind::Uint64:
+    case PrimitiveKind::Nullptr: c.size = 8; break;
+    default: c.size = 4; break;
+    }
+  } else if (t->kind() == NodeKind::TagType) {
+    // A class or struct by value: its size is not in the mangling.
+    c.cls = CType::Record;
+    auto *tag = static_cast<TagTypeNode *>(t);
+    if (tag->Tag == TagKind::Enum) {
+      c.cls = CType::Int;
+      c.size = 4;
+    }
+  } else {
+    c.size = 8; // pointers, references, member pointers
+    c.pointer = t->kind() == NodeKind::PointerType;
+  }
+  return c;
+}
+
+std::optional<Prototype> fromMicrosoft(llvm::StringRef name) {
+  Demangler d;
+  std::string_view sv(name.data(), name.size());
+  SymbolNode *sym = d.parse(sv);
+  if (d.Error || !sym || sym->kind() != NodeKind::FunctionSymbol)
+    return std::nullopt;
+  FunctionSignatureNode *sig = static_cast<FunctionSymbolNode *>(sym)->Signature;
+  if (!sig || (sig->FunctionClass & FC_NoParameterList))
+    return std::nullopt;
+  Prototype p;
+  auto *fsym = static_cast<FunctionSymbolNode *>(sym);
+  p.name = fsym->Name ? fsym->Name->toString(OF_NoCallingConvention)
+                      : sym->toString(OF_NoCallingConvention);
+  p.source = "msvc mangling";
+  p.ret = msType(sig->ReturnType);
+  if (!sig->ReturnType) { // constructors and destructors: no return type
+    p.ret.cls = CType::Void;
+    p.ret.spelling.clear();
+  }
+  p.variadic = sig->IsVariadic;
+  bool member = !(sig->FunctionClass & FC_Global) &&
+                !(sig->FunctionClass & FC_Static);
+  if (member) {
+    p.hasThis = true;
+    p.params.push_back({"this", CType{"this", CType::Int, 8, true}});
+  }
+  // A class returned by value comes back through a hidden pointer (always
+  // for member functions; free functions return small PODs in rax, which
+  // this overestimates by one argument).
+  if (p.ret.cls == CType::Record) {
+    p.hiddenReturn = true;
+    p.params.push_back({"__return", CType{p.ret.spelling + " *", CType::Int, 8, true}});
+  }
+  if (sig->Params)
+    for (size_t i = 0; i < sig->Params->Count; ++i) {
+      Node *n = sig->Params->Nodes[i];
+      CType t = msType(static_cast<TypeNode *>(n));
+      if (t.cls == CType::Void)
+        continue; // (void)
+      // By-value classes are passed in a register (1, 2, 4, 8 bytes) or
+      // by reference: an integer register either way.
+      if (t.cls == CType::Record)
+        t.cls = CType::Int;
+      p.params.push_back({"", t});
+    }
+  return p;
+}
+
+/// Splits the demangled parameter list "(int, double, QString const&)" at
+/// top-level commas.
+std::vector<std::string> splitParams(llvm::StringRef list) {
+  std::vector<std::string> out;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i < list.size(); ++i) {
+    char c = list[i];
+    if (c == '(' || c == '<' || c == '[')
+      ++depth;
+    else if (c == ')' || c == '>' || c == ']')
+      --depth;
+    else if (c == ',' && depth == 0) {
+      out.push_back(list.slice(start, i).trim().str());
+      start = i + 1;
+    }
+  }
+  if (!list.trim().empty())
+    out.push_back(list.substr(start).trim().str());
+  return out;
+}
+
+std::optional<Prototype> fromItanium(llvm::StringRef name) {
+  llvm::ItaniumPartialDemangler d;
+  std::string owned = name.str();
+  if (d.partialDemangle(owned.c_str()) || !d.isFunction())
+    return std::nullopt;
+  Prototype p;
+  p.source = "itanium mangling";
+  size_t n = 0;
+  if (char *fname = d.getFunctionName(nullptr, &n)) {
+    p.name = fname;
+    std::free(fname);
+  }
+  std::string params;
+  if (char *ps = d.getFunctionParameters(nullptr, &n)) {
+    params = ps;
+    std::free(ps);
+  }
+  llvm::StringRef list = llvm::StringRef(params).trim();
+  if (list.consume_front("(") && list.consume_back(")")) {
+    for (const std::string &s : splitParams(list)) {
+      if (s == "void")
+        continue;
+      if (s == "...") {
+        p.variadic = true;
+        continue;
+      }
+      CType t;
+      t.spelling = s;
+      bool fp = s == "float" || s == "double" || s == "long double";
+      t.cls = fp ? CType::FP : CType::Int;
+      t.size = s == "float" ? 4 : 8;
+      p.params.push_back({"", t});
+    }
+  }
+  if (char *rt = d.getFunctionReturnType(nullptr, &n)) {
+    p.ret.spelling = rt;
+    std::free(rt);
+  }
+  llvm::StringRef ret = p.ret.spelling;
+  p.ret.cls = ret.empty() || ret == "void" ? CType::Void
+              : ret == "float" || ret == "double" ? CType::FP
+                                                  : CType::Int;
+  // A function in a class scope that is not a constructor/destructor
+  // could be static; assume a member (one argument too many at worst).
+  if (char *ctx = d.getFunctionDeclContextName(nullptr, &n)) {
+    if (*ctx) {
+      p.hasThis = true;
+      p.params.insert(p.params.begin(), {"this", CType{"this", CType::Int, 8, true}});
+    }
+    std::free(ctx);
+  }
+  return p;
+}
+
+} // namespace
+
+std::optional<Prototype>
+service::prototypeFromMangledName(llvm::StringRef name) {
+  if (name.starts_with("?"))
+    return fromMicrosoft(name);
+  if (name.starts_with("_Z"))
+    return fromItanium(name);
+  return std::nullopt;
+}

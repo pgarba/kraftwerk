@@ -1,0 +1,57 @@
+# Imports typed from the platform headers: the C view calls them with their
+# prototype (declaration order, the convention's registers and stack slots,
+# declared types), tail jumps through the IAT become a call and a return,
+# and the callers' signatures shrink to what they really pass.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/imports.c -o %t.elf
+# RUN: %python %S/../Inputs/make-pe-from-elf.py %t.elf %t.exe --imports KERNEL32.dll:SetEvent,hypot,ResetEvent,CreateFileW,printf
+
+# RUN: kraftwerk-server %t.exe --tool=list_imports --tool-args='{}' | FileCheck %s --check-prefix=LIST
+# LIST: KERNEL32.dll!SetEvent
+# LIST: ; 5 imports
+
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"signal_twice","abi":"win64"}' | FileCheck %s --check-prefix=TWICE
+# TWICE: define {{.*}}i64 @signal_twice(i64 %rcx, i64 %rdx)
+# TWICE: call i32 @SetEvent(ptr
+# TWICE: call i32 @SetEvent(ptr
+# TWICE: declare {{.*}}i32 @SetEvent(ptr)
+
+# double arguments from the low halves of xmm0 and xmm1.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"distance","abi":"win64"}' | FileCheck %s --check-prefix=HYPOT
+# HYPOT: bitcast i64 %{{.*}} to double
+# HYPOT: call double @hypot(double %{{.*}}, double %{{.*}})
+
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"reset","abi":"win64"}' | FileCheck %s --check-prefix=TAIL
+# TAIL: define {{.*}}i64 @reset(i64 %rcx)
+# TAIL-NOT: __kraftwerk_jump_indirect
+# TAIL: %[[R:.*]] = tail call i32 @ResetEvent(ptr
+# TAIL: zext i32 %[[R]] to i64
+# TAIL: ret i64
+
+# Seven arguments, three of them from the stack.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"open_file","abi":"win64"}' | FileCheck %s --check-prefix=OPEN
+# OPEN: define {{.*}}i64 @open_file(i64 %rcx)
+# OPEN: call ptr @CreateFileW(ptr %{{.*}}, i32 -2147483648, i32 1, ptr null, i32 3, i32 128, ptr null)
+
+# Variadic: the fixed parameter typed, the integer registers passed on.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"say","abi":"win64"}' | FileCheck %s --check-prefix=SAY
+# SAY: define {{.*}}i64 @say(i64 %rcx, i64 %rdx, i64 %r8, i64 %r9)
+# SAY: call i32 (ptr, ...) @printf(ptr
+
+# Signatures for callers come from the prototypes too.
+# RUN: kraftwerk-server %t.exe --analyze | FileCheck %s --check-prefix=SIGS
+# SIGS-DAG: signal_twice: i64 (rcx, rdx)
+# SIGS-DAG: open_file: i64 (rcx)
+
+# Agent tools on the prototype database: struct layouts with this target's
+# offsets, pointer typedefs to their struct, prototypes from C++ manglings.
+# RUN: kraftwerk-server %t.exe --tool=lookup_type --tool-args='{"name":"LPSTARTUPINFOW"}' | FileCheck %s --check-prefix=TYPE
+# TYPE: typedef struct _STARTUPINFOW * LPSTARTUPINFOW;
+# TYPE: struct _STARTUPINFOW { // 104 bytes
+# TYPE: DWORD cb; // +0x0
+# TYPE: LPWSTR lpReserved; // +0x8
+# RUN: kraftwerk-server %t.exe --tool=lookup_prototype --tool-args='{"name":"CreateProcessW"}' | FileCheck %s --check-prefix=PROTO
+# PROTO: BOOL CreateProcessW(LPCWSTR, LPWSTR, {{.*}}, LPSTARTUPINFOW, LPPROCESS_INFORMATION)
+# PROTO: parameter 9 (LPSTARTUPINFOW) points to struct _STARTUPINFOW (104 bytes
+# RUN: kraftwerk-server %t.exe --tool=lookup_prototype --tool-args='{"name":"?exists@QFileInfo@@QEBA_NXZ"}' | FileCheck %s --check-prefix=MANGLED
+# MANGLED: bool QFileInfo::exists()
+# MANGLED: ; from msvc mangling

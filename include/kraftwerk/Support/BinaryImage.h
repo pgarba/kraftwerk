@@ -65,6 +65,15 @@ public:
   const std::map<uint64_t, std::string> &importSlots() const {
     return imports;
   }
+  /// What the image exports: PE export table entries (forwarders with
+  /// their target and no address), ELF dynamic symbols it defines.
+  struct Export {
+    std::string name;      // empty: by ordinal only
+    uint64_t addr = 0;     // 0 for forwarders
+    uint32_t ordinal = 0;  // PE
+    std::string forwarder; // PE: "OTHER.dll.Name"
+  };
+  const std::vector<Export> &exports() const { return exportList; }
   /// True if the program can change page protections (it imports
   /// VirtualProtect & co.), so no section can be taken as constant. A loader
   /// run (applyLoaderRun) clears it: its writable ranges say what changed.
@@ -86,6 +95,7 @@ private:
   std::vector<std::pair<uint64_t, std::string>> byAddr;
   std::vector<uint64_t> funcs;
   std::map<uint64_t, std::string> imports; // pointer slot -> name
+  std::vector<Export> exportList;
   bool mayProtect = false;
   uint64_t entry = 0;
 

@@ -27,6 +27,8 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "httplib.h"
+#include "llvm/Demangle/Demangle.h"
+#include "kraftwerk/Service/Prototypes.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -177,8 +179,17 @@ json::Value insnJson(Session &s, const Insn &in,
   if (!label.empty())
     o["label"] = label;
   auto c = comments.find(in.addr);
-  if (c != comments.end())
+  if (c != comments.end()) {
     o["comment"] = c->second;
+  } else if (in.memRef) {
+    // Calls and jumps through an import slot: the import's prototype.
+    if (auto imp = s.image()->importAt(*in.memRef)) {
+      x86::Convention conv =
+          s.isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+      if (auto p = PrototypeDB::forConvention(conv).function(*imp))
+        o["comment"] = p->text();
+    }
+  }
   return o;
 }
 
@@ -1490,6 +1501,62 @@ void addRoutes(httplib::Server &svr) {
                    : x.kind == XrefKind::Jump ? "jump"
                                               : "data"}});
     sendJson(res, std::move(arr));
+  });
+
+  // Imports with their prototypes (platform headers or C++ mangling) and
+  // how often the code refers to their slot.
+  svr.Get("/api/imports", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    x86::Convention conv = s->isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+    const PrototypeDB &db = PrototypeDB::forConvention(conv);
+    json::Array arr;
+    for (auto &[slot, full] : s->image()->importSlots()) {
+      auto [dll, name] = llvm::StringRef(full).rsplit('!');
+      if (name.empty())
+        std::swap(dll, name);
+      json::Object o{{"slot", hex(slot)},
+                     {"dll", dll.str()},
+                     {"name", name.str()},
+                     {"refs", int64_t(s->xrefsTo(slot).size())}};
+      std::string dem = llvm::demangle(name.str());
+      if (dem != name)
+        o["demangled"] = dem;
+      if (auto p = db.function(name)) {
+        o["prototype"] = p->text();
+        o["source"] = p->source;
+      }
+      arr.push_back(std::move(o));
+    }
+    sendJson(res, json::Object{{"imports", std::move(arr)}});
+  });
+
+  // Exports with a prototype from the mangling, the platform headers, or
+  // the function's analysis summary.
+  svr.Get("/api/exports", [](const httplib::Request &, httplib::Response &res) {
+    NEED_SESSION(s);
+    x86::Convention conv = s->isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+    const PrototypeDB &db = PrototypeDB::forConvention(conv);
+    auto summaries = s->summaries(conv);
+    json::Array arr;
+    for (const BinaryImage::Export &e : s->image()->exports()) {
+      json::Object o{{"name", e.name},
+                     {"addr", e.addr ? hex(e.addr) : std::string()},
+                     {"ordinal", int64_t(e.ordinal)}};
+      if (!e.forwarder.empty())
+        o["forwarder"] = e.forwarder;
+      std::string dem = llvm::demangle(e.name);
+      if (dem != e.name)
+        o["demangled"] = dem;
+      if (auto p = e.name.empty() ? std::nullopt : db.function(e.name)) {
+        o["prototype"] = p->text();
+        o["source"] = p->source;
+      } else if (auto it = summaries.find(e.addr); it != summaries.end()) {
+        o["prototype"] = it->second.prototype(conv);
+        o["source"] = "analysis";
+      }
+      arr.push_back(std::move(o));
+    }
+    sendJson(res, json::Object{{"exports", std::move(arr)}});
   });
 
   svr.Get("/api/strings", [](const httplib::Request &req, httplib::Response &res) {

@@ -1,6 +1,7 @@
 //===- Tools.cpp - Tools the agent can call on a session ------------------===//
 
 #include "kraftwerk/Service/Tools.h"
+#include "kraftwerk/Service/Prototypes.h"
 
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/FunctionEmulator.h"
@@ -503,15 +504,79 @@ std::vector<Tool> makeTools() {
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  unsigned n = 0;
+                 const PrototypeDB &db = PrototypeDB::forConvention(
+                     ctx.session.isPE() ? x86::Convention::Win64
+                                        : x86::Convention::SysV);
                  for (auto &[slot, name] : ctx.session.image()->importSlots()) {
                    if (!filter.empty() &&
                        llvm::StringRef(name).lower().find(filter) == std::string::npos)
                      continue;
-                   if (n++ < 300)
-                     os << hex(slot) << "  " << name << "\n";
+                   if (n++ < 300) {
+                     os << hex(slot) << "  " << name;
+                     if (auto p = db.function(name))
+                       os << "  ; " << p->text();
+                     os << "\n";
+                   }
                  }
                  os << "; " << n << " imports\n";
                  return out;
+               }});
+
+  t.push_back({"lookup_prototype",
+               "C prototype of a function from the platform headers (Windows "
+               "API and CRT for PE files, glibc for ELF) or from a C++ mangled "
+               "name: return type, parameter types, variadic. Also accepts "
+               "'dll!name'. With a trailing '*', lists names with that prefix.",
+               schema({{"name", prop("string", "function name")}}, {"name"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 const PrototypeDB &db = PrototypeDB::forConvention(
+                     ctx.session.isPE() ? x86::Convention::Win64
+                                        : x86::Convention::SysV);
+                 std::string name = argStr(a, "name");
+                 if (llvm::StringRef(name).ends_with("*")) {
+                   std::string out;
+                   for (const std::string &n : db.search(llvm::StringRef(name).drop_back(), 80))
+                     out += n + "\n";
+                   return out.empty() ? std::string("no match\n") : out;
+                 }
+                 auto p = db.function(name);
+                 if (!p)
+                   return "no prototype for " + name + "\n";
+                 std::string out = p->text() + "\n; from " + p->source + "\n";
+                 for (size_t i = 0; i < p->params.size(); ++i) {
+                   const CType &t = p->params[i].second;
+                   if (const RecordType *r = db.recordForType(t.spelling, true))
+                     out += "; parameter " + std::to_string(i + 1) + " (" +
+                            t.spelling + ") points to struct " + r->name + " (" +
+                            std::to_string(r->size) + " bytes, see lookup_type)\n";
+                 }
+                 return out;
+               }});
+
+  t.push_back({"lookup_type",
+               "Layout of a struct/union from the platform headers (field "
+               "names, types and byte offsets for this target), the meaning of "
+               "a typedef, or the constants of an enum. Pointer typedefs "
+               "(LPSTARTUPINFOW) give the struct they point to.",
+               schema({{"name", prop("string", "type name")}}, {"name"}),
+               [](ToolContext &ctx, const json::Object &a) {
+                 const PrototypeDB &db = PrototypeDB::forConvention(
+                     ctx.session.isPE() ? x86::Convention::Win64
+                                        : x86::Convention::SysV);
+                 std::string name = argStr(a, "name");
+                 std::string out;
+                 if (auto t = db.typedefOf(name))
+                   out += "typedef " + t->spelling + " " + name + "; // " +
+                          std::to_string(t->size) + " bytes\n";
+                 if (const RecordType *r = db.recordForType(name, true))
+                   out += r->text() + "\n";
+                 if (auto *e = db.enumConstants(name)) {
+                   out += "enum " + name + " {\n";
+                   for (auto &[c, v] : *e)
+                     out += "  " + c + " = " + std::to_string(v) + ",\n";
+                   out += "};\n";
+                 }
+                 return out.empty() ? "no type named " + name + "\n" : out;
                }});
 
   t.push_back({"list_segments", "Mapped segments with permissions.",

@@ -36,9 +36,17 @@ struct CallSummary {
 /// Summary of the function at a call target (nullopt: unknown).
 using SummaryLookup = std::function<std::optional<CallSummary>(uint64_t)>;
 
-/// Known Windows API prototypes by name ("kernel32.dll!Sleep" or "Sleep").
+struct Prototype;
+
+/// The summary of an import by name ("kernel32.dll!Sleep", "Sleep", or a
+/// C++ mangled name): from the platform header prototypes (see
+/// Prototypes.h), else a small built-in Windows API table.
 std::optional<CallSummary> importSummary(llvm::StringRef name,
                                          x86::Convention conv);
+
+/// Argument registers, stack slots and rax return of a C prototype under
+/// `conv` (Win64 assigns registers by position, SysV per class).
+CallSummary summaryFromPrototype(const Prototype &p, x86::Convention conv);
 
 } // namespace kraftwerk::service
 

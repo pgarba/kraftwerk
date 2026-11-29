@@ -1,10 +1,17 @@
-set(LLVM_LINK_COMPONENTS Core Support Passes AsmParser TransformUtils Target Object
+set(LLVM_LINK_COMPONENTS Core Support Demangle Passes AsmParser TransformUtils Target Object
   native nativecodegen)
 
 set(KRAFTWERK_SERVICE_MBA)
 if(KRAFTWERK_HAVE_SIMBA)
   set(KRAFTWERK_SERVICE_MBA KraftwerkMBA SiMBA::Core)
 endif()
+
+# The prototype databases are embedded with .incbin; rebuild when they change.
+set(KRAFTWERK_PROTOS_DIR ${PROJECT_SOURCE_DIR}/data/protos)
+configure_file(PrototypeData.c.in ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c @ONLY)
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c PROPERTIES
+  OBJECT_DEPENDS "${KRAFTWERK_PROTOS_DIR}/win64.json.gz;${KRAFTWERK_PROTOS_DIR}/linux64.json.gz")
+find_package(ZLIB REQUIRED)
 
 add_mlir_library(KraftwerkService
   Analysis.cpp
@@ -13,6 +20,8 @@ add_mlir_library(KraftwerkService
   LiftPipeline.cpp
   LLVMMBA.cpp
   Patcher.cpp
+  Prototypes.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c
   Session.cpp
   Tools.cpp
 
@@ -28,6 +37,7 @@ add_mlir_library(KraftwerkService
   MLIRTransforms
   ${KRAFTWERK_SERVICE_MBA}
   PkgConfig::SQLITE3
+  ZLIB::ZLIB
   )
 # Tool handlers report argument errors with exceptions.
 target_compile_options(obj.KraftwerkService PRIVATE -fexceptions)

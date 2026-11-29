@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/Prototypes.h"
 #include "kraftwerk/Service/LLVMMBA.h"
 
 #include "kraftwerk/Conversion/Passes.h"
@@ -515,6 +516,14 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         s = importSummary(*imp, conv);
       }
     }
+    static const bool debug = getenv("KRAFTWERK_SIG_DEBUG") != nullptr;
+    if (debug && (!s || !s->complete)) {
+      std::string why = !label.empty()  ? "import " + label
+                        : !key          ? "indirect"
+                        : !s            ? "no summary"
+                                        : "incomplete callee: " + s->source;
+      llvm::errs() << "sig-unknown " << fn.getSymName() << " " << why << "\n";
+    }
     if (s && !s->complete)
       s.reset();
     if (key || !label.empty()) {
@@ -666,12 +675,38 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
                .first;
     return it->second;
   };
+  // The returned rax: followed through the merges of its own chain. Where
+  // it arrives at the incoming rax, that path does not set rax and returns
+  // whatever the caller had there (unspecified, like a C function that
+  // falls off its end); that is not a read of the incoming rax. A real use
+  // of it elsewhere still reaches it through the slice below.
+  llvm::DenseSet<Value> raxChainSeen;
+  auto pushReturnedRax = [&](Value v) {
+    llvm::SmallVector<Value> chain{v};
+    while (!chain.empty()) {
+      Value x = chain.pop_back_val();
+      if (!raxChainSeen.insert(x).second)
+        continue;
+      if (x == entry.getArgument(unsigned(Reg::RAX)))
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(x); arg && arg.getOwner() != &entry) {
+        for (auto it = arg.getOwner()->pred_begin();
+             it != arg.getOwner()->pred_end(); ++it)
+          if (auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator()))
+            if (Value in = br.getSuccessorOperands(it.getSuccessorIndex())
+                               [arg.getArgNumber()])
+              chain.push_back(in);
+        continue;
+      }
+      push(x);
+    }
+  };
   fn.walk([&](Operation *op) {
     if (auto ret = dyn_cast<func::ReturnOp>(op)) {
       if (ret.getNumOperands() == kNumStateValues) {
         push(ret.getOperand(kMemIdx));
         if (sig.returnsRax)
-          push(ret.getOperand(unsigned(Reg::RAX)));
+          pushReturnedRax(ret.getOperand(unsigned(Reg::RAX)));
       } else {
         for (Value v : ret.getOperands())
           push(v);
@@ -889,6 +924,214 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   return true;
 }
 
+/// An import call with its header prototype: the parameters in declaration
+/// order from the registers or stack slots the convention assigns, as the
+/// declared types (pointers, narrow integers, float/double from the low
+/// bits of the xmm register), and the result into rax or xmm0. Returns
+/// false (nothing changed) for what it cannot type: SysV records passed by
+/// value, x87 long double.
+llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
+                                x86::Convention conv, llvm::StringRef import) {
+  using namespace x86;
+  bool win = conv == Convention::Win64;
+  llvm::LLVMContext &ctx = c->getContext();
+  llvm::Module &m = *c->getModule();
+  llvm::Type *i64 = llvm::Type::getInt64Ty(ctx), *i128 = llvm::Type::getInt128Ty(ctx);
+  llvm::Type *ptr = llvm::PointerType::get(ctx, 0);
+  ConventionInfo ci = conventionInfo(conv);
+  std::vector<unsigned> intRegs, fpRegs;
+  argRegs(conv, intRegs, fpRegs);
+  auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
+
+  // LLVM type of a C type as passed (nullptr: cannot type it).
+  auto passType = [&](const CType &t) -> llvm::Type * {
+    if (t.pointer)
+      return ptr;
+    switch (t.cls) {
+    case CType::Void:
+      return llvm::Type::getVoidTy(ctx);
+    case CType::FP:
+      return t.size == 4 ? llvm::Type::getFloatTy(ctx)
+             : t.size == 8 ? llvm::Type::getDoubleTy(ctx)
+                           : nullptr;
+    case CType::Record:
+      if (win)
+        return t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8
+                   ? llvm::Type::getIntNTy(ctx, t.size * 8)
+                   : ptr; // by reference
+      return t.size && t.size <= 8 ? i64 : nullptr;
+    case CType::Int:
+      return t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8
+                 ? llvm::Type::getIntNTy(ctx, t.size * 8)
+                 : i64;
+    }
+    return nullptr;
+  };
+
+  std::vector<CType> params;
+  bool hidden = proto.hiddenReturn;
+  if (!hidden && proto.ret.cls == CType::Record &&
+      (win ? !(proto.ret.size == 1 || proto.ret.size == 2 ||
+               proto.ret.size == 4 || proto.ret.size == 8)
+           : proto.ret.size > 8)) {
+    if (!win && proto.ret.size <= 16)
+      return nullptr; // rax:rdx pair
+    hidden = true;
+    params.push_back(CType{"void *", CType::Int, 8, true});
+  }
+  for (auto &[n, t] : proto.params)
+    params.push_back(t);
+
+  llvm::IRBuilder<> b(c);
+  std::vector<llvm::Value *> args;
+  std::vector<llvm::Type *> types;
+  int64_t firstSlot = win ? 40 : 8;
+  unsigned pos = 0, ints = 0, fps = 0, slot = 0;
+  auto fromReg = [&](llvm::Value *v, llvm::Type *ty) -> llvm::Value * {
+    if (ty->isPointerTy())
+      return b.CreateIntToPtr(v, ty);
+    if (ty->isFloatingPointTy()) {
+      unsigned bits = ty->getPrimitiveSizeInBits();
+      return b.CreateBitCast(b.CreateTrunc(v, b.getIntNTy(bits)), ty);
+    }
+    unsigned bits = ty->getIntegerBitWidth();
+    return bits < v->getType()->getIntegerBitWidth() ? b.CreateTrunc(v, ty) : v;
+  };
+  auto fromStack = [&](llvm::Type *ty) -> llvm::Value * {
+    llvm::Value *at = b.CreateAdd(state(unsigned(Reg::RSP)),
+                                  b.getInt64(firstSlot + 8 * slot++));
+    return b.CreateLoad(ty, b.CreateIntToPtr(at, ptr));
+  };
+  for (const CType &t : params) {
+    llvm::Type *ty = passType(t);
+    if (!ty || ty->isVoidTy())
+      return nullptr;
+    bool fp = ty->isFloatingPointTy();
+    llvm::Value *v;
+    if (win) {
+      if (pos < 4)
+        v = fromReg(state(fp ? fpRegs[pos] : intRegs[pos]), ty);
+      else
+        v = fromStack(ty);
+      ++pos;
+    } else if (fp) {
+      v = fps < fpRegs.size() ? fromReg(state(fpRegs[fps++]), ty) : fromStack(ty);
+    } else {
+      v = ints < intRegs.size() ? fromReg(state(intRegs[ints++]), ty) : fromStack(ty);
+    }
+    args.push_back(v);
+    types.push_back(ty);
+  }
+  if (proto.variadic) {
+    // Further arguments the caller may pass: the remaining integer argument
+    // registers (Win64 copies variadic floats there too).
+    unsigned from = win ? pos : ints;
+    for (unsigned j = from; j < intRegs.size(); ++j)
+      args.push_back(state(intRegs[j]));
+  }
+
+  llvm::Type *retTy = hidden ? ptr : passType(proto.ret);
+  if (!retTy)
+    return nullptr;
+  auto *fty = llvm::FunctionType::get(retTy, types, proto.variadic);
+  std::string sym = llvm::StringRef(import).rsplit('!').second.str();
+  if (sym.empty())
+    sym = import.str();
+  llvm::FunctionCallee callee = m.getOrInsertFunction(sym, fty);
+  llvm::CallInst *nc = b.CreateCall(fty, callee.getCallee(), args,
+                                    retTy->isVoidTy() ? "" : "ret");
+  nc->setDebugLoc(c->getDebugLoc());
+
+  // The result in the state: rax for integers and pointers, xmm0 for
+  // floating point; other caller-saved registers become poison.
+  llvm::Value *rax = nullptr, *xmm0 = nullptr;
+  if (retTy->isPointerTy())
+    rax = b.CreatePtrToInt(nc, i64);
+  else if (retTy->isFloatingPointTy())
+    xmm0 = b.CreateZExt(b.CreateBitCast(nc, b.getIntNTy(retTy->getPrimitiveSizeInBits())), i128);
+  else if (retTy->isIntegerTy())
+    rax = retTy->getIntegerBitWidth() < 64 ? b.CreateZExt(nc, i64) : nc;
+  std::vector<llvm::ExtractValueInst *> uses;
+  for (llvm::User *u : c->users())
+    uses.push_back(llvm::cast<llvm::ExtractValueInst>(u));
+  for (llvm::ExtractValueInst *ev : uses) {
+    unsigned i = ev->getIndices()[0];
+    llvm::Value *r;
+    if (i == unsigned(Reg::RAX) && rax)
+      r = rax;
+    else if (i == kXmmIdx0 && xmm0)
+      r = xmm0;
+    else if (ci.calleeSaved.test(i) || i == unsigned(Reg::RSP) || i == kMemIdx)
+      r = state(i);
+    else
+      r = llvm::PoisonValue::get(ev->getType());
+    if (r->getType() != ev->getType())
+      r = llvm::PoisonValue::get(ev->getType());
+    ev->replaceAllUsesWith(r);
+    ev->eraseFromParent();
+  }
+  c->eraseFromParent();
+  return nc;
+}
+
+/// C view of tail calls to imports (`jmp [iat slot]`): the
+/// `__kraftwerk_jump_indirect(target, state...)` + `unreachable` left in
+/// the C function becomes a typed call of the import and a return of its
+/// result (rax; an unspecified value if the import returns nothing in rax).
+unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
+                                const BinaryImage &image) {
+  if (conv == x86::Convention::None)
+    return 0;
+  std::vector<llvm::CallInst *> jumps;
+  for (llvm::Function &f : m)
+    for (llvm::Instruction &i : llvm::instructions(f))
+      if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i))
+        if (llvm::Function *callee = c->getCalledFunction())
+          if (callee->getName() == "__kraftwerk_jump_indirect" &&
+              c->arg_size() == x86::kNumStateValues + 1 &&
+              llvm::isa_and_nonnull<llvm::UnreachableInst>(c->getNextNode()))
+            jumps.push_back(c);
+  unsigned n = 0;
+  for (llvm::CallInst *c : jumps) {
+    auto *ld = llvm::dyn_cast<llvm::LoadInst>(c->getArgOperand(0));
+    auto *ce = ld ? llvm::dyn_cast<llvm::ConstantExpr>(ld->getPointerOperand())
+                  : nullptr;
+    auto *k = ce && ce->getOpcode() == llvm::Instruction::IntToPtr
+                  ? llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0))
+                  : nullptr;
+    auto imp = k ? image.importAt(k->getZExtValue()) : std::nullopt;
+    if (!imp)
+      continue;
+    auto proto = PrototypeDB::forConvention(conv).function(*imp);
+    if (!proto)
+      continue;
+    llvm::Instruction *unreachable = c->getNextNode();
+    llvm::Function *f = c->getFunction();
+    llvm::CallInst *nc = typedImportCall(c, *proto, conv, *imp);
+    if (!nc)
+      continue;
+    nc->setTailCall();
+    llvm::IRBuilder<> b(unreachable);
+    llvm::Type *rt = f->getReturnType();
+    if (rt->isVoidTy()) {
+      b.CreateRetVoid();
+    } else {
+      llvm::Value *v = nullptr;
+      llvm::Type *t = nc->getType();
+      if (t->isPointerTy() && rt->isIntegerTy())
+        v = b.CreatePtrToInt(nc, rt);
+      else if (t->isIntegerTy() && rt->isIntegerTy())
+        v = b.CreateZExtOrTrunc(nc, rt);
+      else
+        v = b.CreateFreeze(llvm::PoisonValue::get(rt));
+      b.CreateRet(v);
+    }
+    unreachable->eraseFromParent();
+    ++n;
+  }
+  return n;
+}
+
 /// C view of calls: `__kraftwerk_call.*(target, state...)` becomes
 /// `i64|void NAME(args)` with NAME the callee's symbol, import or sub_ADDR.
 /// With a complete summary the arguments are exactly the callee's (stack
@@ -957,6 +1200,12 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
             if (auto imp = image.importAt(k->getZExtValue())) {
               name = sanitize(*imp);
               s = importSummary(*imp, conv);
+              if (conv != Convention::None)
+                if (auto proto = PrototypeDB::forConvention(conv).function(*imp))
+                  if (typedImportCall(c, *proto, conv, *imp)) {
+                    ++rewritten;
+                    continue;
+                  }
             }
     }
     if (s && !s->complete)
@@ -1300,6 +1549,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     if (csig && req.llvmOptLevel > 0) {
       bool again =
           rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf);
+      again |= rewriteImportTailJumps(*optMod, *conv, image) > 0;
       again |= fixStackProvenance(*optMod) > 0;
       if (again)
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
@@ -1428,8 +1678,86 @@ std::string CallSummary::prototype(x86::Convention conv) const {
   return p + ")";
 }
 
+CallSummary service::summaryFromPrototype(const Prototype &p,
+                                          x86::Convention conv) {
+  bool win = conv == x86::Convention::Win64;
+  CallSummary s;
+  s.complete = true;
+  s.source = "import: " + p.source;
+  unsigned maxInt = win ? 4 : 6, maxFp = win ? 4 : 8;
+  auto inRegs = [&](const CType &t) {
+    // By-value records: Win64 passes 1/2/4/8 bytes in a register and
+    // anything else by reference (still one register); SysV passes up to
+    // 16 bytes in registers (counted as integer ones) and more on the stack.
+    if (t.cls != CType::Record || t.size == 0)
+      return 1u;
+    if (win)
+      return 1u;
+    return t.size <= 16 ? (t.size + 7) / 8 : 0u;
+  };
+  // A by-value record return that does not fit rax (rax:rdx) comes back
+  // through a hidden pointer in the first argument register.
+  bool hidden = p.hiddenReturn ||
+                (p.ret.cls == CType::Record &&
+                 (win ? !(p.ret.size == 1 || p.ret.size == 2 ||
+                          p.ret.size == 4 || p.ret.size == 8)
+                      : p.ret.size > 16));
+  std::vector<CType> params;
+  if (hidden && !p.hiddenReturn)
+    params.push_back(CType{"void *", CType::Int, 8});
+  for (auto &[n, t] : p.params)
+    params.push_back(t);
+  unsigned ints = 0, fps = 0, pos = 0;
+  for (const CType &t : params) {
+    bool fp = t.cls == CType::FP && t.size <= 8; // x87 long double: memory
+    if (win) {
+      if (pos < 4) {
+        if (fp)
+          s.fpArgs = std::max(s.fpArgs, pos + 1);
+        else
+          s.intArgs = std::max(s.intArgs, pos + 1);
+      } else {
+        ++s.stackArgs;
+      }
+      ++pos;
+      continue;
+    }
+    if (fp) {
+      if (fps < maxFp)
+        ++fps;
+      else
+        ++s.stackArgs;
+      continue;
+    }
+    unsigned regs = inRegs(t);
+    if (regs && ints + regs <= maxInt)
+      ints += regs;
+    else
+      s.stackArgs += t.size ? (t.size + 7) / 8 : 1;
+  }
+  if (!win) {
+    s.intArgs = ints;
+    s.fpArgs = fps;
+  }
+  if (p.variadic) {
+    // The caller passes an unknown number of further arguments: Win64
+    // variadic callees read them from the integer registers (floats are
+    // copied there), SysV ones from all vector registers when al > 0.
+    s.intArgs = maxInt;
+    if (!win)
+      s.fpArgs = maxFp;
+  }
+  s.returnsRax = hidden || p.ret.cls == CType::Int ||
+                 (p.ret.cls == CType::Record && p.ret.size <= 16);
+  return s;
+}
+
 std::optional<CallSummary> service::importSummary(llvm::StringRef name,
                                                   x86::Convention conv) {
+  // Prototypes from the platform headers (or the C++ mangling).
+  if (conv != x86::Convention::None)
+    if (auto p = PrototypeDB::forConvention(conv).function(name))
+      return summaryFromPrototype(*p, conv);
   // Windows API prototypes: integer/pointer argument count and whether a
   // value is returned. Arguments past the fourth are on the stack (win64).
   struct Proto {

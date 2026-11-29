@@ -67,6 +67,8 @@ export interface State {
   agentBusy: boolean;
   status: string;
   xrefsFor: bigint | null;
+  /** Import slots by address ("KERNEL32.dll!CreateFileW"), for names. */
+  importNames: Map<bigint, string>;
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
   naming: NamingStatus | null;
@@ -105,6 +107,7 @@ let state: State = {
   agentBusy: false,
   status: '',
   xrefsFor: null,
+  importNames: new Map(),
   summaries: new Map(),
   analysis: null,
   naming: null,
@@ -149,7 +152,7 @@ export function setLiftOptions(o: Partial<LiftOptions>) {
 export async function loadSession(session: SessionInfo | null) {
   setState({
     session, functions: [], cursor: null, func: null, history: [], future: [],
-    lift: null, chat: [], agentItems: [], xrefsFor: null,
+    lift: null, chat: [], agentItems: [], xrefsFor: null, importNames: new Map(),
   });
   if (!session) return;
   if (!state.liftOptions.abi) setLiftOptions({ abi: session.abi });
@@ -291,7 +294,8 @@ export async function comment(addr: bigint, text: string) {
 }
 
 export function displayName(addr: bigint): string {
-  return state.names.get(addr) ?? state.functions.find((f) => big(f.addr) === addr)?.name ?? 'sub_' + addr.toString(16);
+  return state.names.get(addr) ?? state.functions.find((f) => big(f.addr) === addr)?.name ??
+    (state.importNames.has(addr) ? '__imp_' + state.importNames.get(addr) : 'sub_' + addr.toString(16));
 }
 
 /** Abi the summaries are shown for: the lift option, else the format's. */

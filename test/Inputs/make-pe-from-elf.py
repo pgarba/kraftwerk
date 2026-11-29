@@ -1,9 +1,18 @@
 # Wraps a statically linked x86-64 ELF executable into a PE32+ image for
 # tests (no PE linker needed): every PT_LOAD becomes a section at the same
 # virtual address, and every function symbol is exported by name.
-#   make-pe-from-elf.py IN.elf OUT.exe
+#   make-pe-from-elf.py IN.elf OUT.exe [--imports DLL:name,name,...]
+# With --imports, the 8-byte slots of the array `__kraftwerk_iat` (one
+# more, zero, at its end) become that DLL's import address table: code that
+# calls through iat[k] calls the k-th name, as MSVC code calls through
+# __imp_ slots.
 import struct
 import sys
+
+imports = None
+if len(sys.argv) > 4 and sys.argv[3] == "--imports":
+    dll_name, names_list = sys.argv[4].split(":", 1)
+    imports = (dll_name, names_list.split(","))
 
 data = open(sys.argv[1], "rb").read()
 assert data[:4] == b"\x7fELF" and data[4] == 2, "need a 64-bit ELF"
@@ -22,6 +31,7 @@ for i in range(e_phnum):
 shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
          for i in range(e_shnum)]
 funcs = {}
+iat_va = None
 for sh in shdrs:
     if sh[1] != 2:  # SHT_SYMTAB
         continue
@@ -29,10 +39,13 @@ for sh in shdrs:
     for off in range(sh[4], sh[4] + sh[5], 24):
         name_off, info, other, shndx, value, size = struct.unpack_from(
             "<IBBHQQ", data, off)
+        end = data.index(b"\x00", strtab[4] + name_off)
+        sym = data[strtab[4] + name_off:end].decode()
+        if sym == "__kraftwerk_iat":
+            iat_va = value
         if info & 0xF != 2 or not value:  # STT_FUNC
             continue
-        end = data.index(b"\x00", strtab[4] + name_off)
-        funcs[data[strtab[4] + name_off:end].decode()] = value
+        funcs[sym] = value
 
 PAGE = 0x1000
 base = (min(v for v, *_ in loads) - 0x10000) & ~0xFFFF
@@ -80,6 +93,35 @@ for i in range(n):
 edata += blob
 sections.append([b".edata", EDATA, len(edata), bytes(edata), 0x40000040])
 
+# Import directory: one descriptor whose IAT is __kraftwerk_iat.
+idata_rva = idata_size = 0
+if imports:
+    assert iat_va is not None, "--imports needs a __kraftwerk_iat array"
+    dll_name, inames = imports
+    end = max(s[1] + s[2] for s in sections)
+    IDATA = (end + PAGE - 1) & ~(PAGE - 1)
+    k = len(inames)
+    desc = IDATA                      # 2 descriptors (one + terminator)
+    ilt = desc + 40                   # k + 1 entries
+    hints = ilt + 8 * (k + 1)
+    blob = bytearray()
+    hint_rvas = []
+    for nm in inames:
+        hint_rvas.append(hints + len(blob))
+        blob += struct.pack("<H", 0) + nm.encode() + b"\x00"
+        if len(blob) % 2:
+            blob += b"\x00"
+    dll_rva = hints + len(blob)
+    blob += dll_name.encode() + b"\x00"
+    idata = bytearray(struct.pack("<IIIII", ilt, 0, 0, dll_rva, iat_va - base))
+    idata += b"\x00" * 20
+    for r in hint_rvas:
+        idata += struct.pack("<Q", r)
+    idata += struct.pack("<Q", 0)
+    idata += blob
+    sections.append([b".idata", IDATA, len(idata), bytes(idata), 0xC0000040])
+    idata_rva, idata_size = IDATA, 40
+
 FILE_ALIGN = 0x200
 image_end = max(s[1] + s[2] for s in sections)
 size_of_image = (image_end + PAGE - 1) & ~(PAGE - 1)
@@ -96,6 +138,8 @@ struct.pack_into("<HBBIIIIIQIIHHHHHHIIIIHHQQQQII", headers, opt,
                  PAGE, FILE_ALIGN, 6, 0, 0, 0, 6, 0, 0, size_of_image, 0x400,
                  0, 3, 0x8160, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
 struct.pack_into("<II", headers, opt + 112, EDATA, len(edata))  # exports
+if idata_rva:
+    struct.pack_into("<II", headers, opt + 120, idata_rva, idata_size)  # imports
 sh = opt + 240
 raw = 0x400
 body = bytearray()

@@ -73,11 +73,24 @@ void BinaryImage::addPEFunctions(BinaryImage &img, const COFFObjectFile &coff) {
   uint64_t base = coff.getImageBase();
   for (const ExportDirectoryEntryRef &e : coff.export_directories()) {
     bool fwd = false;
-    uint32_t rva = 0;
+    uint32_t rva = 0, ordinal = 0;
     StringRef name;
-    if (errorToBool(e.isForwarder(fwd)) || fwd ||
-        errorToBool(e.getExportRVA(rva)) || rva == 0)
+    Export ex;
+    if (!errorToBool(e.getSymbolName(name)))
+      ex.name = name.str();
+    if (!errorToBool(e.getOrdinal(ordinal)))
+      ex.ordinal = ordinal;
+    if (!errorToBool(e.isForwarder(fwd)) && fwd) {
+      StringRef to;
+      if (!errorToBool(e.getForwardTo(to)))
+        ex.forwarder = to.str();
+      img.exportList.push_back(std::move(ex));
       continue;
+    }
+    if (errorToBool(e.getExportRVA(rva)) || rva == 0)
+      continue;
+    ex.addr = base + rva;
+    img.exportList.push_back(std::move(ex));
     if (!errorToBool(e.getSymbolName(name)) && !name.empty() &&
         img.symbols.try_emplace(name, base + rva).second)
       img.byAddr.push_back({base + rva, name.str()});
@@ -190,8 +203,25 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
   for (const SymbolRef &sym : obj->symbols())
     addSymbol(sym);
   if (auto *elf = dyn_cast<ELFObjectFileBase>(obj))
-    for (const SymbolRef &sym : elf->getDynamicSymbolIterators())
+    for (const SymbolRef &sym : elf->getDynamicSymbolIterators()) {
       addSymbol(sym);
+      // Defined global dynamic symbols are the exports.
+      Expected<uint32_t> flags = sym.getFlags();
+      auto name = sym.getName();
+      auto addr = sym.getAddress();
+      if (flags && name && addr && *addr && !name->empty() &&
+          !(*flags & SymbolRef::SF_Undefined) &&
+          (*flags & SymbolRef::SF_Global))
+        img.exportList.push_back({name->str(), *addr, 0, ""});
+      else {
+        if (!flags)
+          consumeError(flags.takeError());
+        if (!name)
+          consumeError(name.takeError());
+        if (!addr)
+          consumeError(addr.takeError());
+      }
+    }
   if (auto *coff = dyn_cast<COFFObjectFile>(obj)) {
     addPEFunctions(img, *coff);
     // Import address table slots.
@@ -199,10 +229,17 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       StringRef dll;
       uint32_t iat = 0;
       if (errorToBool(dir.getName(dll)) ||
-          errorToBool(dir.getImportAddressTableRVA(iat)))
+          errorToBool(dir.getImportAddressTableRVA(iat))) {
         continue;
+      }
       uint64_t slot = coff->getImageBase() + iat;
-      for (const ImportedSymbolRef &sym : dir.imported_symbols()) {
+      // Names from the import lookup table: the IAT holds the same name
+      // references only until the loader binds it (bound imports, memory
+      // dumps, zero-filled IATs); without a lookup table, from the IAT.
+      auto symbols = dir.lookup_table_symbols();
+      if (symbols.begin() == symbols.end())
+        symbols = dir.imported_symbols();
+      for (const ImportedSymbolRef &sym : symbols) {
         StringRef name;
         std::string n;
         if (!errorToBool(sym.getSymbolName(name)) && !name.empty()) {

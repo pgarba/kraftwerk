@@ -331,3 +331,12 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .gnode .gbadge.bad { color: var(--danger); }
 .gnode .gbadge.dead { color: var(--fg-dim); }
 .graph-summary { color: var(--func); font-size: 11px; margin-left: 10px; }
+
+/* Imports / exports */
+.imp-row { gap: 10px; }
+.imp-dll { color: var(--label); font-weight: 600; padding-left: 6px; display: flex; align-items: center; gap: 8px; }
+.imp-count { color: var(--fg-dim); font-weight: 400; font-size: 11px; }
+.imp-name { color: var(--call); flex: none; max-width: 40ch; overflow: hidden; text-overflow: ellipsis; }
+.imp-refs { color: var(--fg-dim); width: 5ch; flex: none; text-align: right; }
+.imp-proto { color: var(--type, var(--fg-dim)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.imp-name.imp-cxx { max-width: none; white-space: nowrap; }
