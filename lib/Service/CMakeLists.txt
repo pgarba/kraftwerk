@@ -11,6 +11,7 @@ add_mlir_library(KraftwerkService
   Disassembler.cpp
   FunctionEmulator.cpp
   LiftPipeline.cpp
+  LLVMMBA.cpp
   Patcher.cpp
   Session.cpp
   Tools.cpp

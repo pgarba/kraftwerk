@@ -218,6 +218,13 @@ private:
     if (opts.convention != Convention::None)
       balanceCalls();
     analyze();
+    // Obfuscated code parks values, stack addresses included, in stack
+    // slots (push/pop, xchg with [rsp]). Forward them exactly first: a
+    // reloaded stack address is then a tracked stack address again.
+    for (unsigned round = 0; round < 8 && forwardStackLoads(); ++round) {
+      lat.clear();
+      analyze();
+    }
     if (!collectSlots())
       return 0;
     promoted.clear();
@@ -363,6 +370,117 @@ private:
     }
   }
 
+  /// Replaces loads from stack slots by the value last stored there, along
+  /// the memory token chain: past stores to disjoint stack slots, up to a
+  /// store covering the loaded bytes. Anything else (a store through an
+  /// unknown address, a call, a merge of memory states) stops the walk.
+  bool forwardStackLoads() {
+    std::vector<mach::LoadOp> loads;
+    fn.walk([&](mach::LoadOp ld) { loads.push_back(ld); });
+    bool changed = false;
+    for (mach::LoadOp ld : loads) {
+      Lat a = get(ld.getAddr());
+      if (a.kind != Lat::SP)
+        continue;
+      unsigned lsize = ld.getType().getIntOrFloatBitWidth() / 8;
+      Value tok = ld.getMem();
+      for (unsigned steps = 0; steps < 4096; ++steps) {
+        auto st = tok.getDefiningOp<mach::StoreOp>();
+        if (!st)
+          break;
+        Lat sa = get(st.getAddr());
+        if (sa.kind != Lat::SP)
+          break;
+        unsigned ssize = st.getValue().getType().getIntOrFloatBitWidth() / 8;
+        int64_t lo = a.off, hi = a.off + lsize;
+        int64_t slo = sa.off, shi = sa.off + ssize;
+        if (hi <= slo || shi <= lo) { // disjoint
+          tok = st.getMem();
+          continue;
+        }
+        if (lo >= slo && hi <= shi) { // covered: value bytes [lo-slo, ...)
+          OpBuilder b(ld);
+          Value v = st.getValue();
+          if (lo > slo) {
+            Value sh = arith::ConstantIntOp::create(
+                b, ld.getLoc(), v.getType(), 8 * (lo - slo));
+            v = arith::ShRUIOp::create(b, ld.getLoc(), v, sh);
+          }
+          if (lsize < ssize)
+            v = arith::TruncIOp::create(b, ld.getLoc(), ld.getType(), v);
+          if (v.getType() == ld.getType()) {
+            ld.getResult().replaceAllUsesWith(v);
+            ld.erase();
+            changed = true;
+          }
+        }
+        break; // partial overlap: stop
+      }
+    }
+    return changed;
+  }
+
+  /// Whether anything can read the bytes [lo, hi) (relative to the entry
+  /// rsp) that `st` writes before they are overwritten: walks forward along
+  /// the memory tokens. Loads of those bytes, calls and exits to unknown
+  /// code observe them; a covering store ends a path; returns do not (slots
+  /// below the entry rsp are dead then).
+  bool storedValueObserved(mach::StoreOp st, int64_t lo, int64_t hi) {
+    SmallVector<Value> work{st.getResult()};
+    DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value tok = work.pop_back_val();
+      if (!seen.insert(tok).second)
+        continue;
+      if (seen.size() > 4096)
+        return true;
+      for (OpOperand &use : tok.getUses()) {
+        Operation *u = use.getOwner();
+        if (auto ld = dyn_cast<mach::LoadOp>(u)) {
+          Lat l = get(ld.getAddr());
+          if (l.kind != Lat::SP && l.kind != Lat::NotSP)
+            return true;
+          int64_t llo = l.off,
+                  lhi = l.off + ld.getType().getIntOrFloatBitWidth() / 8;
+          if (l.kind == Lat::SP && llo < hi && lo < lhi)
+            return true;
+          continue;
+        }
+        if (auto s2 = dyn_cast<mach::StoreOp>(u)) {
+          Lat l = get(s2.getAddr());
+          int64_t slo = l.off,
+                  shi = l.off +
+                        s2.getValue().getType().getIntOrFloatBitWidth() / 8;
+          if (l.kind == Lat::SP && slo <= lo && hi <= shi)
+            continue; // overwritten
+          if (l.kind != Lat::SP && l.kind != Lat::NotSP)
+            return true;
+          work.push_back(s2.getResult());
+          continue;
+        }
+        if (isa<func::ReturnOp>(u))
+          continue;
+        if (auto br = dyn_cast<BranchOpInterface>(u)) {
+          for (unsigned i = 0; i < u->getNumSuccessors(); ++i) {
+            SuccessorOperands so = br.getSuccessorOperands(i);
+            OperandRange fwd = so.getForwardedOperands();
+            if (fwd.empty())
+              continue;
+            unsigned n = use.getOperandNumber();
+            if (n >= fwd.getBeginOperandIndex() &&
+                n < fwd.getBeginOperandIndex() + fwd.size())
+              work.push_back(u->getSuccessor(i)->getArgument(
+                  so.getProducedOperandCount() + n -
+                  fwd.getBeginOperandIndex()));
+          }
+          continue;
+        }
+        return true; // calls, exits, anything else
+      }
+    }
+    return false;
+  }
+
   /// Collects the slots and checks that the frame does not escape.
   bool collectSlots() {
     bool ok = true;
@@ -404,6 +522,26 @@ private:
       if (auto ld = dyn_cast<mach::LoadOp>(op)) {
         access(ld.getAddr(), ld.getType());
       } else if (auto st = dyn_cast<mach::StoreOp>(op)) {
+        // A stack address parked in a stack slot that no remaining load
+        // reads (forwarded above) does not escape.
+        Lat dest = get(st.getAddr());
+        if (dest.kind == Lat::SP && get(st.getValue()).kind == Lat::SP) {
+          int64_t lo = dest.off,
+                  hi = dest.off +
+                       st.getValue().getType().getIntOrFloatBitWidth() / 8;
+          if (!storedValueObserved(st, lo, hi)) {
+            access(st.getAddr(), st.getValue().getType());
+            return;
+          }
+        }
+        static const bool debug = getenv("KRAFTWERK_PROMOTE_DEBUG") != nullptr;
+        if (debug && get(st.getValue()).kind == Lat::SP) {
+          std::string at;
+          llvm::raw_string_ostream os(at);
+          op->getLoc().print(os);
+          llvm::errs() << "promote: stack address rsp" << get(st.getValue()).off
+                       << " stored at " << at << "\n";
+        }
         escape(get(st.getValue()), "stack address stored to memory");
         access(st.getAddr(), st.getValue().getType());
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {

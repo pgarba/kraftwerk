@@ -1,0 +1,13 @@
+# REQUIRES: simba
+# An MBA hidden in carry arithmetic (rcr/adc, 65-bit intermediates) is
+# fitted and proven at the LLVM level: the lift is a single xor.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/carry-mba.c -o %t
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"carry_xor","mba":true,"abi":"sysv"}' | FileCheck %s
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"carry_xor","mba":false,"abi":"sysv"}' | FileCheck %s --check-prefix=PLAIN
+# CHECK: C signature: i64 carry_xor(rdi)
+# CHECK: define {{.*}}i64 @carry_xor(i64 %rdi)
+# CHECK-NEXT: entry:
+# CHECK-NEXT: %[[R:.*]] = xor i64 %rdi, 320255973460668
+# CHECK-NEXT: ret i64 %[[R]]
+# Without it the carries stay.
+# PLAIN: i65

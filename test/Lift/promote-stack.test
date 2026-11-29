@@ -17,10 +17,12 @@
 # JUMP: mach.jump_indirect
 
 # lea rcx, [rsp-8]; mov [rax], rcx; mov [rsp-8], rdx; mov rax, [rsp-8]; ret:
-# the slot's address escapes, so it stays in memory.
+# the slot's address escapes, so it stays in memory; the load right after
+# the store still reads exactly what was stored (nothing in between).
 # RUN: kraftwerk-lift --hex="48 8d 4c 24 f8 48 89 08 48 89 54 24 f8 48 8b 44 24 f8 c3" --promote-stack=none | FileCheck %s --check-prefix=ESCAPE
 # ESCAPE: mach.store %arg2
-# ESCAPE: mach.load
+# ESCAPE-NOT: mach.load
+# ESCAPE: return %arg2,
 
 # push rbx; call f; pop rbx; ret. Without a convention the call may do
 # anything, so nothing changes.

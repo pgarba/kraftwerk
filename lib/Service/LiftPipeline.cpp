@@ -1,6 +1,7 @@
 //===- LiftPipeline.cpp - Lift a function into all output views -----------===//
 
 #include "kraftwerk/Service/LiftPipeline.h"
+#include "kraftwerk/Service/LLVMMBA.h"
 
 #include "kraftwerk/Conversion/Passes.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
@@ -1026,6 +1027,43 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
 }
 
 
+/// Removes parameters of the C-view function `name` that the optimized
+/// code no longer uses (inputs an obfuscation read and cancelled out).
+/// Returns the remaining parameter names, or nullopt if nothing changed.
+std::optional<std::vector<std::string>> dropUnusedParams(llvm::Module &m,
+                                                         const std::string &name) {
+  llvm::Function *f = m.getFunction(name);
+  if (!f || f->isDeclaration())
+    return std::nullopt;
+  std::vector<unsigned> keep;
+  for (llvm::Argument &a : f->args())
+    if (!a.use_empty())
+      keep.push_back(a.getArgNo());
+  if (keep.size() == f->arg_size())
+    return std::nullopt;
+  std::vector<llvm::Type *> types;
+  for (unsigned i : keep)
+    types.push_back(f->getArg(i)->getType());
+  auto *nf = llvm::Function::Create(
+      llvm::FunctionType::get(f->getReturnType(), types, false),
+      f->getLinkage(), "", &m);
+  nf->copyAttributesFrom(f);
+  nf->setAttributes(llvm::AttributeList());
+  nf->setSubprogram(f->getSubprogram());
+  f->setSubprogram(nullptr);
+  nf->splice(nf->begin(), f);
+  std::vector<std::string> names;
+  for (unsigned j = 0; j < keep.size(); ++j) {
+    llvm::Argument *old = f->getArg(keep[j]);
+    nf->getArg(j)->setName(old->getName());
+    names.push_back(old->getName().str());
+    old->replaceAllUsesWith(nf->getArg(j));
+  }
+  f->eraseFromParent();
+  nf->setName(name);
+  return names;
+}
+
 std::mutex &mbaMutex() {
   static std::mutex m;
   return m;
@@ -1256,10 +1294,51 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   if (req.wantLLVMOpt || req.wantAsm) {
     optMod = llvm::CloneModule(*llmod);
     optimizeModule(*optMod, *tm, req.llvmOptLevel);
-    // C view: calls to other functions as C calls too, then clean up.
-    if (csig && req.llvmOptLevel > 0 &&
-        rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf))
-      optimizeModule(*optMod, *tm, req.llvmOptLevel);
+    // C view: calls to other functions as C calls too, and the function's
+    // own stack addressed so that LLVM can promote its slots; then clean
+    // up.
+    if (csig && req.llvmOptLevel > 0) {
+      bool again =
+          rewriteStateCalls(*optMod, *conv, image, req.callees, req.nameOf);
+      again |= fixStackProvenance(*optMod) > 0;
+      if (again)
+        optimizeModule(*optMod, *tm, req.llvmOptLevel);
+    }
+    // MBAs hidden in carries and wide intermediate values: fitted and
+    // proven at the LLVM level (a second round sees what the first one
+    // and the cleanup exposed).
+    if (req.mba && req.llvmOptLevel > 0) {
+      std::vector<std::string> examples;
+      unsigned total = 0;
+      for (int round = 0; round < 3; ++round) {
+        unsigned n = simplifyLLVMMBA(*optMod, &examples);
+        if (!n)
+          break;
+        total += n;
+        optimizeModule(*optMod, *tm, req.llvmOptLevel);
+      }
+      if (total) {
+        // Inputs the obfuscation read and cancelled are gone now.
+        if (csig)
+          if (auto names = dropUnusedParams(*optMod, name)) {
+            std::string proto =
+                (csig->returnsRax ? "i64 " : "void ") + name + "(";
+            for (unsigned j = 0; j < names->size(); ++j)
+              proto += (j ? ", " : "") + (*names)[j];
+            for (auto &dg : res.diagnostics)
+              if (llvm::StringRef(dg.message).starts_with("C signature: "))
+                dg.message = "C signature: " + proto +
+                             ") (after MBA simplification)";
+          }
+        res.diagnostics.push_back(
+            {0, "note",
+             llvm::formatv("mba: {0} expressions proven simpler in LLVM IR",
+                           total)
+                 .str()});
+        for (auto &e : examples)
+          res.diagnostics.push_back({0, "note", "mba: " + e});
+      }
+    }
   }
   if (req.wantLLVM)
     res.llvm = printLLVM(*llmod, base);

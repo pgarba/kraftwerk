@@ -316,9 +316,30 @@ struct SimplifyMBAPass
       }
       bool exact = r.guarantee == simba::Guarantee::Construction ||
                    r.guarantee == simba::Guarantee::Proven;
-      if (r.status != simba::Status::Simplified ||
-          (opts.requireProof && !exact)) {
+      static const bool debug = getenv("KRAFTWERK_MBA_DEBUG") != nullptr;
+      auto reject = [&](const char *why) {
         ++st.rejected;
+        if (debug) {
+          std::string at;
+          llvm::raw_string_ostream os(at);
+          op->getLoc().print(os);
+          llvm::errs() << "mba rejected (" << why << ") " << at << " i"
+                       << t.getWidth() << " " << countNodes(e)
+                       << " nodes: " << e.str().substr(0, 400);
+          if (r.status == simba::Status::Simplified)
+            llvm::errs() << "  ->  " << r.expr.str().substr(0, 200);
+          llvm::errs() << "\n";
+        }
+      };
+      if (r.status != simba::Status::Simplified) {
+        reject(r.status == simba::Status::Skipped       ? "skipped"
+               : r.status == simba::Status::Unsupported ? "unsupported"
+               : r.status == simba::Status::Invalid     ? "invalid"
+                                                        : "not simplified");
+        continue;
+      }
+      if (opts.requireProof && !exact) {
+        reject("not proven");
         continue;
       }
       // Rebuild, and keep it only if it needs fewer (non-constant) ops than
@@ -339,7 +360,7 @@ struct SimplifyMBAPass
         for (Operation *o : llvm::reverse(counter.created))
           if (o->use_empty())
             o->erase();
-        ++st.rejected;
+        reject(!v ? "rebuild failed" : "not smaller");
         continue;
       }
       op->getResult(0).replaceAllUsesWith(v);

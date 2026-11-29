@@ -92,6 +92,15 @@ default):
 - `runAnalysis` (`lib/Service/Analysis.cpp`) builds the direct call graph (calls and tail calls, walks in parallel), schedules strongly connected components bottom-up on a thread pool (one MLIR context per function), treats calls inside a component as unknown, and stores summaries in the session in batches. Qt5Core: 11862 functions in about 6 s on 32 threads.
 - Lift jobs with "callee arity" summarize the callees two levels deep first (skipping the root); the toolbar's "Analyze all" runs the whole binary. The Functions pane shows argument count (`?` = not reliable, `+sN` = stack slots) and return kind.
 
+## MBAs in LLVM IR, stack provenance
+
+With "MBA" on, the LLVM views get two more steps after -O2 (`lib/Service/LLVMMBA.cpp`):
+
+- `fixStackProvenance`: in the C view the function's stack is an alloca addressed through `inttoptr(ptrtoint(%stack) + k)`; those become `getelementptr`s, so SROA promotes slots the mach pass left in memory (mixed-size accesses, home space). Where the alloca's address still escapes, LLVM keeps treating it as captured.
+- `simplifyLLVMMBA`: every integer cone (up to 200 ops) with one or two inputs is evaluated on samples and fitted to `x ^ c`, `x + c`, `a*x + c`, `x & c`, `x | c` or `a*x + b*y + c*(x&y) + d`; cones of pure arithmetic with three or four inputs to `Σ aᵢxᵢ + d` (terms that cancel). A fit replaces the cone only if Z3 proves it equal over all inputs (carries, i65 intermediates, rotates, selects and bswap are encoded) and it is smaller than the operations that die. Extensions of outside values are inputs themselves. Three rounds with -O2 in between; parameters the result no longer uses are dropped from the C view.
+- Example: a carry-based obfuscation (`rcr`/`adc` over 65 bits) of `x ^ K` in a protected sample lifts to one `xor`; that function went from 43 to 19 instructions, its signature from five inputs to `rcx`. lit: `test/Service/carry-mba.test`.
+- mach level, before this: stack loads are forwarded exactly along the memory tokens before stack promotion, and a stack address parked in a slot nobody reads afterwards (walked forward along the tokens) no longer counts as escaped. `KRAFTWERK_MBA_DEBUG=1` prints why the mach-level SiMBA pass rejects candidates, `KRAFTWERK_PROMOTE_DEBUG=1` which store lets a stack address escape.
+
 ## Naming all functions (agent)
 
 "Name functions…" in the agent pane starts a batch job in the server (`runNaming`, `/api/agent/name-all`), not a chat, so a small context is enough:
