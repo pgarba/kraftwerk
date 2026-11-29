@@ -309,7 +309,10 @@ void Session::openDatabase() {
     c.intArgs = unsigned(sqlite3_column_int(st, 3));
     c.fpArgs = unsigned(sqlite3_column_int(st, 4));
     c.stackArgs = unsigned(sqlite3_column_int(st, 5));
-    c.returnsRax = sqlite3_column_int(st, 6);
+    // returns_rax: 0 nothing, 1 rax, 32/64 float/double in xmm0.
+    int ret = sqlite3_column_int(st, 6);
+    c.returnsRax = ret == 1;
+    c.returnsFP = ret == 32 || ret == 64 ? unsigned(ret) : 0;
     c.complete = sqlite3_column_int(st, 7);
     c.source = text(st, 8);
     sums[{sqlite3_column_int(st, 0), sqlite3_column_int(st, 1)}]
@@ -403,7 +406,7 @@ void Session::setSummaries(
     sqlite3_bind_int(st, 4, int(c.intArgs));
     sqlite3_bind_int(st, 5, int(c.fpArgs));
     sqlite3_bind_int(st, 6, int(c.stackArgs));
-    sqlite3_bind_int(st, 7, c.returnsRax);
+    sqlite3_bind_int(st, 7, c.returnsRax ? 1 : int(c.returnsFP));
     sqlite3_bind_int(st, 8, c.complete);
     sqlite3_bind_text(st, 9, c.source.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(st);

@@ -44,7 +44,7 @@ export interface LiftOptions {
   returns?: 'state' | 'rax';
   calleeArity?: boolean;
 }
-export interface Summary { addr: Hex; intArgs: number; fpArgs: number; stackArgs: number; returnsRax: boolean; complete: boolean; source: string; proto: string }
+export interface Summary { addr: Hex; intArgs: number; fpArgs: number; stackArgs: number; returnsRax: boolean; complete: boolean; source: string; proto: string; returnsFP?: number }
 export interface AnalysisStatus { running: boolean; phase?: string; total?: number; done?: number; incomplete?: number; failed?: number; seconds?: number }
 export interface NamingStatus {
   running: boolean; phase?: string; current?: string; error?: string;
@@ -78,9 +78,9 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
 export const api = {
   state: () => req<{ session: SessionInfo | null; agent: AgentConfig }>('GET', '/api/state'),
   summaries: async (abi: string) => {
-    const rows = await req<[Hex, number, number, number, boolean, boolean, string, string][]>('GET', `/api/summaries?abi=${abi}`);
-    return rows.map(([addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto]) =>
-      ({ addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto }) as Summary);
+    const rows = await req<[Hex, number, number, number, boolean, boolean, string, string, number?][]>('GET', `/api/summaries?abi=${abi}`);
+    return rows.map(([addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto, returnsFP]) =>
+      ({ addr, intArgs, fpArgs, stackArgs, returnsRax, complete, source, proto, returnsFP }) as Summary);
   },
   analyze: (abi: string, redo = false) => req<{ ok: boolean }>('POST', '/api/analyze', { abi, redo }),
   analysis: () => req<AnalysisStatus>('GET', '/api/analyze'),

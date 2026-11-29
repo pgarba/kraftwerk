@@ -4,7 +4,9 @@
 
 #define MS __attribute__((ms_abi))
 
-void *__kraftwerk_iat[6] = {0};
+void __stack_chk_fail(void) { __builtin_trap(); }
+
+void *__kraftwerk_iat[7] = {0};
 
 typedef MS int (*handle_fn)(void *);
 typedef MS double (*hypot_fn)(double, double);
@@ -33,3 +35,39 @@ MS void *open_file(const unsigned short *name) {
 
 // Variadic.
 MS int say(int v) { return ((printf_fn)__kraftwerk_iat[4])("%d\n", v); }
+
+// A function exported under a C++ mangled name: its signature comes from
+// the mangling (bool QFileInfo::exists() const: `this` only, returns bool),
+// whatever registers the code touches.
+MS __attribute__((noinline)) _Bool file_exists(void *self, long junk)
+    __asm__("?exists@QFileInfo@@QEBA_NXZ");
+MS _Bool file_exists(void *self, long junk) {
+  return (*(unsigned char *)self & 1) != 0;
+}
+
+// Calls a function that returns a double in xmm0.
+MS __attribute__((noinline)) double twice_distance(double x) {
+  return distance(x, x) + 1.0;
+}
+
+// A struct on the stack passed to CreateProcessW (iat[5]): the C view
+// names its fields after STARTUPINFOW.
+struct startup_info {
+  unsigned cb;
+  void *reserved, *desktop, *title;
+  unsigned x, y, xsize, ysize, xchars, ychars, fill, flags;
+  unsigned short show_window, reserved2;
+  void *reserved3, *std_input, *std_output, *std_error;
+};
+typedef MS int (*create_process_fn)(const unsigned short *, unsigned short *,
+                                    void *, void *, int, unsigned, void *,
+                                    const unsigned short *, void *, void *);
+MS int spawn(unsigned short *cmd) {
+  struct startup_info si;
+  __builtin_memset(&si, 0, sizeof si);
+  si.cb = sizeof si;
+  si.flags = 1;
+  si.show_window = 5;
+  char pi[24];
+  return ((create_process_fn)__kraftwerk_iat[5])(0, cmd, 0, 0, 0, 0, 0, 0, &si, pi);
+}

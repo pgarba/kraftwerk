@@ -64,7 +64,7 @@ export function FunctionsPane() {
                   <span className="faddr">{f.addr.replace(/^0x/, '')}</span>
                   <span className="fname">{f.name}</span>
                   <span className={'fargs' + (s && !s.complete ? ' unsure' : '')}>{argText(s)}</span>
-                  <span className="fret">{s ? (s.returnsRax ? 'i64' : 'void') : ''}</span>
+                  <span className="fret">{s ? (s.returnsRax ? 'i64' : s.returnsFP === 64 ? 'f64' : s.returnsFP === 32 ? 'f32' : 'void') : ''}</span>
                   <span className="fsize">{f.size}</span>
                 </div>
               );

@@ -1827,7 +1827,7 @@ void addRoutes(httplib::Server &svr) {
     for (auto &[a, c] : s->summaries(*conv))
       arr.push_back(json::Array{hex(a), c.intArgs, c.fpArgs, c.stackArgs,
                                 c.returnsRax, c.complete, c.source,
-                                c.prototype(*conv)});
+                                c.prototype(*conv), c.returnsFP});
     sendJson(res, std::move(arr));
   });
 
