@@ -52,7 +52,7 @@ export interface CodeViewProps {
   showLineNumbers?: boolean;
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
@@ -86,6 +86,8 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
         },
       }),
     ];
+    // Line numbers first (leftmost), then the instruction addresses.
+    if (showLineNumbers) exts.push(lineNumbers());
     if (lineAddrs.some((a) => a)) {
       exts.push(gutter({
         class: 'cm-addr-gutter',
@@ -105,7 +107,6 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
         },
       }));
     }
-    if (showLineNumbers) exts.push(lineNumbers());
     exts.push(foldGutter());
     const v = new EditorView({ state: EditorState.create({ doc: text, extensions: exts }), parent: host.current });
     view.current = v;

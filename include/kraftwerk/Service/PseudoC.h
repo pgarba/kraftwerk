@@ -23,7 +23,14 @@ struct PseudoC {
 
 /// `f` (an optimized C-view function) as C; `base` maps its debug lines to
 /// addresses (line = address - base + 1).
-PseudoC printPseudoC(llvm::Function &f, uint64_t base);
+/// `paramTypes` and `retType`: C type spellings from the function's
+/// prototype ("" where none; pointers default to void *).
+/// `paramFirstFields`: for struct-pointer parameters, the name of the
+/// field at offset 0 (accesses through the pointer itself are that field).
+PseudoC printPseudoC(llvm::Function &f, uint64_t base,
+                     const std::vector<std::string> &paramTypes = {},
+                     const std::string &retType = "",
+                     const std::vector<std::string> &paramFirstFields = {});
 
 } // namespace kraftwerk::service
 

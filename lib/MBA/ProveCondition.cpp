@@ -17,6 +17,7 @@
 
 #include <z3++.h>
 
+#include <cstdlib>
 #include <random>
 #include <set>
 
@@ -45,8 +46,10 @@ struct Cone {
   std::vector<Value> leaves;
 };
 
-bool build(Value root, Cone &c, unsigned maxOps, unsigned maxLeaves) {
-  std::set<void *> seen;
+bool build(Value root, Cone &c, unsigned maxOps, unsigned maxLeaves,
+           std::set<void *> *shared = nullptr) {
+  std::set<void *> own;
+  std::set<void *> &seen = shared ? *shared : own;
   std::function<bool(Value)> visit = [&](Value v) -> bool {
     if (!seen.insert(v.getAsOpaquePointer()).second)
       return true;
@@ -148,8 +151,21 @@ std::optional<APInt> evaluate(const Cone &c, Value root,
   return val[root];
 }
 
+std::optional<std::vector<z3::expr>>
+encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
+            const std::vector<z3::expr> &vars);
+
 std::optional<z3::expr> encode(z3::context &z, const Cone &c, Value root,
                                const std::vector<z3::expr> &vars) {
+  auto r = encodeRoots(z, c, {root}, vars);
+  if (!r)
+    return std::nullopt;
+  return (*r)[0];
+}
+
+std::optional<std::vector<z3::expr>>
+encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
+            const std::vector<z3::expr> &vars) {
   llvm::DenseMap<Value, unsigned> idx;
   std::vector<z3::expr> terms;
   for (unsigned k = 0; k < c.leaves.size(); ++k) {
@@ -220,7 +236,14 @@ std::optional<z3::expr> encode(z3::context &z, const Cone &c, Value root,
     idx[op->getResult(0)] = terms.size();
     terms.push_back(*r);
   }
-  return terms[idx[root]];
+  std::vector<z3::expr> out;
+  for (Value root : roots) {
+    auto e = get(root);
+    if (!e)
+      return std::nullopt;
+    out.push_back(*e);
+  }
+  return out;
 }
 
 std::vector<std::vector<APInt>> samples(const std::vector<unsigned> &widths) {
@@ -261,20 +284,48 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   if (widthOf(cond) != 1 || matchPattern(cond, m_Constant()))
     return std::nullopt;
   Cone c;
-  if (!build(cond, c, 300, 8) || c.ops.size() < 2 || c.leaves.empty())
+  static unsigned maxOps = getenv("KRAFTWERK_PROVE_OPS")
+                               ? unsigned(atoi(getenv("KRAFTWERK_PROVE_OPS")))
+                               : 300;
+  static unsigned maxLeaves = getenv("KRAFTWERK_PROVE_LEAVES")
+                                  ? unsigned(atoi(getenv("KRAFTWERK_PROVE_LEAVES")))
+                                  : 8;
+  if (!build(cond, c, maxOps, maxLeaves) || c.ops.size() < 2 || c.leaves.empty())
     return std::nullopt;
   std::vector<unsigned> widths;
   for (Value l : c.leaves)
     widths.push_back(widthOf(l));
+  static const bool debug = getenv("KRAFTWERK_PROVE_DEBUG") != nullptr;
+  auto report = [&](const char *what) {
+    if (!debug || c.ops.size() < 200)
+      return;
+    std::string at;
+    llvm::raw_string_ostream os(at);
+    cond.getLoc().print(os);
+    llvm::errs() << "prove " << at << ": " << c.ops.size() << " ops, "
+                 << c.leaves.size() << " leaves: " << what << "\n";
+    if (std::string(what) == "differs")
+      for (Value l : c.leaves) {
+        llvm::errs() << "    leaf ";
+        if (Operation *d = l.getDefiningOp()) {
+          d->getLoc().print(llvm::errs());
+          llvm::errs() << " " << d->getName();
+        } else {
+          llvm::errs() << "block argument #" << cast<BlockArgument>(l).getArgNumber();
+        }
+        llvm::errs() << " : " << l.getType() << "\n";
+      }
+  };
   std::optional<bool> value;
   for (auto &in : samples(widths)) {
     auto v = evaluate(c, cond, in);
     if (!v)
-      return std::nullopt;
+      return report("evaluation failed"), std::nullopt;
     if (value && *value != v->getBoolValue())
-      return std::nullopt;
+      return report("differs"), std::nullopt;
     value = v->getBoolValue();
   }
+  report("same on all samples");
   z3::context z;
   std::vector<z3::expr> vars;
   for (unsigned k = 0; k < widths.size(); ++k)
@@ -290,4 +341,91 @@ std::optional<bool> kraftwerk::mba::proveConstantCondition(Value cond) {
   if (s.check() != z3::unsat)
     return std::nullopt;
   return value;
+}
+
+kraftwerk::mba::PathValue kraftwerk::mba::proveConditionUnder(
+    Value cond, llvm::ArrayRef<std::pair<Value, bool>> facts) {
+  if (widthOf(cond) != 1)
+    return PathValue::Unknown;
+  if (auto k = constOf(cond))
+    return k->isZero() ? PathValue::False : PathValue::True;
+  Cone c;
+  std::set<void *> seen;
+  SmallVector<Value> roots{cond};
+  for (auto &[v, b] : facts) {
+    if (widthOf(v) != 1)
+      return PathValue::Unknown;
+    roots.push_back(v);
+  }
+  static const bool debug = getenv("KRAFTWERK_PROVE_DEBUG") != nullptr;
+  auto report = [&](const char *what) {
+    if (!debug)
+      return;
+    std::string at;
+    llvm::raw_string_ostream os(at);
+    cond.getLoc().print(os);
+    llvm::errs() << "prove-under " << at << ", " << facts.size() << " facts: "
+                 << c.ops.size() << " ops, " << c.leaves.size()
+                 << " leaves: " << what << "\n";
+    if (getenv("KRAFTWERK_PROVE_LEAVES_AT") &&
+        at.find(getenv("KRAFTWERK_PROVE_LEAVES_AT")) != std::string::npos)
+      for (Value l : c.leaves) {
+        llvm::errs() << "    leaf ";
+        if (Operation *d = l.getDefiningOp()) {
+          d->getLoc().print(llvm::errs());
+          llvm::errs() << " " << d->getName();
+          if (d->getNumOperands() > 1)
+            if (Operation *a = d->getOperand(1).getDefiningOp())
+              llvm::errs() << " addr from " << a->getName();
+        } else {
+          auto ba = cast<BlockArgument>(l);
+          llvm::errs() << "block argument #" << ba.getArgNumber() << " of block at ";
+          if (!ba.getOwner()->empty())
+            ba.getOwner()->front().getLoc().print(llvm::errs());
+        }
+        llvm::errs() << " : " << l.getType() << "\n";
+      }
+  };
+  for (Value r : roots)
+    if (!build(r, c, 3000, 96, &seen))
+      return report("cone too big"), PathValue::Unknown;
+  std::vector<unsigned> widths;
+  for (Value l : c.leaves)
+    widths.push_back(widthOf(l));
+  z3::context z;
+  std::vector<z3::expr> vars;
+  for (unsigned k = 0; k < widths.size(); ++k)
+    vars.push_back(z.bv_const(("c" + std::to_string(k)).c_str(), widths[k]));
+  auto es = encodeRoots(z, c, roots, vars);
+  z3::solver s(z);
+  z3::params p(z);
+  p.set("timeout", 1500u);
+  s.set(p);
+  if (!es)
+    return report("not encodable"), PathValue::Unknown;
+  for (unsigned k = 0; k < facts.size(); ++k)
+    s.add((*es)[k + 1] == z.bv_val(facts[k].second ? 1 : 0, 1));
+  auto check = [&](unsigned v) {
+    s.push();
+    s.add((*es)[0] == z.bv_val(v, 1));
+    z3::check_result r = s.check();
+    s.pop();
+    return r;
+  };
+  if (!es)
+    return report("not encodable"), PathValue::Unknown;
+  z3::check_result one = check(1);
+  if (one == z3::unknown)
+    return report("timeout (1)"), PathValue::Unknown;
+  z3::check_result zero = check(0);
+  report(one == z3::sat && zero == z3::sat ? "both possible"
+         : zero == z3::unknown             ? "timeout (0)"
+                                           : "decided");
+  if (one == z3::unsat && zero == z3::unsat)
+    return PathValue::Infeasible;
+  if (one == z3::unsat && zero == z3::sat)
+    return PathValue::False;
+  if (zero == z3::unsat && one == z3::sat)
+    return PathValue::True;
+  return PathValue::Unknown;
 }

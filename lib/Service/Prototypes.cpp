@@ -347,7 +347,11 @@ std::optional<Prototype> fromMicrosoft(llvm::StringRef name) {
                 !(sig->FunctionClass & FC_Static);
   if (member) {
     p.hasThis = true;
-    p.params.push_back({"this", CType{"this", CType::Int, 8, true}});
+    // `this` points to the class: the qualified name up to the method.
+    llvm::StringRef qn(p.name);
+    size_t colons = qn.rfind("::");
+    std::string cls = colons == llvm::StringRef::npos ? "" : qn.take_front(colons).str();
+    p.params.push_back({"this", CType{cls.empty() ? "void *" : cls + " *", CType::Int, 8, true}});
   }
   // A class returned by value comes back through a hidden pointer (always
   // for member functions; free functions return small PODs in rax, which
@@ -440,7 +444,8 @@ std::optional<Prototype> fromItanium(llvm::StringRef name) {
   if (char *ctx = d.getFunctionDeclContextName(nullptr, &n)) {
     if (*ctx) {
       p.hasThis = true;
-      p.params.insert(p.params.begin(), {"this", CType{"this", CType::Int, 8, true}});
+      p.params.insert(p.params.begin(),
+                      {"this", CType{std::string(ctx) + " *", CType::Int, 8, true}});
     }
     std::free(ctx);
   }

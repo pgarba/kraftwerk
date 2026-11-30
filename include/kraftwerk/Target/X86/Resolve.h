@@ -42,6 +42,12 @@ struct ResolveOptions {
   /// inputs. A proven branch is decided like a folded one, so only its live
   /// side is lifted. Set by callers that have a prover (MBA.h).
   std::function<std::optional<bool>(mlir::Value)> proveCondition;
+  /// The condition's value on a path where the facts (i1 values and their
+  /// values: branch conditions the path took) hold: 0 or 1, 2 if the facts
+  /// contradict each other, -1 if unknown. Used to prove opaque predicates
+  /// per incoming path (see EdgeProver in Resolve.cpp).
+  std::function<int(mlir::Value, llvm::ArrayRef<std::pair<mlir::Value, bool>>)>
+      proveConditionUnder;
 };
 
 struct ResolveStats {
@@ -51,7 +57,10 @@ struct ResolveStats {
   unsigned foldedBranches = 0;  // conditional branches proven constant
   unsigned revoked = 0;         // branch decisions taken back
   unsigned provenBranches = 0;  // opaque predicates proven constant
-  unsigned unresolved = 0;      // jump_indirect left in the final lift
+  /// jump_indirect still reachable once the final lift is simplified
+  /// (switch defaults over known targets and stubs of decided branches
+  /// usually fold away).
+  unsigned unresolved = 0;
   /// The decisions of the final lift (for views): targets per indirect
   /// jump, the taken successor per decided conditional branch, and which
   /// of those decisions are proven opaque predicates.

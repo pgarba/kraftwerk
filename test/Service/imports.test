@@ -108,16 +108,31 @@
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"spawn","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDO
 # PSEUDO: uint64_t spawn(uint64_t rcx) {
 # PSEUDO: uint8_t stack[65536];
-# PSEUDO: _STARTUPINFOW.dwFlags = 1;
+# PSEUDO: _STARTUPINFOW.cb = 0x68;
+# PSEUDO-NEXT: _STARTUPINFOW.dwFlags = 1;
 # PSEUDO: _STARTUPINFOW.wShowWindow = 5;
-# PSEUDO: uint32_t ret = CreateProcessW(0, rcx, {{.*}}, &_STARTUPINFOW, &_PROCESS_INFORMATION);
+# Stores nothing reads (spills, the call's return address) are gone.
+# PSEUDO-NEXT: uint32_t ret = CreateProcessW(0, rcx, {{.*}}, &_STARTUPINFOW, &_PROCESS_INFORMATION);
 # PSEUDO-NOT: UNSUPPORTED
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"distance","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOFP
 # PSEUDOFP: double distance(double xmm0, double xmm1) {
 # PSEUDOFP-NEXT: double ret = hypot(xmm0, xmm1);
 # PSEUDOFP-NEXT: return ret + ret;
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"?isFile@QFileInfo@@QEBA_NXZ","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOV
-# PSEUDOV: uint8_t QFileInfo::isFile(uint64_t this) {
+# PSEUDOV: bool QFileInfo::isFile(QFileInfo *this) {
 # PSEUDOV: /* virtual */ QFileInfo::exists(this);
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOP
-# PSEUDOP: rcx->dwFlags = 0x100;
+# PSEUDOP: void GetStartupInfoW(LPSTARTUPINFOW rcx) {
+# PSEUDOP-NEXT: rcx->cb = 0x68;
+# PSEUDOP-NEXT: rcx->dwFlags = 0x100;
+
+# An import thunk (a function that is only `jmp [slot]`, here without a
+# symbol of its own) becomes a function named after the import, and calls
+# to it are typed calls of the import.
+# RUN: kraftwerk-server %t.exe --tool=list_functions --tool-args='{}' | FileCheck %s --check-prefix=THUNKS
+# THUNKS: SetEvent size=6 insns=1
+# RUN: kraftwerk-server %t.exe --tool=disassemble --tool-args='{"addr":"via_thunk","count":3}' | FileCheck %s --check-prefix=THUNKCALL
+# THUNKCALL: call 0x{{[0-9a-f]+}} ; SetEvent
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"via_thunk","abi":"win64"}' | FileCheck %s --check-prefix=THUNKLIFT
+# THUNKLIFT: define {{.*}}i64 @via_thunk(i64 %rcx)
+# THUNKLIFT: call i32 @SetEvent(ptr

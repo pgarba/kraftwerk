@@ -1,5 +1,7 @@
 #include "kraftwerk/Support/BinaryImage.h"
 
+#include <set>
+
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/MachO.h"
@@ -298,7 +300,76 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
                       img.funcs.end());
     }
   }
+  img.addImportThunks();
   return img;
+}
+
+unsigned BinaryImage::addImportThunks() {
+  if (imports.empty() || archKind != Arch::X86_64)
+    return 0;
+  // The import a thunk at `a` jumps through: [48] FF 25 disp32.
+  auto thunkAt = [&](uint64_t a) -> std::optional<std::string> {
+    if (!isExecutable(a))
+      return std::nullopt;
+    ArrayRef<uint8_t> b = bytesAt(a);
+    unsigned p = 0;
+    if (b.size() >= 1 && b[0] == 0x48)
+      p = 1;
+    if (b.size() < p + 6 || b[p] != 0xFF || b[p + 1] != 0x25)
+      return std::nullopt;
+    int32_t disp = int32_t(uint32_t(b[p + 2]) | uint32_t(b[p + 3]) << 8 |
+                           uint32_t(b[p + 4]) << 16 | uint32_t(b[p + 5]) << 24);
+    uint64_t slot = a + p + 6 + int64_t(disp);
+    auto it = imports.find(slot);
+    if (it == imports.end())
+      return std::nullopt;
+    return it->second;
+  };
+  std::set<uint64_t> cands(funcs.begin(), funcs.end());
+  // Targets of direct calls and jumps (E8/E9 rel32). A byte scan: what
+  // matters is that the target is a thunk, which its own bytes decide.
+  for (const Segment &sg : segs) {
+    if (!sg.executable)
+      continue;
+    const std::vector<uint8_t> &b = sg.bytes;
+    for (size_t i = 0; i + 5 <= b.size(); ++i) {
+      if (b[i] != 0xE8 && b[i] != 0xE9)
+        continue;
+      int32_t rel = int32_t(uint32_t(b[i + 1]) | uint32_t(b[i + 2]) << 8 |
+                            uint32_t(b[i + 3]) << 16 | uint32_t(b[i + 4]) << 24);
+      uint64_t t = sg.addr + i + 5 + int64_t(rel);
+      if (isExecutable(t) && bytesAt(t).size() >= 6) {
+        ArrayRef<uint8_t> tb = bytesAt(t);
+        if (tb[0] == 0xFF || (tb[0] == 0x48 && tb[1] == 0xFF))
+          cands.insert(t);
+      }
+    }
+  }
+  unsigned added = 0;
+  for (uint64_t a : cands) {
+    if (thunks.count(a))
+      continue;
+    auto imp = thunkAt(a);
+    if (!imp)
+      continue;
+    thunks[a] = *imp;
+    ++added;
+    if (std::binary_search(funcs.begin(), funcs.end(), a) == false)
+      funcs.insert(std::upper_bound(funcs.begin(), funcs.end(), a), a);
+    if (symbolAt(a))
+      continue; // a real symbol wins
+    StringRef base = StringRef(*imp).rsplit('!').second;
+    if (base.empty())
+      base = *imp;
+    std::string name = base.str();
+    for (unsigned n = 1; symbols.count(name); ++n)
+      name = (base + "_" + Twine(n)).str();
+    symbols[name] = a;
+    auto pos = std::lower_bound(byAddr.begin(), byAddr.end(),
+                                std::make_pair(a, std::string()));
+    byAddr.insert(pos, {a, name});
+  }
+  return added;
 }
 
 BinaryImage BinaryImage::fromBytes(uint64_t addr, std::vector<uint8_t> bytes,

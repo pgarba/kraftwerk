@@ -658,7 +658,12 @@ struct Built {
 
 /// Inputs of the upper YMM halves must pass straight through: the runtime
 /// does not save or restore them (and the compiled code never uses AVX).
-bool ymmhPassThrough(func::FuncOp fn) {
+/// The one exception is zero, which VEX code and vzeroupper leave behind (an
+/// AVX path of a library routine the function reaches): the patched code
+/// leaves the halves unchanged instead. They are volatile in both calling
+/// conventions and compiled code never reads upper halves it did not write;
+/// `zeroed` reports that it happened.
+bool ymmhPassThrough(func::FuncOp fn, bool &zeroed) {
   using namespace x86;
   Block &entry = fn.front();
   // Backward: every ymmh value leaving the function (returns, calls,
@@ -668,6 +673,10 @@ bool ymmhPassThrough(func::FuncOp fn) {
   std::function<bool(Value, unsigned)> ok = [&](Value v, unsigned idx) -> bool {
     if (v == entry.getArgument(idx))
       return true;
+    if (matchPattern(v, m_Zero())) {
+      zeroed = true;
+      return true;
+    }
     if (!visiting.insert(v).second)
       return true; // a loop through merges: decided by the other inputs
     if (auto call = v.getDefiningOp<mach::CallOp>())
@@ -836,7 +845,8 @@ bool buildModule(Session &session, const PatchOptions &opts, uint64_t base,
       continue;
     std::string name = "kw_f_" + hexs(pf.addr);
     auto fn = module->lookupSymbol<func::FuncOp>(name);
-    if (!fn || !ymmhPassThrough(fn)) {
+    bool zeroed = false;
+    if (!fn || !ymmhPassThrough(fn, zeroed)) {
       pf.status = "skipped: uses the upper halves of YMM registers (AVX "
                   "state is not carried yet)";
       if (fn)
@@ -845,6 +855,10 @@ bool buildModule(Session &session, const PatchOptions &opts, uint64_t base,
         w.erase();
       continue;
     }
+    if (zeroed)
+      out.notes.push_back(formatv("{0}: reaches VEX code that zeroes upper YMM "
+                                  "halves; the patched code leaves them unchanged",
+                                  hexs(pf.addr)).str());
     std::vector<mach::JumpIndirectOp> exits;
     fn.walk([&](mach::JumpIndirectOp j) { exits.push_back(j); });
     FunctionExtent ext = session.disassembler().walk(image, pf.addr, 20000);
@@ -1167,6 +1181,7 @@ PatchResult service::buildPatchedBinary(Session &session,
     return finish();
   }
   res.functions = b.funcs;
+  res.notes.insert(res.notes.end(), b.notes.begin(), b.notes.end());
   optimize(*b.mod, *b.tm);
   lowerWideDivisions(*b.mod);
 

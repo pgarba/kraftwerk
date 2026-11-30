@@ -181,9 +181,18 @@ json::Value insnJson(Session &s, const Insn &in,
   auto c = comments.find(in.addr);
   if (c != comments.end()) {
     o["comment"] = c->second;
-  } else if (in.memRef) {
-    // Calls and jumps through an import slot: the import's prototype.
-    if (auto imp = s.image()->importAt(*in.memRef)) {
+  } else {
+    // Calls and jumps through an import slot, or to an import thunk (a
+    // function that is only `jmp [slot]`): the import's prototype.
+    std::optional<std::string> imp;
+    if (in.memRef)
+      imp = s.image()->importAt(*in.memRef);
+    if (!imp && in.target) {
+      auto &th = s.image()->importThunks();
+      if (auto it = th.find(*in.target); it != th.end())
+        imp = it->second;
+    }
+    if (imp) {
       x86::Convention conv =
           s.isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
       if (auto p = PrototypeDB::forConvention(conv).function(*imp))

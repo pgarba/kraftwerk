@@ -32,10 +32,14 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
+#include "llvm/ADT/SetVector.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/InstrTypes.h"
 
@@ -544,13 +548,18 @@ Block *constantSuccessor(Operation *term) {
 
 /// Blocks reachable from the entry, not following edges that a constant
 /// condition rules out.
-llvm::DenseSet<Block *> reachable(func::FuncOp fn) {
+llvm::DenseSet<Block *>
+reachable(func::FuncOp fn, const llvm::DenseMap<Operation *, Block *> &forced) {
   llvm::DenseSet<Block *> seen;
   SmallVector<Block *> work{&fn.getBody().front()};
   while (!work.empty()) {
     Block *b = work.pop_back_val();
     if (!seen.insert(b).second)
       continue;
+    if (Block *only = forced.lookup(b->getTerminator())) {
+      work.push_back(only); // a proven branch's decision
+      continue;
+    }
     if (Block *only = constantSuccessor(b->getTerminator())) {
       work.push_back(only);
       continue;
@@ -606,6 +615,343 @@ void addSimplify(OpPassManager &pm, const BinaryImage &image,
   }
 }
 
+/// Opaque predicates that hold per incoming edge: a condition built from
+/// values merged at its block (two contexts entering shared code) has no
+/// single value there, but may be the same constant on every edge. The
+/// part of the condition computed in `blk` is copied into each live
+/// predecessor with the block's arguments replaced by that edge's incoming
+/// values, simplified there (folding, store-to-load forwarding) and proven;
+/// if it is still open, the same one level further up. Only if every live
+/// edge gives the same value is that the condition's value. Works on the
+/// prover's throwaway copy: the copies stay there unused.
+class EdgeProver {
+public:
+  using ProveUnder =
+      std::function<int(Value, ArrayRef<std::pair<Value, bool>>)>;
+  EdgeProver(func::FuncOp fn,
+             const std::function<std::optional<bool>(Value)> &prove,
+             const ProveUnder &proveUnder, const llvm::DenseSet<Block *> &live)
+      : prove(prove), proveUnder(proveUnder), live(live),
+        dom(std::make_unique<DominanceInfo>(fn)) {
+    MLIRContext *ctx = fn.getContext();
+    RewritePatternSet pats(ctx);
+    for (Dialect *d : ctx->getLoadedDialects())
+      if (d->getNamespace() != cf::ControlFlowDialect::getDialectNamespace())
+        d->getCanonicalizationPatterns(pats);
+    for (RegisteredOperationName op : ctx->getRegisteredOperations())
+      if (op.getDialectNamespace() !=
+          cf::ControlFlowDialect::getDialectNamespace())
+        op.getCanonicalizationPatterns(pats, ctx);
+    patterns = FrozenRewritePatternSet(std::move(pats));
+    // Reverse postorder of the blocks.
+    SmallVector<Block *> post;
+    llvm::DenseSet<Block *> visited;
+    SmallVector<std::pair<Block *, unsigned>> stack{{&fn.front(), 0}};
+    visited.insert(&fn.front());
+    while (!stack.empty()) {
+      auto &[blk, i] = stack.back();
+      if (i < blk->getNumSuccessors()) {
+        Block *s = blk->getSuccessor(i++);
+        if (visited.insert(s).second)
+          stack.push_back({s, 0});
+        continue;
+      }
+      post.push_back(blk);
+      stack.pop_back();
+    }
+    for (unsigned i = 0; i < post.size(); ++i)
+      rpo[post[i]] = post.size() - i;
+  }
+
+  /// The value of `cond`, the condition of a branch in `at` to `t`/`f`.
+  /// Besides plain path proofs, by induction: if `t` is entered only from
+  /// this branch and the condition is false on every path into the merges
+  /// that does not come from code only `t` reaches, the branch can never
+  /// go to `t` first, so never (the loop back edge through `t` that brings
+  /// unknown values in is never taken). Likewise for `f`.
+  std::optional<bool> decide(Value cond, unsigned depth, Block *at, Block *t,
+                             Block *f, unsigned fullBudget = 64,
+                             bool trace = false) {
+    tracing = trace;
+    maxDepth = depth;
+    excluded = nullptr;
+    budget = fullBudget;
+    if (auto v = known(onEdges(cond, {}, depth)))
+      return v;
+    for (auto [side, claim] : {std::pair{t, false}, std::pair{f, true}}) {
+      if (!side || side == at || side->getSinglePredecessor() != at || t == f)
+        continue;
+      excluded = side;
+      budget = fullBudget;
+      if (tracing)
+        llvm::errs() << "  by induction, never to " << where(side) << "\n";
+      auto v = known(onEdges(cond, {}, depth));
+      excluded = nullptr;
+      if (v && *v == claim)
+        return v;
+    }
+    // Induction over the branch's own executions: a path back from this
+    // execution that reaches code the branch's block dominates passed an
+    // earlier execution, whose condition had the claimed value (induction
+    // hypothesis). The condition's SSA value there is that execution's, so
+    // it becomes a fact. Paths without an earlier execution are the base
+    // case. Only a proof of the claim itself counts.
+    for (bool c : {false, true}) {
+      claimBlock = at;
+      claimCond = cond;
+      claim = c;
+      budget = fullBudget;
+      if (tracing)
+        llvm::errs() << "  by induction over executions, always " << c << "\n";
+      auto v = known(onEdges(cond, {}, depth));
+      claim.reset();
+      if (v && *v == c)
+        return v;
+    }
+    return std::nullopt;
+  }
+
+private:
+  /// What a condition is on a set of paths.
+  enum class R { Open, False, True, Infeasible };
+  using Facts = SmallVector<std::pair<Value, bool>>;
+
+  static std::optional<bool> known(R r) {
+    if (r == R::False)
+      return false;
+    if (r == R::True)
+      return true;
+    return std::nullopt;
+  }
+  static std::string where(Block *b) {
+    std::string s;
+    llvm::raw_string_ostream os(s);
+    if (!b->empty())
+      b->front().getLoc().print(os);
+    return s;
+  }
+  static std::optional<bool> constant(Value v) {
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)))
+      return !c.isZero();
+    return std::nullopt;
+  }
+
+  /// Backwards over the paths into the condition: the latest block (in
+  /// reverse postorder) whose arguments the condition or the facts depend
+  /// on is substituted per incoming edge (atMerge). Every other block whose
+  /// arguments they use comes earlier, so it strictly dominates that block
+  /// (its values exist in the predecessors), which is what makes the copy
+  /// valid.
+  R onEdges(Value cond, const Facts &facts, unsigned depth) {
+    llvm::DenseSet<Value> seen;
+    SmallVector<Value> work{cond};
+    for (auto &f : facts)
+      work.push_back(f.first);
+    Block *latest = nullptr;
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second || seen.size() > 20000)
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(v)) {
+        Block *o = arg.getOwner();
+        if (o->isEntryBlock() || !rpo.count(o))
+          continue;
+        if (!latest || rpo.lookup(o) > rpo.lookup(latest))
+          latest = o;
+        continue;
+      }
+      for (Value x : v.getDefiningOp()->getOperands())
+        work.push_back(x);
+    }
+    if (!latest)
+      return R::Open;
+    return atMerge(cond, facts, latest, depth);
+  }
+
+  /// The condition on every live path into `m`, each with the fact its
+  /// edge adds (the predecessor's branch went this way).
+  R atMerge(Value cond, const Facts &facts, Block *m, unsigned depth) {
+    auto stop = [&](const char *why) {
+      if (tracing && (depth + 3 >= maxDepth || getenv("KRAFTWERK_EDGE_TRACE_ALL")))
+        llvm::errs() << std::string(2 * (maxDepth - depth), ' ') << "merge "
+                     << where(m) << ": stop, " << why << "\n";
+      return R::Open;
+    };
+    // Everything the condition and the facts compute from `m` on: ops in
+    // `m` or in blocks `m` dominates. Values of strict dominators are
+    // leaves.
+    llvm::SetVector<Operation *> slice;
+    SmallVector<Value> work{cond};
+    for (auto &f : facts)
+      work.push_back(f.first);
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      Operation *d = v.getDefiningOp();
+      if (!d) {
+        Block *owner = cast<BlockArgument>(v).getOwner();
+        if (owner != m && !dom->properlyDominates(owner, m))
+          return stop("another merge in between");
+        continue;
+      }
+      Block *db = d->getBlock();
+      if (db != m && dom->properlyDominates(db, m))
+        continue;
+      if (slice.contains(d))
+        continue;
+      if (db != m && !dom->dominates(m, db))
+        return stop("value from beside the merge");
+      if (d->getNumRegions() || !isPure(d) || slice.size() > 4000)
+        return stop(slice.size() > 4000 ? "slice too big" : "impure op");
+      slice.insert(d);
+      for (Value o : d->getOperands())
+        work.push_back(o);
+    }
+    // Definitions before uses: by dominance, then by position in a block.
+    SmallVector<Operation *> ordered(slice.begin(), slice.end());
+    llvm::sort(ordered, [&](Operation *x, Operation *y) {
+      if (x->getBlock() == y->getBlock())
+        return x->isBeforeInBlock(y);
+      return dom->properlyDominates(x->getBlock(), y->getBlock());
+    });
+    std::optional<bool> agreed;
+    unsigned edges = 0;
+    for (auto it = m->pred_begin(); it != m->pred_end(); ++it) {
+      Block *pred = *it;
+      Operation *term = pred->getTerminator();
+      if (!live.contains(pred))
+        continue; // never executed
+      if (Block *only = constantSuccessor(term); only && only != m)
+        continue; // this edge is never taken
+      if (excluded && dom->dominates(excluded, pred))
+        continue; // only after the excluded side ran (see decide)
+      if (++edges > 4 || budget == 0)
+        return stop(budget == 0 ? "budget" : "more than 4 edges");
+      --budget;
+      auto br = dyn_cast<BranchOpInterface>(term);
+      if (!br)
+        return R::Open;
+      SuccessorOperands so = br.getSuccessorOperands(it.getSuccessorIndex());
+      IRMapping map;
+      for (BlockArgument arg : m->getArguments()) {
+        Value in = so[arg.getArgNumber()];
+        if (!in)
+          return R::Open;
+        map.map(arg, in);
+      }
+      OpBuilder b(term);
+      SmallVector<Operation *> cloned;
+      for (Operation *op : ordered)
+        cloned.push_back(b.clone(*op, map));
+      // The fact this edge adds: which way the predecessor's branch went.
+      Facts next;
+      for (auto &[v, val] : facts)
+        next.push_back({map.lookupOrDefault(v), val});
+      if (auto cbr = dyn_cast<cf::CondBranchOp>(term)) {
+        if (cbr.getTrueDest() != cbr.getFalseDest())
+          next.push_back({cbr.getCondition(), cbr.getTrueDest() == m});
+      } else if (auto sw = dyn_cast<cf::SwitchOp>(term)) {
+        if (auto cases = sw.getCaseValues())
+          for (auto [i, v] : llvm::enumerate(cases->getValues<APInt>()))
+            if (sw.getCaseDestinations()[i] == m &&
+                sw.getDefaultDestination() != m) {
+              Value k = arith::ConstantOp::create(
+                  b, term->getLoc(), sw.getFlag().getType(),
+                  b.getIntegerAttr(sw.getFlag().getType(), v));
+              auto eq = arith::CmpIOp::create(b, term->getLoc(),
+                                              arith::CmpIPredicate::eq,
+                                              sw.getFlag(), k);
+              cloned.push_back(eq);
+              next.push_back({eq, true});
+              break;
+            }
+      }
+      if (claim && dom->dominates(claimBlock, pred)) {
+        next.push_back({claimCond, *claim}); // an earlier execution
+        if (tracing)
+          llvm::errs() << std::string(2 * (maxDepth - depth), ' ')
+                       << "  hypothesis added at edge " << where(pred) << " -> "
+                       << where(m) << "\n";
+      }
+      Value c = map.lookupOrDefault(cond);
+      // A user that is never removed, so the copies are not dead code.
+      SmallVector<Value> held{c};
+      for (auto &f : next)
+        held.push_back(f.first);
+      auto keep = mach::OpaqueOp::create(b, term->getLoc(), b.getI1Type(),
+                                         "kraftwerk.keep", held);
+      GreedyRewriteConfig cfg;
+      cfg.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+      (void)applyOpPatternsGreedily(cloned, patterns, cfg);
+      c = keep->getOperand(0);
+      // Facts that folded: a false one makes the path impossible.
+      Facts live2;
+      bool impossible = false;
+      for (auto [i, f] : llvm::enumerate(next)) {
+        Value v = keep->getOperand(i + 1);
+        if (auto k = constant(v)) {
+          if (*k != f.second)
+            impossible = true;
+          continue;
+        }
+        live2.push_back({v, f.second});
+      }
+      R r = R::Open;
+      if (impossible) {
+        r = R::Infeasible;
+      } else if (auto k = constant(c)) {
+        r = *k ? R::True : R::False;
+      } else if (live2.empty() || !proveUnder) {
+        if (auto k = prove(c))
+          r = *k ? R::True : R::False;
+      } else {
+        switch (proveUnder(c, live2)) {
+        case 0: r = R::False; break;
+        case 1: r = R::True; break;
+        case 2: r = R::Infeasible; break;
+        default: break;
+        }
+      }
+      if (tracing && depth + 2 >= maxDepth)
+        llvm::errs() << std::string(2 * (maxDepth - depth), ' ') << "merge "
+                     << where(m) << " edge from " << where(pred) << ", "
+                     << live2.size() << " facts: "
+                     << (r == R::Open ? "open" : r == R::Infeasible ? "infeasible"
+                         : r == R::True ? "1" : "0")
+                     << " (slice " << ordered.size() << ", budget " << budget
+                     << ")\n";
+      if (r == R::Open && depth > 0)
+        r = onEdges(c, live2, depth - 1);
+      if (r == R::Infeasible)
+        continue;
+      if (r == R::Open)
+        return stop("an edge stays open");
+      bool v = r == R::True;
+      if (agreed && *agreed != v)
+        return stop("edges disagree");
+      agreed = v;
+    }
+    if (!agreed)
+      return edges ? R::Infeasible : R::Open;
+    return *agreed ? R::True : R::False;
+  }
+
+  const std::function<std::optional<bool>(Value)> &prove;
+  const ProveUnder &proveUnder;
+  const llvm::DenseSet<Block *> &live;
+  std::unique_ptr<DominanceInfo> dom;
+  FrozenRewritePatternSet patterns;
+  unsigned budget = 0;
+  unsigned maxDepth = 0;
+  llvm::DenseMap<Block *, unsigned> rpo;
+  Block *excluded = nullptr;
+  // Induction over executions (see decide).
+  Block *claimBlock = nullptr;
+  Value claimCond;
+  std::optional<bool> claim;
+  bool tracing = false;
+};
+
 } // namespace
 
 FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
@@ -620,6 +966,8 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
   ResolveStats &st = stats ? *stats : local;
   Resolver resolver(image, resolve);
   std::set<uint64_t> revokedBranches;
+  unsigned leftReachable = 0;
+  bool converged = false;
 
   for (unsigned iter = 0; iter < resolve.maxIterations; ++iter) {
     if (resolve.cancel && resolve.cancel->load())
@@ -628,7 +976,9 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     OwningOpRef<ModuleOp> scratch = ModuleOp::create(UnknownLoc::get(ctx));
     LiftOptions::Info info;
     opts.info = &info;
+    opts.keepProvenStubs = true;
     auto fn = liftFunction(*scratch, image, entry, name, opts);
+    opts.keepProvenStubs = false;
     opts.info = nullptr;
     if (failed(fn))
       return failure();
@@ -638,7 +988,25 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
       return failure();
 
     bool changed = false;
-    llvm::DenseSet<Block *> live = reachable(*fn);
+    // Proven branches are lifted with their other side as a stub (see
+    // LiftOptions::keepProvenStubs); liveness follows their decision.
+    llvm::DenseMap<Operation *, Block *> forced;
+    {
+      std::map<uint64_t, Block *> blockAt;
+      for (auto &[blk, a] : info.blockAddrs)
+        blockAt[a] = blk;
+      for (Block &blk : fn->getBody())
+        if (auto br = dyn_cast<cf::CondBranchOp>(blk.getTerminator()))
+          if (auto a = addrOf(br->getLoc()); a && opts.branchProven.count(*a))
+            if (Block *t = blockAt[opts.branchTaken[*a]];
+                t && (t == br.getTrueDest() || t == br.getFalseDest()))
+              forced[br] = t;
+    }
+    llvm::DenseSet<Block *> live = reachable(*fn, forced);
+    leftReachable = 0;
+    for (Block *blk : live)
+      if (isa<mach::JumpIndirectOp>(blk->getTerminator()))
+        ++leftReachable;
     RangeAnalysis ra(*fn, image);
     for (Block *blk : live) {
       Operation *term = blk->getTerminator();
@@ -707,9 +1075,10 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         if (auto br = dyn_cast<cf::CondBranchOp>(blk->getTerminator()))
           if (auto at = addrOf(br->getLoc());
               at && info.condBranches.count(*at) &&
-              !opts.branchTaken.count(*at) && !revokedBranches.count(*at) &&
-              !constantSuccessor(br) && br.getTrueDest() != br.getFalseDest())
-            cands.push_back({*at, br});
+              (!opts.branchTaken.count(*at) || opts.branchProven.count(*at)) &&
+              !revokedBranches.count(*at) && !constantSuccessor(br) &&
+              br.getTrueDest() != br.getFalseDest())
+            cands.push_back({*at, br}); // new, or a proof to check again
       if (!cands.empty()) {
         OwningOpRef<ModuleOp> copy = ModuleOp::create(UnknownLoc::get(ctx));
         auto clone = cast<func::FuncOp>(fn->getOperation()->clone());
@@ -722,6 +1091,11 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         llvm::DenseMap<Block *, Block *> toClone;
         for (auto [a, b] : llvm::zip(fn->getBody(), clone.getBody()))
           toClone[&a] = &b;
+        llvm::DenseSet<Block *> liveClone;
+        for (Block *blk : live)
+          if (Block *cb = toClone.lookup(blk))
+            liveClone.insert(cb);
+        std::optional<EdgeProver> edgeProver;
         for (auto &[at, br] : cands) {
           Block *cb = toClone.lookup(br->getBlock());
           auto cbr = cb ? dyn_cast<cf::CondBranchOp>(cb->getTerminator())
@@ -729,10 +1103,72 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
           if (!cbr)
             continue;
           std::optional<bool> v = resolve.proveCondition(cbr.getCondition());
-          if (!v)
+          if (const char *d = getenv("KRAFTWERK_PROVE_DUMP_AT");
+              d && v && std::strtoull(d, nullptr, 16) == at) {
+            // The condition's cone, operands first.
+            llvm::errs() << "proven 0x" << llvm::utohexstr(at) << " -> " << *v
+                         << ", iteration " << iter << ":\n";
+            llvm::SetVector<Operation *> cone;
+            std::function<void(Value)> visit = [&](Value x) {
+              Operation *op = x.getDefiningOp();
+              if (!op || cone.contains(op) || cone.size() > 400)
+                return;
+              if (!isa<mach::LoadOp>(op))
+                for (Value o : op->getOperands())
+                  visit(o);
+              cone.insert(op);
+            };
+            visit(cbr.getCondition());
+            OpPrintingFlags fl;
+            fl.useLocalScope().enableDebugInfo(true, false);
+            for (Operation *op : cone) {
+              op->print(llvm::errs(), fl);
+              llvm::errs() << "\n";
+            }
+          }
+          if (!v) {
+            if (!edgeProver)
+              edgeProver.emplace(clone, resolve.proveCondition,
+                                 resolve.proveConditionUnder, liveClone);
+            static const char *traceAt = getenv("KRAFTWERK_EDGE_TRACE");
+            bool trace = traceAt && std::strtoull(traceAt, nullptr, 16) == at;
+            static unsigned edgeDepth =
+                getenv("KRAFTWERK_EDGE_DEPTH")
+                    ? unsigned(atoi(getenv("KRAFTWERK_EDGE_DEPTH")))
+                    : 3;
+            static unsigned edgeBudget =
+                getenv("KRAFTWERK_EDGE_BUDGET")
+                    ? unsigned(atoi(getenv("KRAFTWERK_EDGE_BUDGET")))
+                    : 64;
+            v = edgeProver->decide(cbr.getCondition(), edgeDepth, cb,
+                                   cbr.getTrueDest(), cbr.getFalseDest(),
+                                   edgeBudget, trace);
+            if (trace)
+              llvm::errs() << "edge proof of 0x" << llvm::utohexstr(at) << ": "
+                           << (v ? (*v ? "1" : "0") : "open") << "\n";
+            if (v && getenv("KRAFTWERK_RESOLVE_DEBUG"))
+              llvm::errs() << "proven on every edge: 0x"
+                           << llvm::utohexstr(at) << " -> " << *v << "\n";
+          }
+          auto dst = v ? info.blockAddrs.find(*v ? br.getTrueDest()
+                                                 : br.getFalseDest())
+                       : info.blockAddrs.end();
+          if (opts.branchProven.count(at)) {
+            // A proof from an earlier, less complete lift (code found
+            // since may enter the paths it relied on): it must still hold.
+            if (dst != info.blockAddrs.end() &&
+                opts.branchTaken[at] == dst->second)
+              continue;
+            if (getenv("KRAFTWERK_RESOLVE_DEBUG"))
+              llvm::errs() << "proof no longer holds: 0x"
+                           << llvm::utohexstr(at) << "\n";
+            opts.branchTaken.erase(at);
+            opts.branchProven.erase(at);
+            revokedBranches.insert(at);
+            ++st.revoked;
+            changed = true;
             continue;
-          auto dst = info.blockAddrs.find(*v ? br.getTrueDest()
-                                             : br.getFalseDest());
+          }
           if (dst == info.blockAddrs.end())
             continue;
           opts.branchTaken[at] = dst->second;
@@ -743,16 +1179,131 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
         }
       }
     }
-    if (!changed)
+    if (!changed) {
+      // KRAFTWERK_RESOLVE_DEBUG=1: what is left reachable after the last
+      // simplification (switch defaults over known targets included).
+      if (const char *dump = getenv("KRAFTWERK_RESOLVE_DUMP")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream os(dump, ec);
+        if (!ec)
+          fn->print(os, OpPrintingFlags().enableDebugInfo(true, false));
+      }
+      if (getenv("KRAFTWERK_RESOLVE_DEBUG")) {
+        unsigned n = 0;
+        for (Block *blk : live) {
+          auto jmp = dyn_cast<mach::JumpIndirectOp>(blk->getTerminator());
+          auto at = addrOf(blk->getTerminator()->getLoc());
+          if (!jmp || !at)
+            continue;
+          ++n;
+          llvm::errs() << "left 0x" << llvm::utohexstr(*at) << ": ";
+          if (info.stubs.count(*at))
+            llvm::errs() << "stub";
+          else if (info.indirectJumps.count(*at))
+            llvm::errs() << "indirect, " << opts.indirectTargets[*at].size()
+                         << " known targets";
+          else
+            llvm::errs() << "other";
+          Value t = jmp.getTarget();
+          if (Operation *d = t.getDefiningOp()) {
+            llvm::errs() << ", target " << d->getName() << "(";
+            for (Value o : d->getOperands()) {
+              if (Operation *od = o.getDefiningOp())
+                llvm::errs() << " " << od->getName();
+              else
+                llvm::errs() << " arg";
+            }
+            llvm::errs() << " )";
+          }
+          else
+            llvm::errs() << ", target block argument #"
+                         << cast<BlockArgument>(t).getArgNumber();
+          llvm::errs() << "\n";
+          // Leaves of the merges and selects the target flows through.
+          llvm::DenseSet<Value> seen;
+          SmallVector<Value> work{t};
+          std::set<uint64_t> consts;
+          while (!work.empty() && seen.size() < 50000) {
+            Value x = work.pop_back_val();
+            if (auto k = constOf(x)) {
+              consts.insert(uint64_t(*k));
+              continue;
+            }
+            if (!seen.insert(x).second)
+              continue;
+            if (auto sel = x.getDefiningOp<arith::SelectOp>()) {
+              work.push_back(sel.getTrueValue());
+              work.push_back(sel.getFalseValue());
+              continue;
+            }
+            auto arg = dyn_cast<BlockArgument>(x);
+            if (arg && !arg.getOwner()->isEntryBlock() &&
+                !arg.getOwner()->hasNoPredecessors()) {
+              Block *b = arg.getOwner();
+              for (auto it = b->pred_begin(); it != b->pred_end(); ++it) {
+                auto br = dyn_cast<BranchOpInterface>((*it)->getTerminator());
+                Value in = br ? br.getSuccessorOperands(it.getSuccessorIndex())
+                                    [arg.getArgNumber()]
+                              : Value();
+                if (in)
+                  work.push_back(in);
+                else
+                  llvm::errs() << "    leaf: produced operand at "
+                               << (*it)->getTerminator()->getName() << "\n";
+              }
+              continue;
+            }
+            llvm::errs() << "    leaf: ";
+            if (Operation *d = x.getDefiningOp()) {
+              auto la = addrOf(d->getLoc());
+              llvm::errs() << d->getName() << " at 0x"
+                           << llvm::utohexstr(la.value_or(0));
+              if (auto ld = dyn_cast<mach::LoadOp>(d)) {
+                Affine a;
+                if (decompose(ld.getAddr(), 1, a)) {
+                  llvm::errs() << " addr " << a.c;
+                  for (auto &[v, sc] : a.terms) {
+                    llvm::errs() << " + " << sc << "*";
+                    if (auto ba = dyn_cast<BlockArgument>(v))
+                      llvm::errs() << "arg" << ba.getArgNumber()
+                                   << (ba.getOwner()->isEntryBlock() ? "(entry)" : "");
+                    else
+                      llvm::errs() << v.getDefiningOp()->getName();
+                  }
+                }
+              }
+            } else {
+              llvm::errs() << "entry argument #"
+                           << cast<BlockArgument>(x).getArgNumber();
+            }
+            llvm::errs() << "\n";
+          }
+          llvm::errs() << "    constants:";
+          for (uint64_t k : consts)
+            llvm::errs() << " 0x" << llvm::utohexstr(k);
+          llvm::errs() << "\n";
+        }
+        llvm::errs() << n << " reachable jump_indirect after simplification\n";
+      }
+      converged = true;
       break;
+    }
   }
 
   // Final lift with everything learnt.
   opts.emitStateWrapper = options.emitStateWrapper;
   auto fn = liftFunction(module, image, entry, name, opts);
   if (succeeded(fn)) {
-    st.unresolved = 0;
-    fn->walk([&](mach::JumpIndirectOp) { ++st.unresolved; });
+    // Counted on the simplified copy of the last iteration, which is the
+    // same lift: the raw lift keeps a jump_indirect as the default of every
+    // switch and in every stub of a decided branch.
+    // (Without a fixpoint the last analysis predates the final options:
+    // count the raw jumps.)
+    st.unresolved = leftReachable;
+    if (!converged) {
+      st.unresolved = 0;
+      fn->walk([&](mach::JumpIndirectOp) { ++st.unresolved; });
+    }
   }
   st.indirectTargets = opts.indirectTargets;
   st.branchTaken = opts.branchTaken;

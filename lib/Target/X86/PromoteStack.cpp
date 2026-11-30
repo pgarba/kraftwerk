@@ -58,6 +58,8 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Pass/Pass.h"
+
+#include <set>
 #include "mlir/Transforms/Passes.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
@@ -200,6 +202,9 @@ public:
         !isa<mach::MemType>(fn.getArgument(kMemIdx).getType()))
       return 0;
     unsigned n = runImpl();
+    if (getenv("KRAFTWERK_PROMOTE_DEBUG"))
+      llvm::errs() << "promote " << fn.getSymName() << ": "
+                   << (n ? "promoted" : reason) << " (" << n << " slots)\n";
     if (opts.onResult)
       opts.onResult(fn.getSymName(), n ? "promoted" : reason, n);
     return n;
@@ -228,6 +233,8 @@ private:
       lat.clear();
       analyze();
     }
+    if (getenv("KRAFTWERK_PROMOTE_DEBUG"))
+      reportStackMerges();
     if (!collectSlots())
       return 0;
     promoted.clear();
@@ -264,6 +271,40 @@ private:
       if (isa<mach::MemType>(o.get().getType()))
         return o.getOperandNumber();
     llvm_unreachable("no memory operand");
+  }
+
+  /// Debugging: block arguments where stack addresses at different offsets
+  /// meet (code entered at different stack depths).
+  void reportStackMerges() {
+    unsigned shown = 0;
+    for (Block &block : fn.getBody()) {
+      if (block.isEntryBlock())
+        continue;
+      for (BlockArgument arg : block.getArguments()) {
+        if (get(arg).kind != Lat::Top)
+          continue;
+        std::set<int64_t> offs;
+        bool allSP = true;
+        for (auto pit = block.pred_begin(); pit != block.pred_end(); ++pit) {
+          auto br = dyn_cast<BranchOpInterface>((*pit)->getTerminator());
+          if (!br) { allSP = false; break; }
+          SuccessorOperands so = br.getSuccessorOperands(pit.getSuccessorIndex());
+          Value in = so[arg.getArgNumber()];
+          Lat l = in ? get(in) : Lat{Lat::Top};
+          if (l.kind == Lat::SP) offs.insert(l.off);
+          else if (l.kind != Lat::Top) { allSP = false; break; }
+        }
+        if (!allSP || offs.size() < 2 || shown++ > 12)
+          continue;
+        std::string at;
+        llvm::raw_string_ostream os(at);
+        block.front().getLoc().print(os);
+        llvm::errs() << "promote-merge arg" << arg.getArgNumber() << " at " << at
+                     << ": offsets";
+        for (int64_t o : offs) llvm::errs() << " " << o;
+        llvm::errs() << "\n";
+      }
+    }
   }
 
   /// With a convention, a call returns with rsp = rsp at the call + 8.

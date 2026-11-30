@@ -55,6 +55,7 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -631,7 +632,29 @@ public:
       for (unsigned i = 0; i < kNumSegs; ++i)
         uc_reg_write(uc, kUcSeg[i], &in.seg[i]);
       envStop.clear();
+      // KRAFTWERK_DIFFTEST_TRACE=FILE: every instruction address of the
+      // reference run, one per line (to compare a lift's decisions with
+      // the path the original takes).
+      uc_hook traceHook = 0;
+      std::unique_ptr<llvm::raw_fd_ostream> traceOut;
+      if (const char *tf = getenv("KRAFTWERK_DIFFTEST_TRACE")) {
+        std::error_code ec;
+        traceOut = std::make_unique<llvm::raw_fd_ostream>(tf, ec);
+        if (ec)
+          traceOut.reset();
+        else
+          uc_hook_add(
+              uc, &traceHook, UC_HOOK_CODE,
+              (void *)+[](uc_engine *, uint64_t addr, uint32_t, void *os) {
+                *static_cast<llvm::raw_fd_ostream *>(os)
+                    << llvm::format_hex(addr, 0) << "\n";
+              },
+              traceOut.get(), 1, 0);
+      }
       uc_err e = uc_emu_start(uc, entry, kReturnAddr, 0, 50'000'000);
+      if (traceHook)
+        uc_hook_del(uc, traceHook);
+      traceOut.reset();
       if (e == UC_ERR_EXCEPTION)
         return Skipped;
       // Random inputs crash real programs easily (bad pointers, APIs the
@@ -952,6 +975,7 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
 #ifdef KRAFTWERK_HAVE_SIMBA
   if (mbaSimplify)
     ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+    ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
 #endif
   if (auto c = parseConvention(!abi.empty() ? abi.getValue()
                                             : promoteStack.getValue()))

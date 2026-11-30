@@ -1,7 +1,7 @@
 // Lift output: pseudo C, mach MLIR, LLVM IR, LLVM IR -O2, recompiled
 // assembly and diagnostics, with addresses linked to the disassembly cursor.
 
-import { big, hex } from '../api';
+import { big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, liftCurrent, navigate, setState, useStore, displayName, type State } from '../store';
 import { CodeView } from './CodeView';
@@ -10,10 +10,20 @@ const TABS: { id: State['outputTab']; label: string }[] = [
   { id: 'c', label: 'Pseudo C' },
   { id: 'mach', label: 'mach (MLIR)' },
   { id: 'llvm', label: 'LLVM IR' },
-  { id: 'llvmOpt', label: 'LLVM IR -O2' },
+  { id: 'llvmOpt', label: 'LLVM IR (optimized)' },
   { id: 'asm', label: 'Assembly' },
   { id: 'diag', label: 'Diagnostics' },
 ];
+
+/** The options a result was lifted with: "win64 · resolve · MBA · -O2". */
+function optionsText(o: LiftOptions) {
+  const parts = [o.abi || 'no ABI'];
+  if (o.returns === 'rax') parts.push('C signature');
+  if (o.resolve) parts.push('resolve');
+  if (o.mba) parts.push('MBA');
+  parts.push(o.optimize ? `-O${o.optLevel}` : 'unoptimized');
+  return parts.join(' · ');
+}
 
 export function OutputPane() {
   const lift = useStore((s) => s.lift);
@@ -22,6 +32,9 @@ export function OutputPane() {
   const func = useStore((s) => s.func);
   const session = useStore((s) => s.session);
   const r = lift?.result;
+  // The optimization level of the result on screen (else the toolbar's).
+  const toolbarLevel = useStore((s) => s.liftOptions.optLevel);
+  const optLevel = lift?.options?.optLevel ?? toolbarLevel;
   const problems = r ? r.diagnostics.filter((d) => d.kind === 'unresolved' || d.kind === 'error').length : 0;
 
   let body: React.ReactNode;
@@ -86,12 +99,14 @@ export function OutputPane() {
         <div className="tabs">
           {TABS.map((t) => (
             <div key={t.id} className={'tab' + (tab === t.id ? ' active' : '')} onClick={() => setState({ outputTab: t.id })}>
-              {t.label}{t.id === 'diag' && problems > 0 && <span className="badge">{problems}</span>}
+              {t.id === 'llvmOpt' ? `LLVM IR -O${optLevel}` : t.label}
+              {t.id === 'diag' && problems > 0 && <span className="badge">{problems}</span>}
             </div>
           ))}
         </div>
         <span style={{ flex: 1 }} />
         {r && r.ok && <span style={{ color: 'var(--fg-dim)', fontSize: 12 }}>{displayName(lift!.addr)} · {r.instructions} insns · {r.seconds.toFixed(2)}s</span>}
+        {r && r.ok && lift?.options && <span className="lift-opts" title="The options this result was lifted with">{optionsText(lift.options)}</span>}
       </div>
       <div className="pane-body">{body}</div>
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 11.5 }}>

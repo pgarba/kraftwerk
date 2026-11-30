@@ -19,8 +19,21 @@ namespace kraftwerk::service {
 /// Replaces integer expression cones (one or two inputs) by a simpler form
 /// that fits sampled values and is proven equal by Z3. Returns how many
 /// were replaced; `examples` collects descriptions.
+/// `smallOnly`: only cones whose inputs total at most 16 bits, proven by
+/// evaluating every input (exact, no Z3; the always-on readability pass).
 unsigned simplifyLLVMMBA(llvm::Module &m,
-                         std::vector<std::string> *examples = nullptr);
+                         std::vector<std::string> *examples = nullptr,
+                         bool smallOnly = false);
+
+/// Exact rewrites for readability: truncated arithmetic narrowed
+/// (trunc(x op y) -> trunc x op trunc y for +, -, *, &, |, ^, shl), and a
+/// split sign extension (zext(x) + (x < 0 ? -2^w : 0)) made a sext.
+unsigned readableCleanups(llvm::Module &m);
+
+/// Branch/select conditions over one input of at most 16 bits (past an
+/// extension) that are a single comparison in disguise, found by
+/// evaluating every input: x == c, x != c, x < 0, x >= 0.
+unsigned simplifySmallConditions(llvm::Module &m);
 
 /// Opaque predicates: 1-bit conditions of branches and selects whose cone
 /// (up to eight inputs) gives the same value on all samples and is proven

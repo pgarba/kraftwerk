@@ -1,0 +1,13 @@
+# REQUIRES: simba
+# A proof of an opaque predicate made on an incomplete lift: the first
+# iteration only knows the path on which eax is an MBA for 0, so the
+# branch is proven; the computed jump to the second path (any eax) is
+# resolved in the same iteration and its code lifted in the next. The
+# proof is checked again there and taken back; the lift stays exact.
+# RUN: clang -c -target x86_64-linux-gnu %S/../Inputs/stale-proof.s -o %t.o
+# RUN: ld.lld -e 0 -static %t.o -o %t
+# RUN: env KRAFTWERK_RESOLVE_DEBUG=1 kraftwerk-lift %t --func=stale --resolve --resolve-stats --mba --emit=mach 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+# STATS: proof no longer holds: 0x
+# STATS: stale: {{.*}} (1 proven opaque predicates, 1 revoked), 0 unresolved jumps
+# RUN: kraftwerk-difftest %t --func=stale:any,any,any --resolve --mba --trials=200 | FileCheck %s
+# CHECK: PASS stale (200 trials)

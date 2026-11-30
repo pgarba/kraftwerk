@@ -65,6 +65,18 @@ public:
   const std::map<uint64_t, std::string> &importSlots() const {
     return imports;
   }
+  /// Import thunks, as IDA makes them: code that is only `jmp [slot]` for an
+  /// import slot (MinGW and non-dllimport calls go through one), at a known
+  /// function start or the target of a direct call/jmp, becomes a function
+  /// with the import's name as its symbol ("CreateFileW"; a second thunk
+  /// of the same import "CreateFileW_1"). Names, prototypes and typed calls
+  /// then follow from the symbol. Done at load and again after a loader run
+  /// adds slots; returns the number of new thunks.
+  unsigned addImportThunks();
+  /// Thunk address -> import ("dll!name").
+  const std::map<uint64_t, std::string> &importThunks() const {
+    return thunks;
+  }
   /// What the image exports: PE export table entries (forwarders with
   /// their target and no address), ELF dynamic symbols it defines.
   struct Export {
@@ -95,6 +107,7 @@ private:
   std::vector<std::pair<uint64_t, std::string>> byAddr;
   std::vector<uint64_t> funcs;
   std::map<uint64_t, std::string> imports; // pointer slot -> name
+  std::map<uint64_t, std::string> thunks;  // jmp [slot] -> import name
   std::vector<Export> exportList;
   bool mayProtect = false;
   uint64_t entry = 0;

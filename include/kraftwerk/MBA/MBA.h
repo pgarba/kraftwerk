@@ -45,6 +45,24 @@ void registerMBAPasses();
 /// by Z3. Returns that value, or nullopt if not proven.
 std::optional<bool> proveConstantCondition(mlir::Value cond);
 
+/// The value of the i1 `cond` on a path where every fact (an i1 value and
+/// the value it has there: the conditions of the branches the path took)
+/// holds, proven by Z3. Infeasible: the facts contradict each other.
+enum class PathValue { Unknown, False, True, Infeasible };
+PathValue proveConditionUnder(
+    mlir::Value cond, llvm::ArrayRef<std::pair<mlir::Value, bool>> facts);
+/// proveConditionUnder as ResolveOptions::proveConditionUnder wants it.
+inline int proveConditionUnderCode(
+    mlir::Value cond, llvm::ArrayRef<std::pair<mlir::Value, bool>> facts) {
+  switch (proveConditionUnder(cond, facts)) {
+  case PathValue::False: return 0;
+  case PathValue::True: return 1;
+  case PathValue::Infeasible: return 2;
+  case PathValue::Unknown: break;
+  }
+  return -1;
+}
+
 } // namespace kraftwerk::mba
 
 #endif

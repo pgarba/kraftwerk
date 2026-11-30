@@ -292,6 +292,180 @@ LogicalResult StoreOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// Store-to-load forwarding
+//
+// A load looks back along its memory chain. Addresses are compared as
+// base + constant offset (same SSA base, or both absolute): a store to
+// bytes disjoint from the load's is skipped, a store covering them gives
+// the value (little endian), anything else (another base, a partial
+// overlap, a merge or a call) stops the walk. Exact, and independent of
+// any stack-pointer analysis: obfuscated code parks constants in stack
+// slots it addresses through a merged rsp, where stack promotion cannot
+// follow it.
+//===----------------------------------------------------------------------===//
+
+namespace {
+/// addr = base + off, base null for an absolute address.
+std::pair<Value, int64_t> baseOffset(Value a) {
+  int64_t off = 0;
+  for (unsigned i = 0; i < 8; ++i) {
+    APInt c;
+    if (matchPattern(a, m_ConstantInt(&c)))
+      return {Value(), off + c.getSExtValue()};
+    if (auto add = a.getDefiningOp<arith::AddIOp>()) {
+      if (matchPattern(add.getRhs(), m_ConstantInt(&c))) {
+        off += c.getSExtValue();
+        a = add.getLhs();
+        continue;
+      }
+      if (matchPattern(add.getLhs(), m_ConstantInt(&c))) {
+        off += c.getSExtValue();
+        a = add.getRhs();
+        continue;
+      }
+    }
+    if (auto sub = a.getDefiningOp<arith::SubIOp>())
+      if (matchPattern(sub.getRhs(), m_ConstantInt(&c))) {
+        off -= c.getSExtValue();
+        a = sub.getLhs();
+        continue;
+      }
+    break;
+  }
+  return {a, off};
+}
+
+/// The value of the `size` bytes at base + lo in memory state `tok`, built
+/// from stores along the chain (shifts, truncations, and masks where a
+/// narrower store wrote part of them), or null. Never reads an earlier
+/// memory state: the token is linear (lowering reads real memory).
+/// With a null `rw` only checks that it can (engaged result, null value).
+std::optional<Value> valueAt(PatternRewriter *rw, Location loc, Value base,
+                             int64_t lo, int64_t size, Value tok,
+                             unsigned depth) {
+  if (depth > 8)
+    return std::nullopt;
+  for (unsigned steps = 0; steps < 1024; ++steps) {
+    auto st = tok.getDefiningOp<StoreOp>();
+    if (!st) {
+      // Into the only predecessor: its memory state is this block's, and
+      // what it defines dominates the load. A base that is an argument of
+      // this block becomes the incoming value.
+      auto arg = dyn_cast<BlockArgument>(tok);
+      if (!arg)
+        return std::nullopt;
+      Block *blk = arg.getOwner();
+      // Exactly one incoming edge: a block with one predecessor can still
+      // be entered over two edges with different operands
+      // (cond_br %c, ^b(%x), ^b(%y)).
+      if (blk->isEntryBlock() || blk->hasNoPredecessors() ||
+          std::next(blk->pred_begin()) != blk->pred_end())
+        return std::nullopt;
+      Block *pred = *blk->pred_begin();
+      if (pred == blk)
+        return std::nullopt;
+      auto br = dyn_cast<BranchOpInterface>(pred->getTerminator());
+      if (!br)
+        return std::nullopt;
+      SuccessorOperands so =
+          br.getSuccessorOperands(blk->pred_begin().getSuccessorIndex());
+      Value in = so[arg.getArgNumber()];
+      if (!in)
+        return std::nullopt;
+      if (base) {
+        auto barg = dyn_cast<BlockArgument>(base);
+        if (barg && barg.getOwner() == blk) {
+          Value inBase = so[barg.getArgNumber()];
+          if (!inBase)
+            return std::nullopt;
+          auto [b2, o2] = baseOffset(inBase);
+          base = b2;
+          lo += o2;
+        } else if (base.getParentBlock() == blk) {
+          return std::nullopt; // defined here: no earlier store can use it
+        }
+      }
+      tok = in;
+      continue;
+    }
+    auto [sbase, slo] = baseOffset(st.getAddr());
+    if (sbase != base)
+      return std::nullopt;
+    int64_t ssize = widthOf(st.getValue().getType()) / 8;
+    if (lo + size <= slo || slo + ssize <= lo) {
+      tok = st.getMem();
+      continue;
+    }
+    Value v = st.getValue();
+    if (lo >= slo && lo + size <= slo + ssize) {
+      // Covered: the loaded bytes of the stored value (little endian).
+      if (!rw)
+        return Value();
+      PatternRewriter &rewriter = *rw;
+      Type ty = rewriter.getIntegerType(8 * size);
+      if (lo > slo)
+        v = arith::ShRUIOp::create(
+            rewriter, loc, v,
+            arith::ConstantIntOp::create(rewriter, loc, v.getType(),
+                                         8 * (lo - slo)));
+      if (size < ssize)
+        v = arith::TruncIOp::create(rewriter, loc, ty, v);
+      return v;
+    }
+    if (slo >= lo && slo + ssize <= lo + size) {
+      // A narrower store inside the loaded bytes: insert it into the value
+      // the bytes had before.
+      std::optional<Value> oldv =
+          valueAt(rw, loc, base, lo, size, st.getMem(), depth + 1);
+      if (!oldv)
+        return std::nullopt;
+      if (!rw)
+        return Value();
+      PatternRewriter &rewriter = *rw;
+      Type ty = rewriter.getIntegerType(8 * size);
+      Value old = *oldv;
+      unsigned shift = 8 * (slo - lo);
+      APInt mask = APInt::getBitsSet(8 * size, shift, shift + 8 * ssize);
+      Value keep = arith::AndIOp::create(
+          rewriter, loc, old,
+          arith::ConstantOp::create(rewriter, loc, ty,
+                                    rewriter.getIntegerAttr(ty, ~mask)));
+      Value ins = arith::ExtUIOp::create(rewriter, loc, ty, v);
+      if (shift)
+        ins = arith::ShLIOp::create(
+            rewriter, loc, ins,
+            arith::ConstantIntOp::create(rewriter, loc, ty, shift));
+      return arith::OrIOp::create(rewriter, loc, keep, ins);
+    }
+    return std::nullopt; // partial overlap
+  }
+  return std::nullopt;
+}
+
+struct ForwardStoreToLoad : OpRewritePattern<LoadOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(LoadOp ld,
+                                PatternRewriter &rewriter) const override {
+    auto [base, lo] = baseOffset(ld.getAddr());
+    int64_t size = widthOf(ld.getType()) / 8;
+    // Check first: a pattern that fails must not have changed anything.
+    if (!valueAt(nullptr, ld.getLoc(), base, lo, size, ld.getMem(), 0))
+      return failure();
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPoint(ld);
+    Value v = *valueAt(&rewriter, ld.getLoc(), base, lo, size, ld.getMem(), 0);
+    rewriter.replaceOp(ld, v);
+    return success();
+  }
+};
+} // namespace
+
+void LoadOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                         MLIRContext *ctx) {
+  results.add<ForwardStoreToLoad>(ctx);
+}
+
+//===----------------------------------------------------------------------===//
 // Flag-condition canonicalization
 //
 // Rewrites flags (and the condition-code combinations of them) whose
@@ -409,4 +583,176 @@ void FlagOpOp::getCanonicalizationPatterns(RewritePatternSet &results,
   // SignedLessFromFlags must see sf/of before FlagToCmp touches them; it
   // only consumes sf/of, which FlagToCmp never rewrites for sub.
   results.add<FlagToCmp, SignedLessFromFlags, OrEqualCmp>(context);
+}
+
+//===----------------------------------------------------------------------===//
+// Rotates through the carry by a constant (rcl/rcr)
+//
+// The semantics rotate the w+1 bits CF:a. With a constant count n
+// (1 <= n <= w; rcr by n is rcl by w+1-n), the low w bits are
+//   (a << n) | (CF << (n-1)) | (a >> (w+1-n))
+// (no first term for n == w, no last for n == 1): w-bit arithmetic that
+// MBA simplification and LLVM understand, instead of i33/i65 rotates.
+//===----------------------------------------------------------------------===//
+
+namespace {
+std::optional<std::pair<Value, int64_t>> constShift(Value v, bool left) {
+  APInt k;
+  if (left) {
+    if (auto s = v.getDefiningOp<arith::ShLIOp>())
+      if (matchPattern(s.getRhs(), m_ConstantInt(&k)))
+        return std::make_pair(s.getLhs(), k.getSExtValue());
+  } else if (auto s = v.getDefiningOp<arith::ShRUIOp>()) {
+    if (matchPattern(s.getRhs(), m_ConstantInt(&k)))
+      return std::make_pair(s.getLhs(), k.getSExtValue());
+  }
+  return std::nullopt;
+}
+
+/// x == zext(a : iw) | (zext(c : i1) << w) (either order): a and c.
+std::optional<std::pair<Value, Value>> carryConcat(Value x, unsigned w) {
+  auto o = x.getDefiningOp<arith::OrIOp>();
+  if (!o)
+    return std::nullopt;
+  for (auto [lo, hi] : {std::pair{o.getLhs(), o.getRhs()},
+                        std::pair{o.getRhs(), o.getLhs()}}) {
+    auto za = lo.getDefiningOp<arith::ExtUIOp>();
+    auto sh = constShift(hi, true);
+    if (!za || !sh || sh->second != int64_t(w))
+      continue;
+    auto zc = sh->first.getDefiningOp<arith::ExtUIOp>();
+    if (!zc || widthOf(za.getIn().getType()) != w ||
+        widthOf(zc.getIn().getType()) != 1)
+      continue;
+    return std::make_pair(za.getIn(), zc.getIn());
+  }
+  return std::nullopt;
+}
+
+struct NarrowCarryRotate : OpRewritePattern<arith::TruncIOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::TruncIOp tr,
+                                PatternRewriter &rewriter) const override {
+    unsigned w = widthOf(tr.getType());
+    if (widthOf(tr.getIn().getType()) != w + 1)
+      return failure();
+    auto o = tr.getIn().getDefiningOp<arith::OrIOp>();
+    if (!o)
+      return failure();
+    for (auto [l, r] : {std::pair{o.getLhs(), o.getRhs()},
+                        std::pair{o.getRhs(), o.getLhs()}}) {
+      auto sl = constShift(l, true), sr = constShift(r, false);
+      if (!sl || !sr || sl->first != sr->first ||
+          sl->second + sr->second != int64_t(w) + 1 || sl->second < 1 ||
+          sl->second > int64_t(w))
+        continue;
+      auto ac = carryConcat(sl->first, w);
+      if (!ac)
+        continue;
+      auto [a, c] = *ac;
+      int64_t n = sl->second;
+      Location loc = tr.getLoc();
+      Type ty = tr.getType();
+      auto cst = [&](int64_t v) {
+        return arith::ConstantIntOp::create(rewriter, loc, ty, v);
+      };
+      Value cf = arith::ExtUIOp::create(rewriter, loc, ty, c);
+      Value res = n > 1 ? Value(arith::ShLIOp::create(rewriter, loc, cf, cst(n - 1)))
+                        : cf;
+      if (n < int64_t(w))
+        res = arith::OrIOp::create(
+            rewriter, loc, arith::ShLIOp::create(rewriter, loc, a, cst(n)), res);
+      if (n > 1)
+        res = arith::OrIOp::create(
+            rewriter, loc, res,
+            arith::ShRUIOp::create(rewriter, loc, a, cst(int64_t(w) + 1 - n)));
+      rewriter.replaceOp(tr, res);
+      return success();
+    }
+    return failure();
+  }
+};
+} // namespace
+
+namespace {
+/// The rotate in mach form: r = or(shl(X, n), shr(X, w+1-n)) with
+/// X = concat(a : iw, cf : i1), 1 <= n <= w: a, cf, n.
+struct CarryRotate {
+  Value a, cf;
+  int64_t n;
+};
+std::optional<CarryRotate> carryRotate(Value r) {
+  auto o = r.getDefiningOp<arith::OrIOp>();
+  if (!o)
+    return std::nullopt;
+  unsigned w1 = widthOf(r.getType());
+  for (auto [l, rr] : {std::pair{o.getLhs(), o.getRhs()},
+                       std::pair{o.getRhs(), o.getLhs()}}) {
+    auto sl = constShift(l, true), sr = constShift(rr, false);
+    if (!sl || !sr || sl->first != sr->first ||
+        sl->second + sr->second != int64_t(w1) || sl->second < 1 ||
+        sl->second >= int64_t(w1))
+      continue;
+    auto cat = sl->first.getDefiningOp<ConcatOp>();
+    if (!cat || cat.getParts().size() != 2 ||
+        widthOf(cat.getParts()[0].getType()) != w1 - 1 ||
+        widthOf(cat.getParts()[1].getType()) != 1)
+      continue;
+    return CarryRotate{cat.getParts()[0], cat.getParts()[1], sl->second};
+  }
+  return std::nullopt;
+}
+
+/// mach form of NarrowCarryRotate: slice(r)[0] : i(w+1) -> iw, and the new
+/// CF slice(shr(r, w))[0] -> i1, which is bit w-n of a.
+struct NarrowCarryRotateSlice : OpRewritePattern<SliceOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(SliceOp sl,
+                                PatternRewriter &rewriter) const override {
+    if (sl.getOffset() != 0)
+      return failure();
+    Location loc = sl.getLoc();
+    unsigned w = widthOf(sl.getType());
+    Value in = sl.getInput();
+    if (w == 1) {
+      // The carry out: bit w of the rotated value.
+      auto sh = constShift(in, false);
+      if (!sh)
+        return failure();
+      auto cr = carryRotate(sh->first);
+      if (!cr || sh->second != int64_t(widthOf(cr->a.getType())))
+        return failure();
+      int64_t wa = widthOf(cr->a.getType());
+      rewriter.replaceOpWithNewOp<SliceOp>(sl, sl.getType(), cr->a,
+                                           uint32_t(wa - cr->n));
+      return success();
+    }
+    if (widthOf(in.getType()) != w + 1)
+      return failure();
+    auto cr = carryRotate(in);
+    if (!cr)
+      return failure();
+    Type ty = sl.getType();
+    int64_t n = cr->n;
+    auto cst = [&](int64_t v) {
+      return arith::ConstantIntOp::create(rewriter, loc, ty, v);
+    };
+    Value cf = arith::ExtUIOp::create(rewriter, loc, ty, cr->cf);
+    Value res =
+        n > 1 ? Value(arith::ShLIOp::create(rewriter, loc, cf, cst(n - 1))) : cf;
+    if (n < int64_t(w))
+      res = arith::OrIOp::create(
+          rewriter, loc, arith::ShLIOp::create(rewriter, loc, cr->a, cst(n)), res);
+    if (n > 1)
+      res = arith::OrIOp::create(
+          rewriter, loc, res,
+          arith::ShRUIOp::create(rewriter, loc, cr->a, cst(int64_t(w) + 1 - n)));
+    rewriter.replaceOp(sl, res);
+    return success();
+  }
+};
+} // namespace
+
+void MachDialect::getCanonicalizationPatterns(RewritePatternSet &results) const {
+  results.add<NarrowCarryRotate, NarrowCarryRotateSlice>(getContext());
 }

@@ -31,6 +31,7 @@ def Mach_Dialect : Dialect {
   let cppNamespace = "::kraftwerk::mach";
   let useDefaultTypePrinterParser = 1;
   let hasConstantMaterializer = 1;
+  let hasCanonicalizer = 1;
   let dependentDialects = ["::mlir::arith::ArithDialect"];
   let extraClassDeclaration = [{
     void registerTypes();
@@ -203,6 +204,7 @@ def Mach_LoadOp : Mach_Op<"load", [Pure]> {
   let results = (outs AnySignlessInteger:$result);
   let assemblyFormat = "$mem `[` $addr `]` attr-dict `:` type($result)";
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def Mach_StoreOp : Mach_Op<"store", [Pure]> {

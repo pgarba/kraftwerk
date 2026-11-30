@@ -207,3 +207,102 @@ func.func @slice_of_sext(%x: i32) -> (i32, i16) {
   %mid = mach.slice %e[8] : i64 -> i16
   return %lo, %mid : i32, i16
 }
+
+// -----
+
+// Store-to-load forwarding: addresses compared as base + constant, no
+// stack-pointer analysis needed (the base here is an unknown block value).
+// CHECK-LABEL: @forward_same_slot
+// CHECK-NEXT: return %arg2
+func.func @forward_same_slot(%m: !mach.mem, %sp: i64, %v: i64) -> i64 {
+  %c-48 = arith.constant -48 : i64
+  %a = arith.addi %sp, %c-48 : i64
+  %m1 = mach.store %v, %m[%a] : i64
+  %x = mach.load %m1[%a] : i64
+  return %x : i64
+}
+
+// A store to another offset from the same base is skipped; the covering
+// store's high dword is extracted.
+// CHECK-LABEL: @forward_past_disjoint
+// CHECK: %[[S:.*]] = arith.shrui %arg2, %{{.*}} : i64
+// CHECK-NEXT: %[[T:.*]] = arith.trunci %[[S]] : i64 to i32
+// CHECK-NEXT: return %[[T]]
+func.func @forward_past_disjoint(%m: !mach.mem, %sp: i64, %v: i64, %w: i64) -> i32 {
+  %c8 = arith.constant 8 : i64
+  %c-16 = arith.constant -16 : i64
+  %c-12 = arith.constant -12 : i64
+  %a = arith.addi %sp, %c8 : i64
+  %b = arith.addi %sp, %c-16 : i64
+  %d = arith.addi %sp, %c-12 : i64
+  %m1 = mach.store %v, %m[%a] : i64
+  %m2 = mach.store %w, %m1[%b] : i64
+  %m3 = mach.store %w, %m2[%sp] : i64
+  %x = mach.load %m3[%a] : i64
+  %h = arith.addi %sp, %c8 : i64
+  %c4 = arith.constant 4 : i64
+  %hi = arith.addi %h, %c4 : i64
+  %y = mach.load %m3[%hi] : i32
+  return %y : i32
+}
+
+// Another base, or a partial overlap: no forwarding.
+// CHECK-LABEL: @no_forward
+// CHECK: mach.load
+// CHECK: mach.load
+func.func @no_forward(%m: !mach.mem, %p: i64, %q: i64, %v: i64) -> i64 {
+  %m1 = mach.store %v, %m[%p] : i64
+  %x = mach.load %m1[%q] : i64
+  %c4 = arith.constant 4 : i64
+  %p4 = arith.addi %p, %c4 : i64
+  %y = mach.load %m1[%p4] : i64
+  %r = arith.addi %x, %y : i64
+  return %r : i64
+}
+
+// A narrower store inside the loaded bytes (`and dword ptr [rsp], r15d`
+// after `push r15`, then `pop r15`): the low dword is inserted into the
+// pushed value.
+// CHECK-LABEL: @forward_partial_store
+// CHECK-NOT: mach.load
+// CHECK: arith.andi %arg2, %{{.*}} : i64
+// CHECK: arith.ori
+func.func @forward_partial_store(%m: !mach.mem, %sp: i64, %v: i64, %w: i32) -> i64 {
+  %m1 = mach.store %v, %m[%sp] : i64
+  %m2 = mach.store %w, %m1[%sp] : i32
+  %x = mach.load %m2[%sp] : i64
+  return %x : i64
+}
+
+// Across a block with a single predecessor; the base is the incoming value.
+// CHECK-LABEL: @forward_single_pred
+// CHECK-NEXT: return %arg2
+func.func @forward_single_pred(%m: !mach.mem, %sp: i64, %v: i64) -> i64 {
+  %m1 = mach.store %v, %m[%sp] : i64
+  cf.br ^bb1(%m1, %sp : !mach.mem, i64)
+^bb1(%mm: !mach.mem, %s: i64):
+  %x = mach.load %mm[%s] : i64
+  return %x : i64
+}
+
+// -----
+
+// rcl eax, 10: the rotate of CF:a over 33 bits becomes 32-bit arithmetic,
+// the carry out bit 22 of a.
+// CHECK-LABEL: @rcl_const
+// CHECK-NOT: i33
+// CHECK: arith.shli %{{.*}}, %c9_i32
+// CHECK: mach.slice %arg0[22] : i32 -> i1
+func.func @rcl_const(%a: i32, %cf: i1) -> (i32, i1) {
+  %c10 = arith.constant 10 : i33
+  %c23 = arith.constant 23 : i33
+  %c32 = arith.constant 32 : i33
+  %x = mach.concat %a, %cf : i32, i1 -> i33
+  %l = arith.shli %x, %c10 : i33
+  %r = arith.shrui %x, %c23 : i33
+  %o = arith.ori %l, %r : i33
+  %res = mach.slice %o[0] : i33 -> i32
+  %h = arith.shrui %o, %c32 : i33
+  %co = mach.slice %h[0] : i33 -> i1
+  return %res, %co : i32, i1
+}

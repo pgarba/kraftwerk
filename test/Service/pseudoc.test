@@ -1,0 +1,64 @@
+# Pseudo C with structured control flow: a dispatch loop becomes for (;;)
+# with switches whose cases join (small shared tails duplicated), early
+# returns, no gotos; a computed-jump target prints only its target.
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/switch.c -o %t
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"interp","abi":"sysv","view":"c"}' | FileCheck %s
+# CHECK: uint64_t interp(uint64_t rdi, uint64_t rsi) {
+# CHECK-NOT: goto
+# CHECK: for (
+# CHECK: switch (
+# CHECK: case
+# CHECK: break;
+# CHECK: return
+# CHECK: jump_indirect({{.*}}) /* unresolved */;
+# CHECK: if (
+# CHECK: return
+# CHECK-NOT: goto
+# CHECK: }
+
+# Induction variables: for loops with init and step (several per loop, a
+# loop-invariant step), named i, j by nesting; the next value's back-edge
+# copy is the step, so the exit test reads i + 1. LLVM's own vectorizer and
+# unroller stay off for the views (the binary's loops, not new ones).
+# RUN: clang -O2 -fno-builtin -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables -fno-vectorize -fno-slp-vectorize -fno-unroll-loops %S/../Inputs/loops.c -o %t.loops
+# RUN: kraftwerk-server %t.loops --tool=lift --tool-args='{"addr":"sum","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SUM
+# SUM: for (i = 0; ; i++) {
+# SUM-NEXT: = (uint64_t)(int64_t)(int32_t)*(uint32_t *)((i << 2) + rdi) * 3 +
+# SUM-NEXT: if (rsi == i + 1) {
+# SUM-NOT: vec
+# RUN: kraftwerk-server %t.loops --tool=lift --tool-args='{"addr":"fill2d","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=NEST
+# NEST: for (i = 0, [[P:[a-z_0-9]+]] = rdi; ; i++, [[P]] += [[S:t[0-9]+]]) {
+# NEST-NEXT: for (j = 0; ; j++) {
+# NEST-NEXT: *(uint32_t *)((j << 2) + [[P]]) = (uint32_t)(j ^ i);
+
+# do { } while: loops without induction variables that only leave at their
+# latch; exit copies move behind the loop (an overwritten value read from
+# the header variable it was copied to: gcd's result is old b = new a);
+# parallel phi copies in an order that needs no temporaries.
+# RUN: kraftwerk-server %t.loops --tool=lift --tool-args='{"addr":"list_sum","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=LIST
+# LIST: do {
+# LIST-NEXT: [[S:t[0-9]+]] = *(uint64_t *)([[P:t[0-9]+]] + 8) + [[A:t[0-9]+]];
+# LIST-NEXT: [[N:t[0-9]+]] = *(uint64_t *)[[P]];
+# LIST: } while ([[N]] != 0);
+# LIST-NEXT: = [[S]];
+# RUN: kraftwerk-server %t.loops --tool=lift --tool-args='{"addr":"gcd","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=GCD
+# GCD: do {
+# GCD-NEXT: [[T:t[0-9]+]] = [[A:t[0-9]+]] % [[B:t[0-9]+]];
+# GCD-NEXT: [[A]] = [[B]];
+# GCD-NEXT: [[B]] = [[T]];
+# GCD-NEXT: } while ([[T]] != 0);
+# GCD-NEXT: = [[A]];
+# GCD-NOT: phi_
+
+# Readability without the MBA option: exact rewrites (truncated arithmetic
+# narrowed, split sign extensions joined) and simplifications over at most
+# 16 input bits proven by evaluating every input; constants of data
+# arithmetic in decimal.
+# RUN: clang -O1 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/disguise.c -o %t.disguise
+# RUN: kraftwerk-server %t.disguise --tool=lift --tool-args='{"addr":"opaque_zero","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ZERO
+# ZERO: return (rdi & 0xff) * 3;
+# RUN: kraftwerk-server %t.disguise --tool=lift --tool-args='{"addr":"is_zero_in_disguise","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=ISZERO
+# ISZERO-NOT: fshl
+# ISZERO: *(uint8_t *)rdi == 0 ? rsi : rdx
+# RUN: kraftwerk-server %t.disguise --tool=lift --tool-args='{"addr":"split_sext","abi":"sysv","view":"c"}' | FileCheck %s --check-prefix=SEXT
+# SEXT: return (uint64_t)(int64_t)(int8_t)*(uint8_t *)rdi - 48;

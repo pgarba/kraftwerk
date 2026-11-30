@@ -44,6 +44,8 @@ export interface LiftState {
   phase?: string;
   result?: LiftResult;
   error?: string;
+  /** The options the result was lifted with. */
+  options?: LiftOptions;
 }
 
 export interface State {
@@ -248,7 +250,7 @@ export async function liftCurrent(force = false) {
   if (addr === null) return;
   const key = liftKey(addr, s.liftOptions);
   if (!force && liftCache.has(key)) {
-    setState({ lift: { key, addr, running: false, elapsed: 0, result: liftCache.get(key) } });
+    setState({ lift: { key, addr, running: false, elapsed: 0, result: liftCache.get(key), options: { ...s.liftOptions } } });
     return;
   }
   if (s.lift?.running && s.lift.job) api.cancelJob(s.lift.job).catch(() => {});
@@ -262,7 +264,7 @@ export async function liftCurrent(force = false) {
       const r = await api.job(job);
       if (r.done) {
         liftCache.set(key, r);
-        setState({ lift: { key, addr, job, running: false, elapsed: r.seconds, result: r } });
+        setState({ lift: { key, addr, job, running: false, elapsed: r.seconds, result: r, options: { ...s.liftOptions } } });
         refreshSummaries();
         if (!r.ok) setState({ outputTab: 'diag' });
         return;

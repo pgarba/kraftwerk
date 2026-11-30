@@ -1,5 +1,6 @@
 // Calls through an import address table (see make-pe-from-elf.py
-// --imports): SetEvent, hypot, ResetEvent, CreateFileW, printf. See
+// --imports): SetEvent, hypot, ResetEvent, CreateFileW, printf; one call
+// goes through an import thunk. See
 // test/Service/imports.test.
 
 #define MS __attribute__((ms_abi))
@@ -104,4 +105,17 @@ MS int spawn_global(unsigned short *cmd) {
   g_startup.flags = 1;
   char pi[24];
   return ((create_process_fn)__kraftwerk_iat[5])(0, cmd, 0, 0, 0, 0, 0, 0, &g_startup, pi);
+}
+
+// An import thunk without a symbol of its own (MinGW and non-dllimport
+// calls go through one): `jmp [slot]` behind a local label.
+__asm__(".text\n.p2align 4\n.Lset_event_thunk:\n"
+        "  jmp *__kraftwerk_iat(%rip)\n");
+MS int via_thunk(void *h) {
+  int r;
+  __asm__ volatile("sub $40, %%rsp\n  call .Lset_event_thunk\n  add $40, %%rsp"
+                   : "=a"(r)
+                   : "c"(h)
+                   : "rdx", "r8", "r9", "r10", "r11", "memory");
+  return r + 1;
 }

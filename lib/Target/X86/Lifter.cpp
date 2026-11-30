@@ -290,7 +290,7 @@ LogicalResult FunctionLifter::discover(uint64_t entry) {
         addLeader(taken->second, work);
         // A proven branch (opaque predicate) has no other side at all; a
         // folded one keeps a stub there in case the decision is revoked.
-        if (!opts.branchProven.count(addr)) {
+        if (!opts.branchProven.count(addr) || opts.keepProvenStubs) {
           leaders.insert(other);
           skipped.insert(other);
           if (opts.info)
@@ -461,7 +461,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       return success();
     }
     case Terminator::Branch: {
-      if (opts.branchProven.count(addr)) {
+      if (opts.branchProven.count(addr) && !opts.keepProvenStubs) {
         auto taken = opts.branchTaken.find(addr);
         Block *dst = taken != opts.branchTaken.end() ? blockFor(taken->second)
                                                       : nullptr;

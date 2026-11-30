@@ -9,5 +9,17 @@
 # CHECK-NEXT: entry:
 # CHECK-NEXT: %[[R:.*]] = xor i64 %rdi, 320255973460668
 # CHECK-NEXT: ret i64 %[[R]]
-# Without it the carries stay.
-# PLAIN: i65
+# Without it the carries stay, but as 64-bit arithmetic: a rotate through
+# CF by a constant is narrowed (no i65 rotate).
+# PLAIN: define {{.*}}i64 @carry_xor(i64 %rdi)
+# PLAIN-NOT: i65
+# PLAIN: ret i64
+
+# The same carry identity next to two forms of one affine value (~x * 1234
+# and x * -1234 + 46048): proven over y = -1234 x.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"carry_affine","mba":true,"abi":"sysv"}' | FileCheck %s --check-prefix=AFFINE
+# AFFINE: define {{.*}}i64 @carry_affine(i64 %rdi)
+# AFFINE-NEXT: entry:
+# AFFINE-NEXT: %[[M:.*]] = mul i64 %rdi, -1234
+# AFFINE-NEXT: %[[R:.*]] = add i64 %[[M]], 46048
+# AFFINE-NEXT: ret i64 %[[R]]

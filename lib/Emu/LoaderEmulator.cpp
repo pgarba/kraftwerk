@@ -253,6 +253,7 @@ void kraftwerk::applyLoaderRun(BinaryImage &image, const LoaderRun &run) {
     image.writeBytes(addr, bytes);
   for (const auto &[slot, name] : run.resolvedSlots)
     image.addImport(slot, name);
+  image.addImportThunks(); // thunks through the slots just resolved
   for (const auto &[addr, size] : run.writable)
     image.markWritable(addr, size);
   // What the loader changed is known now; later protection changes by the

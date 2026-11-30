@@ -301,6 +301,7 @@ struct Survey {
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (mbaSimplify)
       ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+      ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
 #endif
     return ro;
   }
@@ -575,6 +576,7 @@ int main(int argc, char **argv) {
 #ifdef KRAFTWERK_HAVE_SIMBA
       if (mbaSimplify)
         ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+      ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
 #endif
       std::string conv = !abi.empty() ? abi.getValue() : promoteStack.getValue();
       if (auto c = kraftwerk::x86::parseConvention(conv))

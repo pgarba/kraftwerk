@@ -247,14 +247,26 @@ std::unique_ptr<llvm::TargetMachine> makeTargetMachine() {
   return tm;
 }
 
-void optimizeModule(llvm::Module &m, llvm::TargetMachine &tm, unsigned level) {
+/// `readable`: no loop/SLP vectorization, interleaving or unrolling. The
+/// lift views show the program's own loops; vectors and unrolled copies the
+/// binary does not have would only mislead (Kraftwerk's mach vectorizer,
+/// which recognizes SIMD the binary does use, is separate).
+void optimizeModule(llvm::Module &m, llvm::TargetMachine &tm, unsigned level,
+                    bool readable = true) {
   if (level == 0)
     return;
   llvm::LoopAnalysisManager lam;
   llvm::FunctionAnalysisManager fam;
   llvm::CGSCCAnalysisManager cgam;
   llvm::ModuleAnalysisManager mam;
-  llvm::PassBuilder pb(&tm);
+  llvm::PipelineTuningOptions pto;
+  if (readable) {
+    pto.LoopVectorization = false;
+    pto.SLPVectorization = false;
+    pto.LoopInterleaving = false;
+    pto.LoopUnrolling = false;
+  }
+  llvm::PassBuilder pb(&tm, pto);
   pb.registerModuleAnalyses(mam);
   pb.registerCGSCCAnalyses(cgam);
   pb.registerFunctionAnalyses(fam);
@@ -1522,7 +1534,15 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
           gv = new llvm::GlobalVariable(
               m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), rec->size),
               false, llvm::GlobalValue::ExternalLinkage, nullptr, gname);
-        gv->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+        {
+          std::string first;
+          for (const RecordField &fd : rec->fields)
+            if (fd.bitOffset == 0 && !fd.name.empty())
+              first = fd.name;
+          gv->setMetadata("kraftwerk.struct",
+                          llvm::MDNode::get(m.getContext(),
+                                            {llvm::MDString::get(m.getContext(), first)}));
+        }
         globals.push_back({*addr, rec, gv});
       }
     }
@@ -1583,9 +1603,19 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
           i.setName(o.var + "." + field);
         else
           i.setName(o.var + "+" + std::to_string(rel / 8));
-        // For the pseudo C: printed as the object / field by name.
-        if (rel == 0 || !field.empty())
+        // For the pseudo C: printed as the object / field by name (an object
+        // carries the name of its first field, at offset 0).
+        if (rel == 0) {
+          std::string first;
+          for (const RecordField &fd : o.rec->fields)
+            if (fd.bitOffset == 0 && !fd.name.empty())
+              first = fd.name;
+          i.setMetadata("kraftwerk.struct",
+                        llvm::MDNode::get(m.getContext(),
+                                          {llvm::MDString::get(m.getContext(), first)}));
+        } else if (!field.empty()) {
           i.setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+        }
         ++named;
         break;
       }
@@ -2113,6 +2143,7 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (req.mba)
       ro.proveCondition = mba::proveConstantCondition;
+      ro.proveConditionUnder = mba::proveConditionUnderCode;
 #endif
     if (failed(x86::liftFunctionResolved(module, image, req.addr, name, opts,
                                          ro, &res.stats))) {
@@ -2331,6 +2362,18 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       if (again)
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
     }
+    // Readability, always (exact and cheap): truncated arithmetic narrowed,
+    // split sign extensions joined, and expressions / conditions over at
+    // most 16 input bits simplified by evaluating every input.
+    if (csig && req.llvmOptLevel > 0)
+      for (int round = 0; round < 3; ++round) {
+        unsigned n = readableCleanups(*optMod);
+        n += simplifyLLVMMBA(*optMod, nullptr, /*smallOnly=*/true);
+        n += simplifySmallConditions(*optMod);
+        if (!n)
+          break;
+        optimizeModule(*optMod, *tm, req.llvmOptLevel);
+      }
     // MBAs hidden in carries and wide intermediate values: fitted and
     // proven at the LLVM level (a second round sees what the first one
     // and the cleanup exposed).
@@ -2397,7 +2440,21 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     // strips the debug lines that give its lines their addresses.
     if (csig)
       if (llvm::Function *cf = optMod->getFunction(name); cf && !cf->isDeclaration()) {
-        PseudoC pc = printPseudoC(*cf, base);
+        std::vector<std::string> ptypes, firsts;
+        if (cf->arg_size() == csig->paramTypes.size())
+          for (auto &[pn, pt] : csig->paramTypes) {
+            ptypes.push_back(pt.spelling);
+            std::string first;
+            if (pt.pointer)
+              if (const RecordType *r =
+                      PrototypeDB::forConvention(*conv).recordForType(pt.spelling, true))
+                for (const RecordField &fd : r->fields)
+                  if (fd.bitOffset == 0 && !fd.name.empty())
+                    first = fd.name;
+            firsts.push_back(first);
+          }
+        PseudoC pc = printPseudoC(*cf, base, ptypes,
+                                  csig->returnsRax ? csig->retType.spelling : "", firsts);
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
       }
     res.llvmOpt = printLLVM(*optMod, base);
@@ -2664,7 +2721,7 @@ std::string service::compileLLVM(const std::string &ir, unsigned optLevel,
       return "";
     }
   }
-  optimizeModule(*m, *tm, optLevel);
+  optimizeModule(*m, *tm, optLevel, /*readable=*/false);
   if (optimizedIR) {
     std::string s;
     llvm::raw_string_ostream os(s);

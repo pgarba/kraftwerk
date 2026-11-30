@@ -42,6 +42,10 @@ struct LiftOptions {
   /// inputs (opaque predicates): the jcc becomes an unconditional branch to
   /// the taken side instead of keeping the stub for the other side.
   std::set<uint64_t> branchProven;
+  /// Lift proven branches like folded ones (a cond_br and a stub for the
+  /// other side), so the resolver can check the proofs again on later,
+  /// more complete lifts; the final lift drops the other side.
+  bool keepProvenStubs = false;
   /// Lift what cannot be translated as exact stand-ins instead of failing:
   /// undecodable bytes trap (#UD), and code that is unmapped or has no
   /// semantics becomes mach.jump_indirect to its address.

@@ -113,7 +113,7 @@ bool buildCone(llvm::Instruction *root, Cone &c, unsigned maxOps) {
     auto *i = llvm::dyn_cast<llvm::Instruction>(v);
     // An extension of an outside value is an input itself (the extended
     // value), so narrow inputs can join full-width forms.
-    if (i && i != root && llvm::isa<llvm::ZExtInst, llvm::SExtInst>(i)) {
+    if (i && i != root && llvm::isa<llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst>(i)) {
       auto *src = llvm::dyn_cast<llvm::Instruction>(i->getOperand(0));
       if (!src || !supported(src)) {
         c.leaves.push_back(v);
@@ -251,9 +251,10 @@ std::optional<APInt> evaluate(const Cone &c, llvm::Instruction *root,
 }
 
 /// The cone as a Z3 bit-vector term over the leaves `vars`.
-std::optional<z3::expr> encode(z3::context &z, const Cone &c,
-                               llvm::Instruction *root,
-                               const std::vector<z3::expr> &vars) {
+std::optional<z3::expr>
+encode(z3::context &z, const Cone &c, llvm::Instruction *root,
+       const std::vector<z3::expr> &vars,
+       const std::map<llvm::Value *, z3::expr> *overrides = nullptr) {
   llvm::DenseMap<llvm::Value *, unsigned> idx;
   std::vector<z3::expr> terms;
   for (unsigned k = 0; k < c.leaves.size(); ++k) {
@@ -273,6 +274,12 @@ std::optional<z3::expr> encode(z3::context &z, const Cone &c,
   };
   for (llvm::Instruction *i : c.ops) {
     unsigned w = laneWidth(i->getType());
+    if (overrides)
+      if (auto it = overrides->find(i); it != overrides->end()) {
+        idx[i] = terms.size();
+        terms.push_back(it->second);
+        continue;
+      }
     auto a = get(i->getOperand(0));
     if (!a)
       return std::nullopt;
@@ -370,6 +377,102 @@ std::optional<z3::expr> encode(z3::context &z, const Cone &c,
     terms.push_back(*r);
   }
   return terms[idx[root]];
+}
+
+/// Affine parts of a one-input cone: values a*x + b of the input x
+/// (through add, sub, mul and shl by constants, and not). Bit-vector
+/// solvers struggle with multiplications such as ~x * 1234 next to
+/// x * -1234 + 46048; if every affine value an operation that is not affine
+/// uses has the same slope a, they are y + b for one fresh y (= a*x), and a
+/// proof for all y covers all x. Returns the cone over y with those values
+/// replaced (`overrides`) and the slope, or nothing.
+std::optional<APInt> affineFrontier(z3::context &z, const Cone &c,
+                                    llvm::Instruction *root, z3::expr y,
+                                    std::map<llvm::Value *, z3::expr> &overrides) {
+  if (c.leaves.size() != 1 || !root->getType()->isIntegerTy())
+    return std::nullopt;
+  unsigned w = root->getType()->getIntegerBitWidth();
+  llvm::Value *x = c.leaves[0];
+  if (x->getType() != root->getType())
+    return std::nullopt;
+  std::map<llvm::Value *, std::pair<APInt, APInt>> aff; // v = a*x + b
+  aff.emplace(x, std::make_pair(APInt(w, 1), APInt(w, 0)));
+  auto affOf = [&](llvm::Value *v) -> std::optional<std::pair<APInt, APInt>> {
+    if (auto *ci = constInt(v); ci && ci->getBitWidth() == w)
+      return std::make_pair(APInt(w, 0), ci->getValue());
+    auto it = aff.find(v);
+    if (it == aff.end())
+      return std::nullopt;
+    return it->second;
+  };
+  for (llvm::Instruction *i : c.ops) {
+    auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(i);
+    if (!bo || laneWidth(i->getType()) != w || !i->getType()->isIntegerTy())
+      continue;
+    auto l = affOf(bo->getOperand(0)), r = affOf(bo->getOperand(1));
+    if (!l || !r)
+      continue;
+    switch (bo->getOpcode()) {
+    case llvm::Instruction::Add:
+      aff.emplace(i, std::make_pair(l->first + r->first, l->second + r->second));
+      break;
+    case llvm::Instruction::Sub:
+      aff.emplace(i, std::make_pair(l->first - r->first, l->second - r->second));
+      break;
+    case llvm::Instruction::Mul:
+      if (l->first.isZero())
+        aff.emplace(i, std::make_pair(r->first * l->second, r->second * l->second));
+      else if (r->first.isZero())
+        aff.emplace(i, std::make_pair(l->first * r->second, l->second * r->second));
+      break;
+    case llvm::Instruction::Shl:
+      if (r->first.isZero() && r->second.ult(w)) {
+        unsigned k = r->second.getZExtValue();
+        aff.emplace(i, std::make_pair(l->first.shl(k), l->second.shl(k)));
+      }
+      break;
+    case llvm::Instruction::Xor:
+      if (r->first.isZero() && r->second.isAllOnes()) // not: -v - 1
+        aff.emplace(i, std::make_pair(-l->first, -l->second - 1));
+      break;
+    default:
+      break;
+    }
+  }
+  if (aff.count(root))
+    return std::nullopt; // affine anyway: nothing to abstract
+  // The affine values that operations which are not affine use.
+  std::optional<APInt> slope;
+  for (llvm::Instruction *i : c.ops) {
+    if (aff.count(i))
+      continue;
+    for (llvm::Value *o : i->operands()) {
+      auto it = aff.find(o);
+      if (it == aff.end() || it->second.first.isZero())
+        continue;
+      if (slope && *slope != it->second.first)
+        return std::nullopt;
+      slope = it->second.first;
+    }
+  }
+  if (!slope)
+    return std::nullopt;
+  auto K = [&](const APInt &v) {
+    llvm::SmallString<64> s;
+    v.toStringUnsigned(s, 10);
+    return z.bv_val(s.c_str(), w);
+  };
+  for (llvm::Instruction *i : c.ops) {
+    if (aff.count(i))
+      continue;
+    for (llvm::Value *o : i->operands()) {
+      auto it = aff.find(o);
+      if (it == aff.end() || it->second.first.isZero() || o == x)
+        continue;
+      overrides.emplace(o, y + K(it->second.second));
+    }
+  }
+  return slope;
 }
 
 /// A simple replacement: kind and constants.
@@ -965,8 +1068,52 @@ std::string coneText(llvm::Value *v, const Cone &c, unsigned depth = 0) {
   return r + ")";
 }
 
+/// The value of a fitted form for the leaf values `in`.
+APInt evalForm(const Form &f, const std::vector<APInt> &in) {
+  switch (f.kind) {
+  case Form::XorC: return in[0] ^ f.a;
+  case Form::AddC: return in[0] + f.a;
+  case Form::Affine: return in[0] * f.a + f.b;
+  case Form::AndC: return in[0] & f.a;
+  case Form::OrC: return in[0] | f.a;
+  case Form::Linear2:
+    return in[0] * f.a + in[1] * f.b + (in[0] & in[1]) * f.c + f.d;
+  case Form::LinearN: {
+    APInt r = f.d;
+    for (unsigned j = 0; j < f.coef.size(); ++j)
+      r += in[j] * f.coef[j];
+    return r;
+  }
+  }
+  return f.d;
+}
+
+/// Calls `fn` with every combination of leaf values (widths summing to at
+/// most 16 bits); stops when it returns false. Returns whether all passed.
+bool forAllInputs(const std::vector<unsigned> &widths,
+                  const std::function<bool(const std::vector<APInt> &)> &fn) {
+  unsigned total = 0;
+  for (unsigned w : widths)
+    total += w;
+  if (total > 16)
+    return false;
+  std::vector<APInt> in;
+  for (uint64_t v = 0; v < (uint64_t(1) << total); ++v) {
+    in.clear();
+    uint64_t rest = v;
+    for (unsigned w : widths) {
+      in.push_back(APInt(w, rest & ((uint64_t(1) << w) - 1)));
+      rest >>= w;
+    }
+    if (!fn(in))
+      return false;
+  }
+  return true;
+}
+
 unsigned service::simplifyLLVMMBA(llvm::Module &m,
-                                  std::vector<std::string> *examples) {
+                                  std::vector<std::string> *examples,
+                                  bool smallOnly) {
   static const bool debug = getenv("KRAFTWERK_MBA_DEBUG") != nullptr;
   auto reject = [&](llvm::Instruction *root, const Cone &c, const char *why) {
     if (!debug)
@@ -1007,7 +1154,120 @@ unsigned service::simplifyLLVMMBA(llvm::Module &m,
           reject(root, c, "filtered");
         continue;
       }
+      unsigned inputBits = 0;
+      for (llvm::Value *l : c.leaves)
+        inputBits += laneWidth(l->getType());
+      // Small domains (at most 16 input bits) are proven by evaluating every
+      // input; the readability pass (smallOnly) takes nothing else (checked
+      // after the extension fit, whose inputs collapse to one value).
+      // One narrow input extended into a wider value: ext(x) * a + b with
+      // ext a sign or zero extension, solved from x = 0, 1 and checked on
+      // every value of x. Inputs that are extensions or truncations of the
+      // same x count as x.
+      if (root->getType()->isIntegerTy() && !c.leaves.empty()) {
+        auto baseOf = [](llvm::Value *l) -> llvm::Value * {
+          if (llvm::isa<llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst>(l))
+            return llvm::cast<llvm::Instruction>(l)->getOperand(0);
+          return l;
+        };
+        llvm::Value *x = baseOf(c.leaves[0]);
+        bool one = x->getType()->isIntegerTy();
+        for (llvm::Value *l : c.leaves)
+          one &= baseOf(l) == x;
+        unsigned xw = one ? x->getType()->getIntegerBitWidth() : 0;
+        unsigned rw = root->getType()->getIntegerBitWidth();
+        if (one && xw <= 16 && xw < rw) {
+          // the leaves' values for an x
+          auto leavesFor = [&](const APInt &xv) {
+            std::vector<APInt> in;
+            for (llvm::Value *l : c.leaves) {
+              unsigned lw = l->getType()->getIntegerBitWidth();
+              if (llvm::isa<llvm::SExtInst>(l))
+                in.push_back(xv.sext(lw));
+              else if (llvm::isa<llvm::ZExtInst>(l))
+                in.push_back(xv.zext(lw));
+              else if (llvm::isa<llvm::TruncInst>(l))
+                in.push_back(xv.trunc(lw));
+              else
+                in.push_back(xv);
+            }
+            return in;
+          };
+          bool replaced = false;
+          for (int sx = 1; sx >= 0 && !replaced; --sx) {
+            auto f0 = evaluate(c, root, leavesFor(APInt(xw, 0)));
+            auto f1 = evaluate(c, root, leavesFor(APInt(xw, 1)));
+            if (!f0 || !f1)
+              break;
+            APInt b = *f0, a = *f1 - *f0;
+            if (a.isZero())
+              break;
+            bool exact = forAllInputs({xw}, [&](const std::vector<APInt> &in) {
+              auto v = evaluate(c, root, leavesFor(in[0]));
+              APInt e = sx ? in[0].sext(rw) : in[0].zext(rw);
+              return v && *v == e * a + b;
+            });
+            if (!exact)
+              continue;
+            unsigned newOps = 1 + !a.isOne() + !b.isZero();
+            if (newOps >= c.ops.size())
+              break;
+            llvm::IRBuilder<> bld(root);
+            llvm::Value *v = sx ? bld.CreateSExt(x, root->getType()) : bld.CreateZExt(x, root->getType());
+            if (!a.isOne())
+              v = bld.CreateMul(v, llvm::ConstantInt::get(root->getType(), a));
+            if (!b.isZero())
+              v = bld.CreateAdd(v, llvm::ConstantInt::get(root->getType(), b));
+            root->replaceAllUsesWith(v);
+            ++done;
+            replaced = true;
+          }
+          if (replaced)
+            continue;
+        }
+      }
+      if (smallOnly && inputBits > 16)
+        continue;
       auto form = fit(c, root);
+      if (form && inputBits <= 16) {
+        std::vector<unsigned> widths;
+        for (llvm::Value *l : c.leaves)
+          widths.push_back(laneWidth(l->getType()));
+        bool exact = forAllInputs(widths, [&](const std::vector<APInt> &in) {
+          auto v = evaluate(c, root, in);
+          return v && *v == evalForm(*form, in);
+        });
+        if (!exact)
+          continue;
+        std::set<llvm::Instruction *> dead{root};
+        for (auto it = c.ops.rbegin(); it != c.ops.rend(); ++it) {
+          llvm::Instruction *op = *it;
+          if (op == root || op->use_empty())
+            continue;
+          bool allDead = true;
+          for (llvm::User *u : op->users())
+            allDead &= dead.count(llvm::dyn_cast<llvm::Instruction>(u)) > 0;
+          if (allDead)
+            dead.insert(op);
+        }
+        llvm::IRBuilder<> b(root);
+        unsigned newOps = 0;
+        llvm::Value *v = build(b, *form, c.leaves, newOps);
+        if (!v || newOps >= dead.size()) {
+          if (v)
+            llvm::RecursivelyDeleteTriviallyDeadInstructions(v);
+          continue;
+        }
+        if (examples && examples->size() < 20)
+          examples->push_back(llvm::formatv("{0} ops -> {1} (all {2}-bit inputs evaluated)",
+                                            c.ops.size(), form->text, inputBits)
+                                  .str());
+        root->replaceAllUsesWith(v);
+        ++done;
+        continue;
+      }
+      if (smallOnly)
+        continue;
       if (!form) {
         // Not one of the fitted shapes: SiMBA (more inputs, nonlinear).
         unsigned newOps = 0;
@@ -1077,8 +1337,30 @@ unsigned service::simplifyLLVMMBA(llvm::Module &m,
       s.set(p);
       s.add(*lhs != rhs);
       if (s.check() != z3::unsat) {
-        reject(root, c, "not proven");
-        continue;
+        // Again over y = a*x where the affine parts share the slope a.
+        bool proven = false;
+        z3::expr y = z.bv_const("y_affine", w);
+        std::map<llvm::Value *, z3::expr> overrides;
+        if (auto slope = affineFrontier(z, c, root, y, overrides)) {
+          std::optional<z3::expr> rhsY;
+          if (form->kind == Form::Affine && form->a == *slope)
+            rhsY = y + K(form->b);
+          else if (form->kind == Form::AddC && slope->isOne())
+            rhsY = y + K(form->a);
+          // The input itself stays an input of its own (proving for all of
+          // it as well is only stronger).
+          if (rhsY)
+            if (auto lhsY = encode(z, c, root, vars, &overrides)) {
+              z3::solver s2(z);
+              s2.set(p);
+              s2.add(*lhsY != *rhsY);
+              proven = s2.check() == z3::unsat;
+            }
+        }
+        if (!proven) {
+          reject(root, c, "not proven");
+          continue;
+        }
       }
       // Only operations used by nothing outside the cone disappear.
       std::set<llvm::Instruction *> dead{root};
@@ -1190,12 +1472,171 @@ unsigned service::proveConstantConditions(llvm::Module &m,
   return done;
 }
 
+unsigned service::readableCleanups(llvm::Module &m) {
+  unsigned n = 0;
+  for (llvm::Function &fn : m) {
+    if (fn.isDeclaration())
+      continue;
+    for (bool changed = true; changed && n < 10000;) {
+      changed = false;
+      for (llvm::Instruction &i : llvm::instructions(fn)) {
+        // trunc(x op y) -> trunc(x) op trunc(y): the low bits of +, -, *,
+        // &, |, ^ and shifts left by a constant depend only on low bits.
+        if (auto *t = llvm::dyn_cast<llvm::TruncInst>(&i)) {
+          // (a narrow copy for the trunc; other users keep the wide value)
+          auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(t->getOperand(0));
+          if (!bo || !t->getType()->isIntegerTy())
+            continue;
+          unsigned op = bo->getOpcode();
+          bool ok = op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
+                    op == llvm::Instruction::Mul || op == llvm::Instruction::And ||
+                    op == llvm::Instruction::Or || op == llvm::Instruction::Xor;
+          if (op == llvm::Instruction::Shl)
+            if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)))
+              ok = k->getZExtValue() < t->getType()->getIntegerBitWidth();
+          if (!ok)
+            continue;
+          llvm::IRBuilder<> b(t);
+          llvm::Value *x = b.CreateTrunc(bo->getOperand(0), t->getType());
+          llvm::Value *y = op == llvm::Instruction::Shl
+                               ? b.CreateTrunc(bo->getOperand(1), t->getType())
+                               : b.CreateTrunc(bo->getOperand(1), t->getType());
+          llvm::Value *r = b.CreateBinOp(llvm::Instruction::BinaryOps(op), x, y);
+          t->replaceAllUsesWith(r);
+          t->eraseFromParent();
+          if (bo->use_empty())
+            bo->eraseFromParent();
+          ++n;
+          changed = true;
+          break;
+        }
+        // select(x <s 0, -2^w, 0) over a w-bit x, at a wider type, is
+        // sext(x) - zext(x): `zext(x) + that` (how a split sign extension
+        // looks) then folds into sext(x).
+        if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(&i)) {
+          auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(sel->getCondition());
+          auto *tv = llvm::dyn_cast<llvm::ConstantInt>(sel->getTrueValue());
+          auto *fv = llvm::dyn_cast<llvm::ConstantInt>(sel->getFalseValue());
+          if (!cmp || !tv || !fv || !sel->getType()->isIntegerTy())
+            continue;
+          llvm::Value *x = cmp->getOperand(0);
+          auto *zero = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+          auto *xt = llvm::dyn_cast<llvm::IntegerType>(x->getType());
+          unsigned W = sel->getType()->getIntegerBitWidth();
+          if (!zero || !xt || xt->getBitWidth() >= W)
+            continue;
+          APInt hi = APInt::getHighBitsSet(W, W - xt->getBitWidth());
+          bool neg = cmp->getPredicate() == llvm::ICmpInst::ICMP_SLT && zero->isZero();
+          bool nonneg = cmp->getPredicate() == llvm::ICmpInst::ICMP_SGT && zero->isMinusOne();
+          const llvm::ConstantInt *ifNeg = neg ? tv : nonneg ? fv : nullptr;
+          const llvm::ConstantInt *ifPos = neg ? fv : nonneg ? tv : nullptr;
+          if (!ifNeg || ifNeg->getValue() != hi || !ifPos->isZero())
+            continue;
+          llvm::IRBuilder<> b(sel);
+          llvm::Value *r = b.CreateSub(b.CreateSExt(x, sel->getType()),
+                                       b.CreateZExt(x, sel->getType()));
+          sel->replaceAllUsesWith(r);
+          sel->eraseFromParent();
+          llvm::RecursivelyDeleteTriviallyDeadInstructions(cmp);
+          ++n;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return n;
+}
+
+unsigned service::simplifySmallConditions(llvm::Module &m) {
+  unsigned done = 0;
+  for (llvm::Function &fn : m) {
+    if (fn.isDeclaration())
+      continue;
+    std::vector<llvm::Instruction *> roots;
+    for (llvm::Instruction &i : llvm::instructions(fn))
+      if (i.getType()->isIntegerTy(1) && supported(&i) &&
+          llvm::any_of(i.users(), [](llvm::User *u) {
+            return llvm::isa<llvm::BranchInst, llvm::SelectInst>(u);
+          }))
+        roots.push_back(&i);
+    for (llvm::Instruction *root : roots) {
+      if (root->use_empty())
+        continue;
+      Cone c;
+      if (!buildCone(root, c, 300) || c.ops.size() < 2 || c.leaves.size() != 1)
+        continue;
+      // The one input, narrowed past extensions: its values are enumerated.
+      llvm::Value *leaf = c.leaves[0];
+      llvm::Value *src = leaf;
+      bool sx = false;
+      if (auto *e = llvm::dyn_cast<llvm::ZExtInst>(leaf))
+        src = e->getOperand(0);
+      else if (auto *e = llvm::dyn_cast<llvm::SExtInst>(leaf)) {
+        src = e->getOperand(0);
+        sx = true;
+      }
+      if (!src->getType()->isIntegerTy())
+        continue;
+      unsigned sw = src->getType()->getIntegerBitWidth();
+      unsigned lw = laneWidth(leaf->getType());
+      if (sw > 16 || !leaf->getType()->isIntegerTy())
+        continue;
+      if (c.ops.size() == 1 && llvm::isa<llvm::ICmpInst>(root))
+        continue;  // already a single comparison
+      std::vector<bool> table(size_t(1) << sw);
+      bool ok = forAllInputs({sw}, [&](const std::vector<APInt> &in) {
+        APInt lv = src == leaf ? in[0] : sx ? in[0].sext(lw) : in[0].zext(lw);
+        auto v = evaluate(c, root, {lv});
+        if (!v)
+          return false;
+        table[in[0].getZExtValue()] = v->getBoolValue();
+        return true;
+      });
+      if (!ok)
+        continue;
+      size_t ones = std::count(table.begin(), table.end(), true);
+      size_t N = table.size();
+      llvm::IRBuilder<> b(root);
+      llvm::Value *r = nullptr;
+      auto k = [&](uint64_t v) { return llvm::ConstantInt::get(src->getType(), v); };
+      if (ones == 0 || ones == N)
+        continue;  // constant: the opaque-predicate pass's job
+      if (ones == 1)
+        r = b.CreateICmpEQ(src, k(std::find(table.begin(), table.end(), true) - table.begin()));
+      else if (ones == N - 1)
+        r = b.CreateICmpNE(src, k(std::find(table.begin(), table.end(), false) - table.begin()));
+      else {
+        // x <s 0 / x >=s 0: the upper half of the unsigned values
+        bool lowFalse = true, lowTrue = true;
+        for (size_t v = 0; v < N; ++v) {
+          bool upper = v >= N / 2;
+          lowFalse &= table[v] == upper;
+          lowTrue &= table[v] == !upper;
+        }
+        if (lowFalse)
+          r = b.CreateICmpSLT(src, k(0));
+        else if (lowTrue)
+          r = b.CreateICmpSGE(src, k(0));
+      }
+      if (!r)
+        continue;
+      root->replaceAllUsesWith(r);
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(root);
+      ++done;
+    }
+  }
+  return done;
+}
+
 #else
 
 unsigned kraftwerk::service::simplifyLLVMMBA(llvm::Module &,
-                                             std::vector<std::string> *) {
+                                             std::vector<std::string> *, bool) {
   return 0;
 }
+unsigned kraftwerk::service::readableCleanups(llvm::Module &) { return 0; }
+unsigned kraftwerk::service::simplifySmallConditions(llvm::Module &) { return 0; }
 unsigned kraftwerk::service::proveConstantConditions(llvm::Module &,
                                                      std::vector<std::string> *,
                                                      uint64_t) {

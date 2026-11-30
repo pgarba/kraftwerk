@@ -113,7 +113,7 @@ export function App() {
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
       if (getState().dialog) return;
       const s = getState();
-      if (e.key === 'F5') { e.preventDefault(); liftCurrent(e.shiftKey); }
+      if (e.key === 'F5') { e.preventDefault(); liftCurrent(true); }
       else if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) { e.preventDefault(); goBack(); }
       else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); goForward(); }
       else if (e.ctrlKey || e.metaKey || e.altKey) return;

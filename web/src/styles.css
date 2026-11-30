@@ -326,6 +326,12 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .gnode.unreached { opacity: 0.4; border-style: dashed;
   background: repeating-linear-gradient(135deg, var(--bg2) 0 6px, var(--bg) 6px 12px); }
 .gnode.unresolved { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
+/* Zoomed out: blocks as outlines without text. */
+.gbox { fill: var(--bg2); stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; cursor: pointer; }
+.gbox.gstub { stroke: var(--call); }
+.gbox.current { fill: var(--accent); stroke: var(--accent); stroke-width: 2; }
+.gbox.unreached { opacity: 0.4; }
+.gbox.unresolved { stroke: var(--danger); stroke-width: 2; }
 .gnode .gbadge { margin-left: 8px; padding: 0 5px; border-radius: 3px; font-size: 10px; font-weight: 500;
   color: var(--func); border: 1px solid currentColor; }
 .gnode .gbadge.bad { color: var(--danger); }
@@ -340,3 +346,4 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .imp-refs { color: var(--fg-dim); width: 5ch; flex: none; text-align: right; }
 .imp-proto { color: var(--type, var(--fg-dim)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .imp-name.imp-cxx { max-width: none; white-space: nowrap; }
+.lift-opts { color: var(--accent); font-size: 11px; margin-left: 10px; border: 1px solid var(--border); border-radius: 3px; padding: 0 5px; }
