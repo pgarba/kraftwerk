@@ -127,16 +127,97 @@ struct BitcastLowering : ConvertOpToLLVMPattern<BitcastOp> {
   }
 };
 
+/// x86 operations LLVM has intrinsics for (mach.opaque "x86.KIND"): the
+/// intrinsic and its argument kinds: 'q' <2 x i64>, 'b' <16 x i8>, 'i' i32,
+/// '8' an i8 immediate; the result kind is the first character.
+struct X86Intrinsic {
+  const char *kind, *name, *sig;
+};
+const X86Intrinsic kX86Intrinsics[] = {
+    {"aesenc", "llvm.x86.aesni.aesenc", "q:qq"},
+    {"aesenclast", "llvm.x86.aesni.aesenclast", "q:qq"},
+    {"aesdec", "llvm.x86.aesni.aesdec", "q:qq"},
+    {"aesdeclast", "llvm.x86.aesni.aesdeclast", "q:qq"},
+    {"aesimc", "llvm.x86.aesni.aesimc", "q:q"},
+    {"aeskeygenassist", "llvm.x86.aesni.aeskeygenassist", "q:q8"},
+    {"pcmpistri", "llvm.x86.sse42.pcmpistri128", "i:bb8"},
+    {"pcmpistric", "llvm.x86.sse42.pcmpistric128", "i:bb8"},
+    {"pcmpistriz", "llvm.x86.sse42.pcmpistriz128", "i:bb8"},
+    {"pcmpistris", "llvm.x86.sse42.pcmpistris128", "i:bb8"},
+    {"pcmpistrio", "llvm.x86.sse42.pcmpistrio128", "i:bb8"},
+    {"pcmpistrm", "llvm.x86.sse42.pcmpistrm128", "b:bb8"},
+    {"pcmpestri", "llvm.x86.sse42.pcmpestri128", "i:bibi8"},
+    {"pcmpestric", "llvm.x86.sse42.pcmpestric128", "i:bibi8"},
+    {"pcmpestriz", "llvm.x86.sse42.pcmpestriz128", "i:bibi8"},
+    {"pcmpestris", "llvm.x86.sse42.pcmpestris128", "i:bibi8"},
+    {"pcmpestrio", "llvm.x86.sse42.pcmpestrio128", "i:bibi8"},
+    {"pcmpestrm", "llvm.x86.sse42.pcmpestrm128", "b:bibi8"},
+};
+
 struct OpaqueLowering : ConvertOpToLLVMPattern<OpaqueOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
   LogicalResult
   matchAndRewrite(OpaqueOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (op.getKind().starts_with("x86."))
+      return lowerIntrinsic(op, adaptor, rewriter);
     SmallVector<Type> argTys(adaptor.getArgs().getTypes());
     auto fnTy = LLVM::LLVMFunctionType::get(op.getType(), argTys);
     auto fn = getOrDeclare(rewriter, op, ("__kraftwerk_" + op.getKind()).str(),
                            fnTy);
     rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, fn, adaptor.getArgs());
+    return success();
+  }
+
+  LogicalResult lowerIntrinsic(OpaqueOp op, OpAdaptor adaptor,
+                               ConversionPatternRewriter &rewriter) const {
+    StringRef kind = op.getKind().drop_front(4);
+    const X86Intrinsic *in = nullptr;
+    for (const X86Intrinsic &x : kX86Intrinsics)
+      if (kind == x.kind)
+        in = &x;
+    if (!in)
+      return rewriter.notifyMatchFailure(op, "unknown x86 intrinsic");
+    MLIRContext *ctx = op.getContext();
+    Location loc = op.getLoc();
+    auto typeOf = [&](char c) -> Type {
+      switch (c) {
+      case 'q': return VectorType::get({2}, IntegerType::get(ctx, 64));
+      case 'b': return VectorType::get({16}, IntegerType::get(ctx, 8));
+      case 'i': return IntegerType::get(ctx, 32);
+      default: return IntegerType::get(ctx, 8);
+      }
+    };
+    // A value of the mach type as the intrinsic's argument type.
+    auto convert = [&](Value v, Type to) -> Value {
+      Type from = v.getType();
+      if (from == to)
+        return v;
+      if (isa<VectorType>(to))
+        return LLVM::BitcastOp::create(rewriter, loc, to, v);
+      unsigned fw = cast<IntegerType>(from).getWidth();
+      unsigned tw = cast<IntegerType>(to).getWidth();
+      if (fw > tw)
+        return LLVM::TruncOp::create(rewriter, loc, to, v);
+      return LLVM::ZExtOp::create(rewriter, loc, to, v);
+    };
+    StringRef sig(in->sig);
+    StringRef args = sig.substr(2);
+    if (args.size() != adaptor.getArgs().size())
+      return rewriter.notifyMatchFailure(op, "x86 intrinsic arity");
+    SmallVector<Value> vals;
+    for (auto [c, v] : llvm::zip(args, adaptor.getArgs()))
+      vals.push_back(convert(v, typeOf(c)));
+    Type resTy = typeOf(sig[0]);
+    auto call = LLVM::CallIntrinsicOp::create(
+        rewriter, loc, resTy, rewriter.getStringAttr(in->name), vals);
+    Value r = call.getResult(0);
+    Type want = getTypeConverter()->convertType(op.getType());
+    if (isa<VectorType>(resTy))
+      r = LLVM::BitcastOp::create(rewriter, loc, want, r);
+    else
+      r = convert(r, want);
+    rewriter.replaceOp(op, r);
     return success();
   }
 };

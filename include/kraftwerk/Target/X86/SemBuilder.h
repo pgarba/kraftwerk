@@ -63,8 +63,11 @@ public:
   bool matches(llvm::StringRef pattern) const;
   unsigned opWidth(unsigned i) const;
   unsigned width() const { return insn->operand_width; }
+  /// VEX, or EVEX in the forms the lifter accepts (no masking, xmm/ymm
+  /// 0-15), which behave like VEX.
   bool isVex() const {
-    return insn->encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
+    return insn->encoding == ZYDIS_INSTRUCTION_ENCODING_VEX ||
+           insn->encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX;
   }
   /// An operand is encoded in VEX.vvvv (NDS/NDD).
   bool hasVvvvOperand() const;
@@ -266,6 +269,13 @@ public:
   Value fpToHalf(Value imm, Value a);
   /// CRC-32C (Castagnoli, reflected) of `data` continuing from `crc` (i32).
   Value crc32c(Value crc, Value data);
+  /// An operation LLVM has an x86 intrinsic for: mach.opaque "x86.KIND"
+  /// with a `width`-bit result (see MachToLLVM for the kinds).
+  template <typename... Vs>
+  Value intrin(const char *kind, unsigned width, Vs... args) {
+    return intrinV(kind, width, {Value(args)...});
+  }
+  Value intrinV(llvm::StringRef kind, unsigned width, llvm::ArrayRef<Value> args);
   /// Environment queries (mach.opaque): cpuid leaf `a`, subleaf `c` as
   /// i128 eax|ebx|ecx|edx (eax lowest); xgetbv XCR `c` and rdtsc as i64
   /// edx:eax.

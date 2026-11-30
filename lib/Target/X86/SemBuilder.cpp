@@ -1123,6 +1123,12 @@ void SemBuilder::ret(Value extra) {
 void SemBuilder::trap() { term.kind = Terminator::Trap; }
 
 namespace kraftwerk::x86 {
+Value SemBuilder::intrinV(llvm::StringRef kind, unsigned width,
+                          llvm::ArrayRef<Value> args) {
+  return mach::OpaqueOp::create(b, loc, b.getIntegerType(width),
+                                ("x86." + kind).str(), args);
+}
+
 Value SemBuilder::cpuid(Value a, Value c) {
   return mach::OpaqueOp::create(b, loc, b.getIntegerType(128), "cpuid",
                                 mlir::ValueRange{a, c});

@@ -1331,6 +1331,18 @@ std::vector<Form> buildForms() {
     f.push_back({m, "x,x,i", 128, 0, init});
     f.push_back({m, "x,m,i", 128, packed ? 128 : fw, init});
   }
+  // AES-NI and SSE4.2 string compares (lifted to LLVM intrinsics).
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_AESENC, ZYDIS_MNEMONIC_AESENCLAST, ZYDIS_MNEMONIC_AESDEC,
+        ZYDIS_MNEMONIC_AESDECLAST, ZYDIS_MNEMONIC_AESIMC})
+    for (const char *ops : {"x,x", "x,m"})
+      f.push_back({m, ops, 128, 128});
+  for (ZydisMnemonic m :
+       {ZYDIS_MNEMONIC_AESKEYGENASSIST, ZYDIS_MNEMONIC_PCMPISTRI,
+        ZYDIS_MNEMONIC_PCMPISTRM, ZYDIS_MNEMONIC_PCMPESTRI,
+        ZYDIS_MNEMONIC_PCMPESTRM})
+    for (const char *ops : {"x,x,i", "x,m,i"})
+      f.push_back({m, ops, 128, 128});
   // SSSE3 / SSE4.1.
   for (ZydisMnemonic m :
        {ZYDIS_MNEMONIC_PSHUFB, ZYDIS_MNEMONIC_PABSB, ZYDIS_MNEMONIC_PABSW,
@@ -1482,6 +1494,9 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
     std::memset(&req, 0, sizeof(req));
     req.machine_mode = ZYDIS_MACHINE_MODE_LONG_64;
     req.mnemonic = form.mnemonic;
+    // AVX-512-only instructions: EVEX (the default leaves it out).
+    if (form.mnemonic == ZYDIS_MNEMONIC_VPMULLQ)
+      req.allowed_encodings = ZYDIS_ENCODABLE_ENCODING_EVEX;
     Encoded enc;
     // Memory base: any GPR but rsp; data registers avoid it.
     unsigned base = rng() % 15;
@@ -1587,6 +1602,10 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
         o.type = ZYDIS_OPERAND_TYPE_REGISTER;
         o.reg.value = ZYDIS_REGISTER_CL;
         break;
+      case 'k': // EVEX opmask operand: k0, no masking
+        o.type = ZYDIS_OPERAND_TYPE_REGISTER;
+        o.reg.value = ZYDIS_REGISTER_K0;
+        break;
       case 'x':
       case 'y':
         o.type = ZYDIS_OPERAND_TYPE_REGISTER;
@@ -1594,7 +1613,8 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
         o.reg.value = ZydisRegisterEncode(
             parts[i].front() == 'x' ? ZYDIS_REGCLASS_XMM : ZYDIS_REGCLASS_YMM,
             enc.xmm[i]);
-        o.reg.is4 = i == 3; // vblendvps etc.: register in imm[7:4]
+        // vblendvps etc.: register in imm[7:4] (not EVEX forms with k0)
+        o.reg.is4 = i == 3 && parts[1] != "k";
         break;
       case '1':
         o.type = ZYDIS_OPERAND_TYPE_IMMEDIATE;
@@ -1622,7 +1642,9 @@ std::optional<Encoded> encodeForm(const Form &form, std::mt19937_64 &rng) {
       continue;
     if (insn.cpu_flags)
       enc.undefinedFlags = insn.cpu_flags->undefined;
-    enc.vex = insn.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX;
+    // VEX and EVEX (AVX-512) code: Unicorn cannot run it.
+    enc.vex = insn.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX ||
+              insn.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX;
     // Shifts/rotates: OF is architecturally undefined unless the count is 1.
     bool shiftLike = form.mnemonic == ZYDIS_MNEMONIC_SHL ||
                      form.mnemonic == ZYDIS_MNEMONIC_SHR ||
@@ -1810,6 +1832,11 @@ std::vector<Form> avxForms() {
     add(m, "y,y,y", 256);
     add(m, "y,y,m", 256, 256);
   }
+  // AVX-512DQ, unmasked on xmm/ymm 0-15 (EVEX; needs a host with it).
+  add(ZYDIS_MNEMONIC_VPMULLQ, "x,k,x,x", 128);
+  add(ZYDIS_MNEMONIC_VPMULLQ, "x,k,x,m", 128, 128);
+  add(ZYDIS_MNEMONIC_VPMULLQ, "y,k,y,y", 256);
+  add(ZYDIS_MNEMONIC_VPMULLQ, "y,k,y,m", 256, 256);
   for (ZydisMnemonic m :
        {ZYDIS_MNEMONIC_VPERMILPS, ZYDIS_MNEMONIC_VPERMILPD}) {
     add(m, "x,x,i", 128);

@@ -32,6 +32,8 @@ using namespace kraftwerk::x86;
 
 namespace {
 
+
+
 struct Insn {
   uint64_t addr = 0;
   ZydisDecodedInstruction insn;
@@ -82,6 +84,31 @@ struct Insn {
     return next() + o.imm.value.u;
   }
 };
+
+/// EVEX (AVX-512) instructions are lifted only in the form the machine
+/// state can hold: no opmask (k1-k7), no embedded broadcast or rounding,
+/// and only xmm0-15/ymm0-15 operands (no zmm, no xmm16-31).
+bool unsupportedEvex(const Insn &in) {
+  if (in.insn.encoding != ZYDIS_INSTRUCTION_ENCODING_EVEX)
+    return false;
+  if (in.insn.avx.mask.reg != ZYDIS_REGISTER_NONE &&
+      in.insn.avx.mask.reg != ZYDIS_REGISTER_K0)
+    return true;
+  if (in.insn.avx.broadcast.mode != ZYDIS_BROADCAST_MODE_INVALID ||
+      in.insn.avx.rounding.mode != ZYDIS_ROUNDING_MODE_INVALID)
+    return true;
+  for (unsigned i = 0; i < in.insn.operand_count; ++i) {
+    if (in.ops[i].type != ZYDIS_OPERAND_TYPE_REGISTER)
+      continue;
+    ZydisRegister r = in.ops[i].reg.value;
+    if ((r >= ZYDIS_REGISTER_XMM16 && r <= ZYDIS_REGISTER_XMM31) ||
+        (r >= ZYDIS_REGISTER_YMM16 && r <= ZYDIS_REGISTER_YMM31) ||
+        (r >= ZYDIS_REGISTER_ZMM0 && r <= ZYDIS_REGISTER_ZMM31) ||
+        (r >= ZYDIS_REGISTER_K1 && r <= ZYDIS_REGISTER_K7))
+      return true;
+  }
+  return false;
+}
 
 class FunctionLifter {
 public:
@@ -156,6 +183,19 @@ FunctionLifter::Decoded FunctionLifter::decodeAt(uint64_t addr) {
                                   in.insn.operand_count_visible, buf,
                                   sizeof(buf), addr, nullptr);
   in.text = buf;
+  // EVEX without masking: drop the k0 operand, so the operands line up
+  // with the VEX form the semantics are written for.
+  if (in.insn.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX)
+    for (unsigned i = 0; i < in.insn.operand_count; ++i)
+      if (in.ops[i].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+          in.ops[i].reg.value == ZYDIS_REGISTER_K0) {
+        for (unsigned j = i; j + 1 < in.insn.operand_count; ++j)
+          in.ops[j] = in.ops[j + 1];
+        --in.insn.operand_count;
+        if (i < in.insn.operand_count_visible)
+          --in.insn.operand_count_visible;
+        break;
+      }
   insns.emplace(addr, std::move(in));
   return Decoded::Ok;
 }
@@ -354,7 +394,7 @@ LogicalResult FunctionLifter::emitBlock(uint64_t leader, Block *block) {
       return emitRepString(in, block, state, sb);
     sb.begin(addr, in.insn, in.ops, loc);
     bool sysInt = in.insn.mnemonic == ZYDIS_MNEMONIC_INT && !in.isFastFail();
-    if (sysInt || !liftInstruction(sb, in.insn.mnemonic)) {
+    if (sysInt || unsupportedEvex(in) || !liftInstruction(sb, in.insn.mnemonic)) {
       if (opts.stubUntranslatable && !opts.onUnsupported) {
         // Continue at this instruction, outside what is lifted.
         Value c = arith::ConstantOp::create(

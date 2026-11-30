@@ -110,6 +110,10 @@ def fptosi : SemOp<"fptosi">;       // (fptosi W, F): truncating, indefinite
 def fpconv : SemOp<"fpconv">;       // (fpconv FW, F); FW 16 = half
 def fptohalf : SemOp<"fpToHalf">;   // (fptohalf IMM, F): vcvtps2ph
 def crc32c : SemOp<"crc32c">;       // (crc32c CRC32, DATA)
+// (intrin "KIND", W, ARGS...): a W-bit result of an x86 operation that LLVM
+// has an intrinsic for (AES-NI, SSE4.2 string compares); a mach.opaque
+// "x86.KIND" that MachToLLVM lowers to the intrinsic.
+def intrin : SemOp<"intrin">;
 def cpuid : SemOp<"cpuid">;         // (cpuid EAX, ECX): i128 eax|ebx|ecx|edx
 def xgetbv : SemOp<"xgetbv">;       // (xgetbv ECX): i64 edx:eax
 def rdtsc : SemOp<"rdtsc">;         // (rdtsc): i64 edx:eax

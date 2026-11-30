@@ -569,6 +569,47 @@ def : Sem<["movmskps"], [(set (op 0), (zextto 0,
 def : Sem<["movmskpd"], [(set (op 0), (zextto 0,
                            (lanes 64, $x, (op 1), (testbit $x, 63))))]>;
 
+//===--- AES-NI, SSE4.2 string compares (LLVM intrinsics) -------------------===//
+
+foreach k = ["aesenc", "aesenclast", "aesdec", "aesdeclast"] in
+  def : Sem<[k], [(set (op 0), (intrin k, 128, (op 0), (op 1)))]>;
+def : Sem<["aesimc"], [(set (op 0), (intrin "aesimc", 128, (op 1)))]>;
+def : Sem<["aeskeygenassist"],
+          [(set (op 0), (intrin "aeskeygenassist", 128, (op 1), (op 2)))]>;
+
+// pcmp[ie]str[im]: the index (ecx) or mask (xmm0) and the flags, each from
+// its intrinsic; AF and PF are cleared.
+def : Sem<["pcmpistri"], [
+  (set (reg RCX, 32), (intrin "pcmpistri", 32, (op 0), (op 1), (op 2))),
+  (set (flag CF), (trunc 1, (intrin "pcmpistric", 32, (op 0), (op 1), (op 2)))),
+  (set (flag ZF), (trunc 1, (intrin "pcmpistriz", 32, (op 0), (op 1), (op 2)))),
+  (set (flag SF), (trunc 1, (intrin "pcmpistris", 32, (op 0), (op 1), (op 2)))),
+  (set (flag OF), (trunc 1, (intrin "pcmpistrio", 32, (op 0), (op 1), (op 2)))),
+  (set (flag AF), (cst 0, 1)), (set (flag PF), (cst 0, 1))]>;
+def : Sem<["pcmpistrm"], [
+  (set (xmm 0), (intrin "pcmpistrm", 128, (op 0), (op 1), (op 2))),
+  (set (flag CF), (trunc 1, (intrin "pcmpistric", 32, (op 0), (op 1), (op 2)))),
+  (set (flag ZF), (trunc 1, (intrin "pcmpistriz", 32, (op 0), (op 1), (op 2)))),
+  (set (flag SF), (trunc 1, (intrin "pcmpistris", 32, (op 0), (op 1), (op 2)))),
+  (set (flag OF), (trunc 1, (intrin "pcmpistrio", 32, (op 0), (op 1), (op 2)))),
+  (set (flag AF), (cst 0, 1)), (set (flag PF), (cst 0, 1))]>;
+def : Sem<["pcmpestri"], [
+  (bind $la, (reg RAX, 32)), (bind $ld, (reg RDX, 32)),
+  (set (reg RCX, 32), (intrin "pcmpestri", 32, (op 0), $la, (op 1), $ld, (op 2))),
+  (set (flag CF), (trunc 1, (intrin "pcmpestric", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag ZF), (trunc 1, (intrin "pcmpestriz", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag SF), (trunc 1, (intrin "pcmpestris", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag OF), (trunc 1, (intrin "pcmpestrio", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag AF), (cst 0, 1)), (set (flag PF), (cst 0, 1))]>;
+def : Sem<["pcmpestrm"], [
+  (bind $la, (reg RAX, 32)), (bind $ld, (reg RDX, 32)),
+  (set (xmm 0), (intrin "pcmpestrm", 128, (op 0), $la, (op 1), $ld, (op 2))),
+  (set (flag CF), (trunc 1, (intrin "pcmpestric", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag ZF), (trunc 1, (intrin "pcmpestriz", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag SF), (trunc 1, (intrin "pcmpestris", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag OF), (trunc 1, (intrin "pcmpestrio", 32, (op 0), $la, (op 1), $ld, (op 2)))),
+  (set (flag AF), (cst 0, 1)), (set (flag PF), (cst 0, 1))]>;
+
 //===--- SSSE3 / SSE4.1 -----------------------------------------------------===//
 
 // pshufb: byte i = 0 if bit 7 of the selector is set, else src[sel & 15].
@@ -779,6 +820,10 @@ def : Sem<["blendvpd"], [(set (op 0), (blendv 64, (op 0), (op 1), (xmm 0)))]>;
 // an XMM destination zero bits 128..255.
 
 def : Sem<["vzeroupper"], [(zeroupper)]>;
+// AVX-512DQ forms the lifter accepts (unmasked, xmm/ymm 0-15; see
+// unsupportedEvex): the low 64 bits of each 64-bit lane product.
+def : Sem<["vpmullq"], [(set (op 0), (lanes 64, $x, $y, (op 1), (op 2),
+                                           (mul $x, $y)))]>;
 def : Sem<["vzeroall"], [(zeroall)]>;
 
 // 256-bit forms that widen or narrow across the halves.

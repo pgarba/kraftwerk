@@ -9,7 +9,8 @@
 //                              | (acc R) | (flag F)
 //   (setif TARGET, COND, EXPR) write TARGET only if COND (setter + "If")
 //   (STMT args...)             any SemOp with IsStmt = 1
-// EXPR is a SemOp dag, $x, an int literal, or a Reg/FlagK/FOp/CC def. In
+// EXPR is a SemOp dag, $x, an int literal, a string literal (passed as a C
+// string), or a Reg/FlagK/FOp/CC def. In
 // SemOps with LiteralsAsLike = 1, an int literal becomes a constant of the
 // type of the first non-literal argument.
 //
@@ -214,6 +215,8 @@ private:
         return "sb.cst(" + lit + ", " + like.str() + ")";
       return lit;
     }
+    if (const auto *str = dyn_cast<StringInit>(init))
+      return "\"" + str->getValue().str() + "\"";
     if (isa<UnsetInit>(init))
       PrintFatalError(sem->getLoc(), "unset value");
     if (const auto *d = dyn_cast<DefInit>(init)) {
