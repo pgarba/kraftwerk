@@ -1569,6 +1569,81 @@ virtualCallPrototype(llvm::CallInst *c, llvm::Value *target,
   return std::make_pair(*proto, proto->name);
 }
 
+/// C view: addresses computed from a pointer parameter as integers
+/// (`inttoptr(ptrtoint(%p) + C)`) become `getelementptr i8, ptr %p, C`;
+/// when the parameter's declared type points to a known struct, they are
+/// named after its fields (`%info.dwFlags`). Returns the number rewritten.
+unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
+                          const std::vector<std::pair<std::string, CType>> &paramTypes,
+                          x86::Convention conv) {
+  llvm::Function *f = m.getFunction(name);
+  if (!f || f->isDeclaration())
+    return 0;
+  const PrototypeDB &db = PrototypeDB::forConvention(conv);
+  unsigned n = 0;
+  for (llvm::Argument &a : f->args()) {
+    if (!a.getType()->isPointerTy())
+      continue;
+    const RecordType *rec = nullptr;
+    if (a.getArgNo() < paramTypes.size() && !paramTypes[a.getArgNo()].second.spelling.empty())
+      rec = db.recordForType(paramTypes[a.getArgNo()].second.spelling, true);
+    // Parameters the header leaves unnamed carry their register's name;
+    // their fields are named after the struct instead.
+    std::string base = a.getName().str();
+    static const std::set<std::string> regNames = {
+        "rcx", "rdx", "r8", "r9", "rdi", "rsi", "xmm0", "xmm1", "xmm2", "xmm3"};
+    if (rec && regNames.count(base))
+      base = rec->name;
+    auto fieldName = [&](int64_t off) -> std::string {
+      if (!rec || off < 0 || off >= int64_t(rec->size))
+        return "";
+      for (const RecordField &fd : rec->fields)
+        if (fd.bitOffset == off * 8 && !fd.name.empty())
+          return base + "." + fd.name;
+      return "";
+    };
+    std::vector<llvm::PtrToIntInst *> casts;
+    for (llvm::User *u : a.users())
+      if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(u))
+        casts.push_back(pi);
+    for (llvm::PtrToIntInst *pi : casts) {
+      std::vector<std::pair<llvm::IntToPtrInst *, int64_t>> sites;
+      for (llvm::User *u : pi->users()) {
+        if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(u)) {
+          sites.push_back({ip, 0});
+          continue;
+        }
+        auto *add = llvm::dyn_cast<llvm::BinaryOperator>(u);
+        auto *k = add && add->getOpcode() == llvm::Instruction::Add
+                      ? llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))
+                      : nullptr;
+        if (!k)
+          continue;
+        for (llvm::User *v : add->users())
+          if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(v))
+            sites.push_back({ip, k->getSExtValue()});
+      }
+      for (auto [ip, off] : sites) {
+        llvm::Value *r = &a;
+        if (off) {
+          llvm::IRBuilder<> b(ip);
+          r = b.CreateGEP(b.getInt8Ty(), &a, b.getInt64(off), fieldName(off));
+        }
+        ip->replaceAllUsesWith(r);
+        ip->eraseFromParent();
+        ++n;
+      }
+    }
+  }
+  // Integer arithmetic left without users.
+  for (llvm::BasicBlock &bb : *f)
+    for (llvm::Instruction &i : llvm::make_early_inc_range(llvm::reverse(bb)))
+      if ((llvm::isa<llvm::PtrToIntInst>(i) || llvm::isa<llvm::BinaryOperator>(i)) &&
+          i.use_empty())
+        i.eraseFromParent();
+  return n;
+}
+
 /// C view of tail calls to imports (`jmp [iat slot]`): the
 /// `__kraftwerk_jump_indirect(target, state...)` + `unreachable` left in
 /// the C function becomes a typed call of the import and a return of its
@@ -2236,6 +2311,7 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
   if (req.wantLLVMOpt && optMod) {
     if (csig && conv && *conv != x86::Convention::None) {
       retypeFPParams(*optMod, name);
+      pointerParamGEPs(*optMod, name, csig->paramTypes, *conv);
       nameStructArgs(*optMod, *conv);
     }
     res.llvmOpt = printLLVM(*optMod, base);

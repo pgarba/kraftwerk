@@ -86,3 +86,12 @@ MS _Bool is_file(void *self, long junk) {
   void **vt = *(void ***)self;
   return !((exists_fn)vt[0])(self, junk);
 }
+
+// Exported under a C name the headers declare (void GetStartupInfoW(
+// LPSTARTUPINFOW)): stores through the parameter get field names.
+MS void get_startup(struct startup_info *si) __asm__("GetStartupInfoW");
+MS void get_startup(struct startup_info *si) {
+  si->cb = sizeof *si;
+  si->flags = 0x100;
+  si->show_window = 1;
+}

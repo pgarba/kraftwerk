@@ -87,3 +87,12 @@
 # VCALL: define i8 @"?isFile@QFileInfo@@QEBA_NXZ"(ptr %this)
 # VCALL: %"vfn.QFileInfo::exists" = inttoptr
 # VCALL: call i8 %"vfn.QFileInfo::exists"(ptr nonnull %this)
+
+# A function exported under a C name the headers declare: its pointer
+# parameter is a pointer, and accesses through it are named after the
+# struct's fields.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64"}' | FileCheck %s --check-prefix=PARAM
+# PARAM: define void @GetStartupInfoW(ptr %rcx)
+# PARAM: store i32 104, ptr %rcx
+# PARAM: %_STARTUPINFOW.dwFlags = getelementptr i8, ptr %rcx, i64 60
+# PARAM: store i32 256, ptr %_STARTUPINFOW.dwFlags
