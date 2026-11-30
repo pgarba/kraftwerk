@@ -95,3 +95,13 @@ MS void get_startup(struct startup_info *si) {
   si->flags = 0x100;
   si->show_window = 1;
 }
+
+// A global struct passed to CreateProcessW: a named object with named
+// fields.
+struct startup_info g_startup;
+MS int spawn_global(unsigned short *cmd) {
+  g_startup.cb = sizeof g_startup;
+  g_startup.flags = 1;
+  char pi[24];
+  return ((create_process_fn)__kraftwerk_iat[5])(0, cmd, 0, 0, 0, 0, 0, 0, &g_startup, pi);
+}

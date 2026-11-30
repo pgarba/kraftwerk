@@ -1480,6 +1480,78 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
                         rec->name + (n ? std::to_string(n + 1) : "")});
       }
     }
+    // Globals passed as struct pointers (a constant address): a named
+    // external object, and constant addresses inside it as named fields.
+    struct GlobalObj {
+      uint64_t addr;
+      const RecordType *rec;
+      llvm::GlobalVariable *gv;
+    };
+    std::vector<GlobalObj> globals;
+    auto constAddr = [](llvm::Value *v) -> std::optional<uint64_t> {
+      if (auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(v))
+        if (ce->getOpcode() == llvm::Instruction::IntToPtr)
+          if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(ce->getOperand(0)))
+            return k->getZExtValue();
+      return std::nullopt;
+    };
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
+      llvm::Function *callee = c ? c->getCalledFunction() : nullptr;
+      if (!callee || !callee->isDeclaration())
+        continue;
+      auto proto = db.function(callee->getName());
+      if (!proto)
+        continue;
+      for (unsigned a = 0; a < c->arg_size() && a < proto->params.size(); ++a) {
+        const CType &t = proto->params[a].second;
+        auto addr = constAddr(c->getArgOperand(a));
+        const RecordType *rec =
+            t.pointer && addr ? db.recordForType(t.spelling, true) : nullptr;
+        if (!rec || rec->fields.empty())
+          continue;
+        bool dup = false;
+        for (const GlobalObj &g : globals)
+          dup |= g.addr == *addr;
+        if (dup)
+          continue;
+        std::string gname = rec->name + "_" + llvm::utohexstr(*addr, true);
+        llvm::GlobalVariable *gv = m.getGlobalVariable(gname);
+        if (!gv)
+          gv = new llvm::GlobalVariable(
+              m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), rec->size),
+              false, llvm::GlobalValue::ExternalLinkage, nullptr, gname);
+        globals.push_back({*addr, rec, gv});
+      }
+    }
+    for (llvm::Instruction &i : llvm::instructions(f))
+      for (llvm::Use &u : i.operands()) {
+        auto addr = constAddr(u.get());
+        if (!addr || llvm::isa<llvm::PHINode>(i))
+          continue;
+        for (const GlobalObj &g : globals) {
+          if (*addr < g.addr || *addr >= g.addr + g.rec->size)
+            continue;
+          int64_t rel = int64_t(*addr - g.addr);
+          llvm::Value *r = g.gv;
+          if (rel) {
+            std::string field;
+            for (const RecordField &fd : g.rec->fields)
+              if (fd.bitOffset == rel * 8 && !fd.name.empty())
+                field = fd.name;
+            // An instruction, not a folded constant: it carries the name.
+            llvm::Type *i8 = llvm::Type::getInt8Ty(m.getContext());
+            r = llvm::GetElementPtrInst::Create(
+                i8, g.gv,
+                {llvm::ConstantInt::get(llvm::Type::getInt64Ty(m.getContext()), rel)},
+                g.gv->getName() + "." + (field.empty() ? std::to_string(rel) : field),
+                i.getIterator());
+          }
+          u.set(r);
+          ++named;
+          break;
+        }
+      }
     if (objs.empty())
       continue;
     for (llvm::Instruction &i : llvm::instructions(f)) {
