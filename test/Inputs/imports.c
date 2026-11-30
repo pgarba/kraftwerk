@@ -71,3 +71,18 @@ MS int spawn(unsigned short *cmd) {
   char pi[24];
   return ((create_process_fn)__kraftwerk_iat[5])(0, cmd, 0, 0, 0, 0, 0, 0, &si, pi);
 }
+
+// Calls the mangled export: typed with its prototype, under its readable
+// name.
+MS int check(void *f) { return file_exists(f, 7) ? 3 : 4; }
+
+// QFileInfo's vftable (slot 0: QFileInfo::exists) and a QFileInfo method
+// calling slot 0 on `this`: a typed call through the slot.
+void *qfileinfo_vftable[2] __asm__("??_7QFileInfo@@6B@") = {(void *)file_exists, 0};
+typedef MS _Bool (*exists_fn)(void *, long);
+MS __attribute__((noinline)) _Bool is_file(void *self, long junk)
+    __asm__("?isFile@QFileInfo@@QEBA_NXZ");
+MS _Bool is_file(void *self, long junk) {
+  void **vt = *(void ***)self;
+  return !((exists_fn)vt[0])(self, junk);
+}

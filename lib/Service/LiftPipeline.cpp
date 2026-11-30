@@ -50,6 +50,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FormattedStream.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
@@ -556,6 +557,50 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     }
   };
 
+  // Methods: the mangled class of `this` ("?f@Class@@..." -> "Class") and
+  // its vftable ("??_7Class@@6B@"), for virtual calls on `this`.
+  std::optional<uint64_t> thisVftable;
+  bool thisClass = false;
+  if (auto entryAttr = fn->getAttrOfType<IntegerAttr>("kraftwerk.entry"))
+    if (auto sym = image.symbolAt(entryAttr.getValue().getZExtValue());
+        sym && llvm::StringRef(*sym).starts_with("?") &&
+        !llvm::StringRef(*sym).starts_with("??"))
+      if (auto own = prototypeFromMangledName(*sym); own && own->hasThis) {
+        llvm::StringRef rest = llvm::StringRef(*sym).drop_front(1);
+        size_t at = rest.find('@'), end = rest.find("@@");
+        if (at != llvm::StringRef::npos && end != llvm::StringRef::npos && at < end) {
+          std::string cls = rest.slice(at + 1, end).str();
+          thisVftable = image.symbolAddress("??_7" + cls + "@@6B@");
+          thisClass = thisVftable.has_value();
+        }
+      }
+  Value entryThis = intArgs.empty() ? Value() : entry.getArgument(intArgs[0]);
+  // target = load(load(this) + N): the function in slot N of the vftable.
+  auto virtualTarget = [&](Value target) -> std::optional<uint64_t> {
+    auto ld = target.getDefiningOp<mach::LoadOp>();
+    if (!ld || !thisVftable)
+      return std::nullopt;
+    Value addr = ld.getAddr();
+    int64_t off = 0;
+    if (auto add = addr.getDefiningOp<arith::AddIOp>()) {
+      IntegerAttr k;
+      if (!matchPattern(add.getRhs(), m_Constant(&k)))
+        return std::nullopt;
+      off = k.getValue().getSExtValue();
+      addr = add.getLhs();
+    }
+    auto vptr = addr.getDefiningOp<mach::LoadOp>();
+    if (!vptr || vptr.getAddr() != entryThis || off < 0 || off % 8)
+      return std::nullopt;
+    llvm::ArrayRef<uint8_t> b = image.bytesAt(*thisVftable + uint64_t(off));
+    if (b.size() < 8)
+      return std::nullopt;
+    uint64_t fnAddr = llvm::support::endian::read64le(b.data());
+    if (!fnAddr)
+      return std::nullopt;
+    return fnAddr;
+  };
+
   // The summary of a call or tail-call target, if known and trustworthy.
   // Records how the target was treated for the diagnostics.
   auto calleeSummary = [&](Value target,
@@ -579,6 +624,19 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         s = importSummary(*imp, conv);
       }
     }
+    // A virtual call on `this` in a method of class C: `call [[this] + N]`
+    // goes to slot N/8 of C's vftable or of an override, which has the
+    // same prototype. Only a slot function with a prototype of its own is
+    // used (not pure-virtual stubs).
+    if (!s && !importAttr && thisClass)
+      if (auto slotFn = virtualTarget(target)) {
+        if (auto p = ownPrototype(image, *slotFn, conv)) {
+          s = summaryFromPrototype(*p, conv);
+          s->source = "virtual: " + p->text();
+          key = *slotFn;
+          label = "vcall";
+        }
+      }
     static const bool debug = getenv("KRAFTWERK_SIG_DEBUG") != nullptr;
     if (debug && (!s || !s->complete)) {
       std::string why = !label.empty()  ? "import " + label
@@ -1171,7 +1229,9 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
 /// false (nothing changed) for what it cannot type: SysV records passed by
 /// value, x87 long double.
 llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
-                                x86::Convention conv, llvm::StringRef import) {
+                                x86::Convention conv, llvm::StringRef import,
+                                llvm::Value *indirectTarget = nullptr,
+                                llvm::StringRef overloadName = "") {
   using namespace x86;
   bool win = conv == Convention::Win64;
   llvm::LLVMContext &ctx = c->getContext();
@@ -1274,12 +1334,27 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   if (!retTy)
     return nullptr;
   auto *fty = llvm::FunctionType::get(retTy, types, proto.variadic);
-  std::string sym = llvm::StringRef(import).rsplit('!').second.str();
-  if (sym.empty())
-    sym = import.str();
-  llvm::FunctionCallee callee = m.getOrInsertFunction(sym, fty);
-  llvm::CallInst *nc = b.CreateCall(fty, callee.getCallee(), args,
-                                    retTy->isVoidTy() ? "" : "ret");
+  llvm::CallInst *nc;
+  if (indirectTarget) {
+    // A call through a function pointer (a vftable slot) with the slot's
+    // prototype.
+    llvm::Value *fp = indirectTarget->getType()->isPointerTy()
+                          ? indirectTarget
+                          : b.CreateIntToPtr(indirectTarget, ptr);
+    nc = b.CreateCall(fty, fp, args, retTy->isVoidTy() ? "" : "ret");
+  } else {
+    std::string sym = llvm::StringRef(import).rsplit('!').second.str();
+    if (sym.empty())
+      sym = import.str();
+    // Overloads share a readable name: another type under it takes the
+    // exact (mangled) name.
+    if (llvm::Function *ex = m.getFunction(sym);
+        ex && ex->getFunctionType() != fty && !overloadName.empty())
+      sym = overloadName.str();
+    llvm::FunctionCallee callee = m.getOrInsertFunction(sym, fty);
+    nc = b.CreateCall(fty, callee.getCallee(), args,
+                      retTy->isVoidTy() ? "" : "ret");
+  }
   nc->setDebugLoc(c->getDebugLoc());
 
   // The result in the state: rax for integers and pointers, xmm0 for
@@ -1439,6 +1514,61 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
   return named;
 }
 
+/// In the C view of a method `?f@Class@@...` whose first parameter is
+/// `this`: if `target` is `load(inttoptr(load(this) + N))`, the prototype
+/// of the function in slot N of Class's vftable and its name.
+std::optional<std::pair<Prototype, std::string>>
+virtualCallPrototype(llvm::CallInst *c, llvm::Value *target,
+                     const BinaryImage &image, x86::Convention conv) {
+  llvm::Function *f = c->getFunction();
+  llvm::StringRef fname = f->getName();
+  if (!fname.starts_with("?") || fname.starts_with("??") || f->arg_empty() ||
+      f->getArg(0)->getName() != "this")
+    return std::nullopt;
+  llvm::StringRef rest = fname.drop_front(1);
+  size_t at = rest.find('@'), end = rest.find("@@");
+  if (at == llvm::StringRef::npos || end == llvm::StringRef::npos || at >= end)
+    return std::nullopt;
+  auto vft = image.symbolAddress(("??_7" + rest.slice(at + 1, end) + "@@6B@").str());
+  if (!vft)
+    return std::nullopt;
+  auto *ld = llvm::dyn_cast<llvm::LoadInst>(target);
+  if (!ld)
+    return std::nullopt;
+  llvm::Value *p = ld->getPointerOperand();
+  if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(p))
+    p = ip->getOperand(0);
+  else
+    return std::nullopt;
+  int64_t off = 0;
+  if (auto *add = llvm::dyn_cast<llvm::BinaryOperator>(p);
+      add && add->getOpcode() == llvm::Instruction::Add)
+    if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1))) {
+      off = k->getSExtValue();
+      p = add->getOperand(0);
+    }
+  auto *vptr = llvm::dyn_cast<llvm::LoadInst>(p);
+  if (!vptr || off < 0 || off % 8)
+    return std::nullopt;
+  llvm::Value *obj = vptr->getPointerOperand();
+  if (auto *ip = llvm::dyn_cast<llvm::IntToPtrInst>(obj))
+    if (auto *pi = llvm::dyn_cast<llvm::PtrToIntInst>(ip->getOperand(0)))
+      obj = pi->getOperand(0);
+  if (obj != f->getArg(0))
+    return std::nullopt;
+  llvm::ArrayRef<uint8_t> b = image.bytesAt(*vft + uint64_t(off));
+  if (b.size() < 8)
+    return std::nullopt;
+  uint64_t slotFn = llvm::support::endian::read64le(b.data());
+  auto sym = image.symbolAt(slotFn);
+  if (!sym)
+    return std::nullopt;
+  auto proto = PrototypeDB::forConvention(conv).function(*sym);
+  if (!proto)
+    return std::nullopt;
+  return std::make_pair(*proto, proto->name);
+}
+
 /// C view of tail calls to imports (`jmp [iat slot]`): the
 /// `__kraftwerk_jump_indirect(target, state...)` + `unreachable` left in
 /// the C function becomes a typed call of the import and a return of its
@@ -1548,6 +1678,22 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     if (auto *k = llvm::dyn_cast<llvm::ConstantInt>(target)) {
       uint64_t a = k->getZExtValue();
       std::string user = nameOf ? nameOf(a) : std::string();
+      // A function with a prototype of its own (C++ mangling, or a C name
+      // the headers declare): a typed call under its symbol (or the user's
+      // name for it).
+      if (conv != Convention::None)
+        if (auto own = ownPrototype(image, a, conv)) {
+          std::string sym = *image.symbolAt(a);
+          // The user's name if they gave one, else the readable qualified
+          // name ("QMutex::lock").
+          std::string callName = !user.empty() && user != sym ? sanitize(user)
+                                 : !own->name.empty()          ? own->name
+                                                               : sym;
+          if (typedImportCall(c, *own, conv, callName, nullptr, sym)) {
+            ++rewritten;
+            continue;
+          }
+        }
       if (!user.empty())
         name = sanitize(user);
       else if (auto sym = image.symbolAt(a))
@@ -1567,12 +1713,30 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
               s = importSummary(*imp, conv);
               if (conv != Convention::None)
                 if (auto proto = PrototypeDB::forConvention(conv).function(*imp))
-                  if (typedImportCall(c, *proto, conv, *imp)) {
+                  if (typedImportCall(c, *proto, conv,
+                                      proto->source.find("mangling") != std::string::npos
+                                          ? proto->name
+                                          : std::string(*imp),
+                                      nullptr,
+                                      llvm::StringRef(*imp).rsplit('!').second)) {
                     ++rewritten;
                     continue;
                   }
             }
     }
+    // A virtual call on `this` in a method (`load(load(%this) + N)`): typed
+    // with the prototype of the function in that slot of the class's
+    // vftable (overrides share it), still called through the pointer.
+    if (name.empty() && conv != Convention::None)
+      if (auto vc = virtualCallPrototype(c, target, image, conv)) {
+        if (llvm::CallInst *nc =
+                typedImportCall(c, vc->first, conv, "", target)) {
+          if (auto *ti = llvm::dyn_cast<llvm::Instruction>(nc->getCalledOperand()))
+            ti->setName("vfn." + vc->second);
+          ++rewritten;
+          continue;
+        }
+      }
     if (s && !s->complete)
       s.reset();
     llvm::IRBuilder<> b(c);
@@ -1689,6 +1853,82 @@ std::optional<std::vector<std::string>> dropUnusedParams(llvm::Module &m,
   return names;
 }
 
+
+/// C view: vector-register parameters the function only reads as a float
+/// or double (`bitcast (trunc i128 %xmm0 to i64) to double`) become float
+/// or double parameters. Returns how many were retyped.
+unsigned retypeFPParams(llvm::Module &m, const std::string &name) {
+  llvm::Function *f = m.getFunction(name);
+  if (!f || f->isDeclaration())
+    return 0;
+  // Per argument: the bitcasts that give its float value (all uses).
+  std::vector<llvm::Type *> types;
+  std::vector<std::vector<llvm::Instruction *>> casts(f->arg_size());
+  unsigned changed = 0;
+  for (llvm::Argument &a : f->args()) {
+    llvm::Type *nt = a.getType();
+    if (a.getType()->isIntegerTy(128) && !a.use_empty()) {
+      llvm::Type *fpTy = nullptr;
+      bool ok = true;
+      std::vector<llvm::Instruction *> found;
+      for (llvm::User *u : a.users()) {
+        auto *tr = llvm::dyn_cast<llvm::TruncInst>(u);
+        unsigned bits = tr ? tr->getType()->getIntegerBitWidth() : 0;
+        ok &= bits == 32 || bits == 64;
+        if (!ok)
+          break;
+        for (llvm::User *v : tr->users()) {
+          auto *bc = llvm::dyn_cast<llvm::BitCastInst>(v);
+          llvm::Type *t = bc ? bc->getType() : nullptr;
+          ok &= t && t->isFloatingPointTy() && (!fpTy || fpTy == t);
+          if (!ok)
+            break;
+          fpTy = t;
+          found.push_back(bc);
+        }
+        if (!ok)
+          break;
+      }
+      // One float type, read at its own width (a float parameter read as
+      // double would be a different value).
+      if (ok && fpTy && !found.empty()) {
+        nt = fpTy;
+        casts[a.getArgNo()] = std::move(found);
+        ++changed;
+      }
+    }
+    types.push_back(nt);
+  }
+  if (!changed)
+    return 0;
+  auto *nf = llvm::Function::Create(
+      llvm::FunctionType::get(f->getReturnType(), types, false),
+      f->getLinkage(), "", &m);
+  nf->copyAttributesFrom(f);
+  nf->setAttributes(llvm::AttributeList());
+  nf->setSubprogram(f->getSubprogram());
+  f->setSubprogram(nullptr);
+  nf->splice(nf->begin(), f);
+  for (llvm::Argument &a : f->args()) {
+    llvm::Argument *na = nf->getArg(a.getArgNo());
+    na->setName(a.getName());
+    if (!casts[a.getArgNo()].empty()) {
+      for (llvm::Instruction *bc : casts[a.getArgNo()])
+        bc->replaceAllUsesWith(na);
+      for (llvm::Instruction *bc : casts[a.getArgNo()]) {
+        llvm::Instruction *tr = llvm::cast<llvm::Instruction>(bc->getOperand(0));
+        bc->eraseFromParent();
+        if (tr->use_empty())
+          tr->eraseFromParent();
+      }
+    } else {
+      a.replaceAllUsesWith(na);
+    }
+  }
+  f->eraseFromParent();
+  nf->setName(name);
+  return changed;
+}
 
 } // namespace
 
@@ -1994,8 +2234,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       res.diagnostics.push_back({0, "error", err});
   }
   if (req.wantLLVMOpt && optMod) {
-    if (csig && conv && *conv != x86::Convention::None)
+    if (csig && conv && *conv != x86::Convention::None) {
+      retypeFPParams(*optMod, name);
       nameStructArgs(*optMod, *conv);
+    }
     res.llvmOpt = printLLVM(*optMod, base);
   }
   res.ok = true;

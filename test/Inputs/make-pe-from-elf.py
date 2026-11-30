@@ -1,6 +1,7 @@
 # Wraps a statically linked x86-64 ELF executable into a PE32+ image for
 # tests (no PE linker needed): every PT_LOAD becomes a section at the same
-# virtual address, and every function symbol is exported by name.
+# virtual address, and every function symbol (and MSVC vftable, ??_7...) is
+# exported by name.
 #   make-pe-from-elf.py IN.elf OUT.exe [--imports DLL:name,name,...]
 # With --imports, the 8-byte slots of the array `__kraftwerk_iat` (one
 # more, zero, at its end) become that DLL's import address table: code that
@@ -43,7 +44,8 @@ for sh in shdrs:
         sym = data[strtab[4] + name_off:end].decode()
         if sym == "__kraftwerk_iat":
             iat_va = value
-        if info & 0xF != 2 or not value:  # STT_FUNC
+        # Functions, and MSVC vftables (data) so tests can name them.
+        if not value or not (info & 0xF == 2 or (info & 0xF == 1 and sym.startswith("??_7"))):
             continue
         funcs[sym] = value
 

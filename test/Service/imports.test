@@ -15,12 +15,13 @@
 # TWICE: call i32 @SetEvent(ptr
 # TWICE: declare {{.*}}i32 @SetEvent(ptr)
 
-# double arguments from the low halves of xmm0 and xmm1; the function
-# returns the double it computes in xmm0.
+# double arguments from the low halves of xmm0 and xmm1 (read only as
+# doubles, so double parameters); the function returns the double it
+# computes in xmm0.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"distance","abi":"win64"}' | FileCheck %s --check-prefix=HYPOT
-# HYPOT: define double @distance(i128 %xmm0, i128 %xmm1)
-# HYPOT: bitcast i64 %{{.*}} to double
-# HYPOT: %[[H:.*]] = tail call double @hypot(double %{{.*}}, double %{{.*}})
+# HYPOT: define double @distance(double %xmm0, double %xmm1)
+# HYPOT-NOT: bitcast
+# HYPOT: %[[H:.*]] = tail call double @hypot(double %xmm0, double %xmm1)
 # HYPOT: %[[D:.*]] = fadd double %[[H]], %[[H]]
 # HYPOT: ret double %[[D]]
 
@@ -76,3 +77,13 @@
 # STRUCT: store i32 1, ptr %_STARTUPINFOW.dwFlags
 # STRUCT: store i16 5, ptr %_STARTUPINFOW.wShowWindow
 # STRUCT: call i32 @CreateProcessW({{.*}}, ptr %_STARTUPINFOW, ptr %_PROCESS_INFORMATION)
+
+# Calls to a function with a prototype of its own are typed and use its
+# readable name; a virtual call on `this` in a method of a class with a
+# known vftable is typed with the slot's prototype.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"check","abi":"win64"}' | FileCheck %s --check-prefix=CALL
+# CALL: call i8 @"QFileInfo::exists"(ptr
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"?isFile@QFileInfo@@QEBA_NXZ","abi":"win64"}' | FileCheck %s --check-prefix=VCALL
+# VCALL: define i8 @"?isFile@QFileInfo@@QEBA_NXZ"(ptr %this)
+# VCALL: %"vfn.QFileInfo::exists" = inttoptr
+# VCALL: call i8 %"vfn.QFileInfo::exists"(ptr nonnull %this)
