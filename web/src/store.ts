@@ -59,7 +59,7 @@ export interface State {
   future: bigint[];
   liftOptions: LiftOptions;
   lift: LiftState | null;
-  outputTab: 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag';
+  outputTab: 'c' | 'mach' | 'llvm' | 'llvmOpt' | 'asm' | 'diag';
   theme: ThemeName;
   agent: AgentConfig | null;
   chat: ChatMessage[];

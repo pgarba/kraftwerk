@@ -62,6 +62,8 @@ struct LiftResult {
   bool ok = false;
   std::string error;
   TextView mach, llvm, llvmOpt, assembly;
+  /// C of the C view (needs `abi`; empty otherwise).
+  TextView pseudoC;
   std::vector<LiftDiagnostic> diagnostics;
   x86::ResolveStats stats;
   unsigned instructions = 0;   // lifted instructions (distinct addresses)

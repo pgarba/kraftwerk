@@ -21,6 +21,7 @@ add_mlir_library(KraftwerkService
   LLVMMBA.cpp
   Patcher.cpp
   Prototypes.cpp
+  PseudoC.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c
   Session.cpp
   Tools.cpp

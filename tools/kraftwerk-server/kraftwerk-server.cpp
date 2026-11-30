@@ -1731,6 +1731,7 @@ void addRoutes(httplib::Server &svr) {
                       {"llvm", viewJson(r.llvm)},
                       {"llvmOpt", viewJson(r.llvmOpt)},
                       {"asm", viewJson(r.assembly)},
+                      {"pseudoC", viewJson(r.pseudoC)},
                       {"diagnostics", std::move(diags)},
                       {"stats", json::Object{{"iterations", r.stats.iterations},
                                              {"tables", r.stats.tables},

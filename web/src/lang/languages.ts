@@ -118,7 +118,40 @@ const asmParser: StreamParser<{ seenMnemonic: boolean }> = {
 };
 
 export const mlirLanguage = StreamLanguage.define(mlirParser);
+const cKeywords = new Set([
+  'if', 'else', 'for', 'while', 'do', 'return', 'goto', 'switch', 'case', 'default', 'break',
+  'continue', 'sizeof', 'static', 'inline', 'const', 'volatile', 'struct', 'union', 'enum', 'typedef',
+  'extern', 'true', 'false',
+]);
+const cTypes = /^(?:void|bool|char|short|int|long|signed|unsigned|float|double|__int128|u?int(?:8|16|32|64)_t|uintptr_t|size_t)\b/;
+
+// Pseudo C (the printer from remill-ir2c): labels, calls, struct fields.
+const cParser: StreamParser<unknown> = {
+  name: 'c',
+  token(stream) {
+    if (stream.eatSpace()) return null;
+    if (stream.match('//')) { stream.skipToEnd(); return 'comment'; }
+    if (stream.match(/^\/\*.*?\*\//)) return 'comment';
+    if (stream.match(/^#\w+.*/)) return 'meta';
+    if (stream.sol() && stream.match(/^\w+:(?!:)/)) return 'labelName';
+    if (stream.match(/^"(?:[^"\\]|\\.)*"/)) return 'string';
+    if (stream.match(cTypes)) return 'typeName';
+    if (stream.match(/^-?0x[0-9a-fA-F]+\b|^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\b/)) return 'number';
+    if (stream.match(/^->|^[=,;()[\]{}<>*&|^!~+\-/%?:.]/)) return 'punctuation';
+    const m = stream.match(/^[A-Za-z_$?@][\w$?@]*(?:::[A-Za-z_~$][\w$]*)*/) as RegExpMatchArray | null;
+    if (m) {
+      if (cKeywords.has(m[0])) return 'keyword';
+      if (stream.match(/^\s*\(/, false)) return 'className'; // a call
+      return 'variableName';
+    }
+    stream.next();
+    return null;
+  },
+  languageData: { commentTokens: { line: '//' } },
+};
+
 export const llvmLanguage = StreamLanguage.define(llvmParser);
+export const cLanguage = StreamLanguage.define(cParser);
 export const asmLanguage = StreamLanguage.define(asmParser);
 
 export const highlightStyle = HighlightStyle.define([

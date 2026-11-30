@@ -2,6 +2,7 @@
 
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/PseudoC.h"
 #include "kraftwerk/Service/LLVMMBA.h"
 
 #include "kraftwerk/Conversion/Passes.h"
@@ -1521,6 +1522,7 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
           gv = new llvm::GlobalVariable(
               m, llvm::ArrayType::get(llvm::Type::getInt8Ty(m.getContext()), rec->size),
               false, llvm::GlobalValue::ExternalLinkage, nullptr, gname);
+        gv->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
         globals.push_back({*addr, rec, gv});
       }
     }
@@ -1541,11 +1543,14 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
                 field = fd.name;
             // An instruction, not a folded constant: it carries the name.
             llvm::Type *i8 = llvm::Type::getInt8Ty(m.getContext());
-            r = llvm::GetElementPtrInst::Create(
+            auto *gep = llvm::GetElementPtrInst::Create(
                 i8, g.gv,
                 {llvm::ConstantInt::get(llvm::Type::getInt64Ty(m.getContext()), rel)},
                 g.gv->getName() + "." + (field.empty() ? std::to_string(rel) : field),
                 i.getIterator());
+            if (!field.empty())
+              gep->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
+            r = gep;
           }
           u.set(r);
           ++named;
@@ -1578,6 +1583,9 @@ unsigned nameStructArgs(llvm::Module &m, x86::Convention conv) {
           i.setName(o.var + "." + field);
         else
           i.setName(o.var + "+" + std::to_string(rel / 8));
+        // For the pseudo C: printed as the object / field by name.
+        if (rel == 0 || !field.empty())
+          i.setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
         ++named;
         break;
       }
@@ -1659,19 +1667,14 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
     const RecordType *rec = nullptr;
     if (a.getArgNo() < paramTypes.size() && !paramTypes[a.getArgNo()].second.spelling.empty())
       rec = db.recordForType(paramTypes[a.getArgNo()].second.spelling, true);
-    // Parameters the header leaves unnamed carry their register's name;
-    // their fields are named after the struct instead.
+    // Fields through the pointer: "rcx->dwFlags".
     std::string base = a.getName().str();
-    static const std::set<std::string> regNames = {
-        "rcx", "rdx", "r8", "r9", "rdi", "rsi", "xmm0", "xmm1", "xmm2", "xmm3"};
-    if (rec && regNames.count(base))
-      base = rec->name;
     auto fieldName = [&](int64_t off) -> std::string {
       if (!rec || off < 0 || off >= int64_t(rec->size))
         return "";
       for (const RecordField &fd : rec->fields)
         if (fd.bitOffset == off * 8 && !fd.name.empty())
-          return base + "." + fd.name;
+          return base + "->" + fd.name;
       return "";
     };
     std::vector<llvm::PtrToIntInst *> casts;
@@ -1699,7 +1702,11 @@ unsigned pointerParamGEPs(llvm::Module &m, const std::string &name,
         llvm::Value *r = &a;
         if (off) {
           llvm::IRBuilder<> b(ip);
-          r = b.CreateGEP(b.getInt8Ty(), &a, b.getInt64(off), fieldName(off));
+          std::string fname = fieldName(off);
+          r = b.CreateGEP(b.getInt8Ty(), &a, b.getInt64(off), fname);
+          if (!fname.empty())
+            if (auto *gi = llvm::dyn_cast<llvm::Instruction>(r))
+              gi->setMetadata("kraftwerk.struct", llvm::MDNode::get(m.getContext(), {}));
         }
         ip->replaceAllUsesWith(r);
         ip->eraseFromParent();
@@ -2386,6 +2393,13 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
       pointerParamGEPs(*optMod, name, csig->paramTypes, *conv);
       nameStructArgs(*optMod, *conv);
     }
+    // Pseudo C of the C view (printer from remill-ir2c), before printLLVM
+    // strips the debug lines that give its lines their addresses.
+    if (csig)
+      if (llvm::Function *cf = optMod->getFunction(name); cf && !cf->isDeclaration()) {
+        PseudoC pc = printPseudoC(*cf, base);
+        res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
+      }
     res.llvmOpt = printLLVM(*optMod, base);
   }
   res.ok = true;

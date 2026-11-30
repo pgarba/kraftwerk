@@ -26,6 +26,8 @@ export interface Diagnostic { addr: Hex; kind: string; message: string }
 export interface LiftResult {
   done: true; ok: boolean; error: string; addr: Hex;
   mach: TextView; llvm: TextView; llvmOpt: TextView; asm: TextView;
+  /** Pseudo C of the C view (empty without an ABI). */
+  pseudoC?: TextView;
   diagnostics: Diagnostic[];
   stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number; provenBranches?: number; unresolved?: number };
   resolution?: Resolution | null;

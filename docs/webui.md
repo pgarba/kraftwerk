@@ -38,7 +38,7 @@ browser (web/, React SPA)  ──HTTP/JSON, SSE──▶  kraftwerk-server (C++)
 | Imports | Imports grouped by DLL with the number of references to their slot and the prototype (`/api/imports`; C++ names show the prototype from their mangling); filter by name, DLL or prototype; click: references in Xrefs, double-click: the slot. Calls and jumps through an import slot show its prototype as the listing comment. |
 | Exports | Exports with ordinal, address and prototype (`/api/exports`: from the mangling, the platform headers, or the analysis summary after Analyze all); forwarders with their target; click: the function. |
 | Hex | Offset, bytes, ASCII; section colours; follows the cursor; the selected instruction's bytes are highlighted. |
-| Output | Tabs: `mach`, LLVM IR, LLVM IR -O2, Assembly, Diagnostics. Clicking a line that carries an address moves the cursor, and the cursor highlights its lines. |
+| Output | Tabs: Pseudo C, `mach`, LLVM IR, LLVM IR -O2, Assembly, Diagnostics. Clicking a line that carries an address moves the cursor, and the cursor highlights its lines. |
 | Agent | Chat with the local model; tool calls as collapsible cards; addresses in answers can be clicked; Stop. |
 | Toolbar | Open binary, lift options (`abi`, `resolve`, `mba`, `-O`, emulate loader), Lift (F5), theme, agent settings. |
 
@@ -104,6 +104,13 @@ default):
 - Effect on Qt5Core's signatures (`--analyze`): functions with all eight argument registers 5572 -> 2218, incomplete signatures 1154 -> 422 (with the returned-rax fix below), calls to imports without a prototype 1845 -> 18. What is left is mostly indirect calls (vtables, function pointers: 3481 calls) and their cascade; `KRAFTWERK_SIG_DEBUG=1` prints every call treated as unknown and why.
 - Returned rax: a path that does not set rax returns the caller's value, which is not a read of the incoming rax (476 Qt5Core functions were marked incomplete for "reads rax on entry", now 8).
 - Licensing: Wine's headers are LGPL; prototypes and layouts are interface facts, but for a public release under another license generating from mingw-w64's headers is the cleaner choice.
+
+## Pseudo C
+
+- `lib/Service/PseudoC.cpp` is the printer of remill-ir2c (remill's `bin/ir2c/IR2C.cpp`, Apache-2.0, written for SICE), brought over and built against LLVM 23: it prints the optimized C view (the function with the C signature) as C99-like text, every line mapped to its instruction address (from the debug lines, so it runs before `printLLVM` strips them). remill's flat-ABI paths are kept but never taken (a stub stands in for `remill/BC/ABI.h`).
+- Kraftwerk's additions: calls of named functions (imports, own functions under their readable names) and through pointers (`/* virtual */ Class::method(this)` for vftable slots), the function's own stack (`uint8_t stack[65536];`), the struct objects and fields Kraftwerk names (`kraftwerk.struct` metadata: `_STARTUPINFOW.dwFlags = 1;`, `rcx->dwFlags`, `&_STARTUPINFOW`), plain globals by name, the machine state of calls that keep it (`struct state`, `call_state(target)`, `t.rax`), three-way compares, readable names of mangled functions.
+- Control flow is goto-based (labels, gotos with phi copies, switch); structuring into if/while is not done. 256-bit vectors are printed as UNSUPPORTED (2 of 300 sampled Qt5Core functions).
+- The agent's `lift` tool takes `view: "c"`; `test/Service/imports.test` checks the output.
 
 ## Callee summaries and the whole-binary analysis
 

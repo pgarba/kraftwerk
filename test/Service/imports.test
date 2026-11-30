@@ -94,8 +94,8 @@
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64"}' | FileCheck %s --check-prefix=PARAM
 # PARAM: define void @GetStartupInfoW(ptr %rcx)
 # PARAM: store i32 104, ptr %rcx
-# PARAM: %_STARTUPINFOW.dwFlags = getelementptr i8, ptr %rcx, i64 60
-# PARAM: store i32 256, ptr %_STARTUPINFOW.dwFlags
+# PARAM: %"rcx->dwFlags" = getelementptr i8, ptr %rcx, i64 60
+# PARAM: store i32 256, ptr %"rcx->dwFlags"
 
 # A global passed as a struct pointer: a named object, field addresses on it.
 # RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"spawn_global","abi":"win64"}' | FileCheck %s --check-prefix=GLOBAL
@@ -103,3 +103,21 @@
 # GLOBAL: %[[G]].dwFlags = getelementptr i8, ptr @[[G]], i64 60
 # GLOBAL: store i32 1, ptr %[[G]].dwFlags
 # GLOBAL: call i32 @CreateProcessW({{.*}}, ptr {{.*}}@[[G]], ptr
+
+# Pseudo C (printer from remill-ir2c) of the C view.
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"spawn","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDO
+# PSEUDO: uint64_t spawn(uint64_t rcx) {
+# PSEUDO: uint8_t stack[65536];
+# PSEUDO: _STARTUPINFOW.dwFlags = 1;
+# PSEUDO: _STARTUPINFOW.wShowWindow = 5;
+# PSEUDO: uint32_t ret = CreateProcessW(0, rcx, {{.*}}, &_STARTUPINFOW, &_PROCESS_INFORMATION);
+# PSEUDO-NOT: UNSUPPORTED
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"distance","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOFP
+# PSEUDOFP: double distance(double xmm0, double xmm1) {
+# PSEUDOFP-NEXT: double ret = hypot(xmm0, xmm1);
+# PSEUDOFP-NEXT: return ret + ret;
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"?isFile@QFileInfo@@QEBA_NXZ","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOV
+# PSEUDOV: uint8_t QFileInfo::isFile(uint64_t this) {
+# PSEUDOV: /* virtual */ QFileInfo::exists(this);
+# RUN: kraftwerk-server %t.exe --tool=lift --tool-args='{"addr":"GetStartupInfoW","abi":"win64","view":"c"}' | FileCheck %s --check-prefix=PSEUDOP
+# PSEUDOP: rcx->dwFlags = 0x100;

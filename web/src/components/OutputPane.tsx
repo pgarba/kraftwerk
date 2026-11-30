@@ -1,12 +1,13 @@
-// Lift output: mach MLIR, LLVM IR, LLVM IR -O2, recompiled assembly and
-// diagnostics, with addresses linked to the disassembly cursor.
+// Lift output: pseudo C, mach MLIR, LLVM IR, LLVM IR -O2, recompiled
+// assembly and diagnostics, with addresses linked to the disassembly cursor.
 
 import { big, hex } from '../api';
-import { asmLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
+import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
 import { cancelLift, liftCurrent, navigate, setState, useStore, displayName, type State } from '../store';
 import { CodeView } from './CodeView';
 
 const TABS: { id: State['outputTab']; label: string }[] = [
+  { id: 'c', label: 'Pseudo C' },
   { id: 'mach', label: 'mach (MLIR)' },
   { id: 'llvm', label: 'LLVM IR' },
   { id: 'llvmOpt', label: 'LLVM IR -O2' },
@@ -67,9 +68,11 @@ export function OutputPane() {
         </div>
       );
     } else {
-      const v = tab === 'mach' ? r.mach : tab === 'llvm' ? r.llvm : tab === 'llvmOpt' ? r.llvmOpt : r.asm;
-      const lang = tab === 'mach' ? mlirLanguage : tab === 'asm' ? asmLanguage : llvmLanguage;
-      body = (
+      const v = tab === 'c' ? (r.pseudoC ?? { text: '', addrs: [] }) : tab === 'mach' ? r.mach : tab === 'llvm' ? r.llvm : tab === 'llvmOpt' ? r.llvmOpt : r.asm;
+      const lang = tab === 'c' ? cLanguage : tab === 'mach' ? mlirLanguage : tab === 'asm' ? asmLanguage : llvmLanguage;
+      body = tab === 'c' && !v.text ? (
+        <div className="empty">Pseudo C needs an ABI (win64 or sysv) in the toolbar: it is printed from the C view.</div>
+      ) : (
         <CodeView text={v.text} addrs={v.addrs} language={lang}
                   highlight={cursor !== null ? hex(cursor) : null}
                   onAddrClick={(a) => navigate(big(a), false)} />

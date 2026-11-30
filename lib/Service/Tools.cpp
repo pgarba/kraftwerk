@@ -193,6 +193,8 @@ const TextView &viewOf(const LiftResult &r, llvm::StringRef view) {
     return r.llvm;
   if (view == "asm")
     return r.assembly;
+  if (view == "c" && !r.pseudoC.text.empty())
+    return r.pseudoC;
   return r.llvmOpt;
 }
 
@@ -229,7 +231,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText) {
   }
   std::string view = argStr(a, "view", "llvm_o2");
   req.wantLLVM = wantText && view == "llvm";
-  req.wantLLVMOpt = wantText && (view == "llvm_o2" || view == "");
+  req.wantLLVMOpt = wantText && (view == "llvm_o2" || view == "" || view == "c");
   req.wantAsm = wantText && view == "asm";
   auto conv = x86::parseConvention(req.abi);
   if (req.returnRax && conv && *conv != x86::Convention::None &&
@@ -678,7 +680,8 @@ std::vector<Tool> makeTools() {
                "to the binary's convention (\"none\" disables it).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"view", json::Object{{"type", "string"},
-                                             {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm"}}}},
+                                             {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm", "c"}},
+                                             {"description", "c: pseudo C of the C view (needs an abi)"}}},
                        {"abi", json::Object{{"type", "string"},
                                             {"enum", json::Array{"win64", "sysv", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
