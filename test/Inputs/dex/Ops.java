@@ -221,6 +221,16 @@ public class Ops {
     return (o instanceof String ? 1 : 0) + (o instanceof Integer ? 2 : 0) + (o instanceof Number ? 4 : 0);
   }
   static int nullField(Ops o) { return o.fi; }
+  static String throwNull(int k) {
+    RuntimeException e = k > 0 ? null : new IllegalStateException("x");
+    try {
+      throw e;
+    } catch (NullPointerException n) {
+      return "npe";
+    } catch (IllegalStateException i) {
+      return "ise";
+    }
+  }
 
   // Objects, fields, calls.
   int fields(int x) {

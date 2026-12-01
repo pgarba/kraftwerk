@@ -161,6 +161,11 @@ export async function loadSession(session: SessionInfo | null) {
   if (session.kind === 'dex') {
     await loadDexSession(session.name);
     setStatus(`${session.name}: ${session.classes} classes, ${session.methods} methods in ${session.dexFiles} DEX file(s)`);
+    // The agent conversation is saved in the project database like a binary's.
+    try {
+      const saved = await api.getExtra('agent');
+      if (saved && Array.isArray(saved.chat)) setState({ chat: saved.chat, agentItems: saved.items ?? [] });
+    } catch { /* none */ }
     return;
   }
   // The binary decides the calling convention: win64 for PE, sysv for ELF

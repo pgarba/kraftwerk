@@ -51,6 +51,9 @@ struct ProgramModel {
   std::function<mlir::Attribute(llvm::StringRef)> staticInitial;
   /// Whether a class is app code (its <clinit> may be run by the interpreter).
   std::function<bool(llvm::StringRef)> isAppClass;
+  /// Whether a static field is written outside its class's <clinit>: its
+  /// value at a call is then unknown to the interpreter.
+  std::function<bool(llvm::StringRef)> staticMutable;
   ClassPath *framework = nullptr;
 };
 

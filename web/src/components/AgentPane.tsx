@@ -8,16 +8,19 @@ import {
   getState, navigate, refreshAnnotations, refreshFunctions, setState, useStore,
   type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming,
 } from '../store';
+import { dexContext, openMethod, refreshDexAnnotations } from './DexPanes';
 
-const ADDR = /\b(0x[0-9a-fA-F]{3,16})\b/g;
+// Addresses (native binaries) and DEX method symbols Lpkg/Cls;->name(args)Ret.
+const ADDR = /\b(0x[0-9a-fA-F]{3,16})\b|(L[\w/$]+;->[\w$<>-]+\([\w/$;\[]*\)[\w/$;\[]+)/g;
 
 function Linkified({ text }: { text: string }) {
   const parts: ReactNode[] = [];
   let last = 0, k = 0;
   for (const m of text.matchAll(ADDR)) {
     if (m.index! > last) parts.push(text.slice(last, m.index));
-    const a = m[1];
-    parts.push(<a key={k++} className="addr-link" onClick={() => navigate(big(a))}>{a}</a>);
+    const a = m[0];
+    if (m[2]) parts.push(<a key={k++} className="addr-link" onClick={() => openMethod(a)}>{a}</a>);
+    else parts.push(<a key={k++} className="addr-link" onClick={() => navigate(big(a))}>{a}</a>);
     last = m.index! + a.length;
   }
   parts.push(text.slice(last));
@@ -107,7 +110,7 @@ export async function askAgent(question: string, selection = '') {
   if (s.agentBusy || !question.trim()) return;
   const userMsg: ChatMessage = { role: 'user', content: question };
   setState({ chat: [...s.chat, userMsg], agentItems: [...s.agentItems, { kind: 'user', text: question }], agentBusy: true });
-  const context = {
+  const context = s.session?.kind === 'dex' ? { ...dexContext(), selection } : {
     function: s.func?.addr,
     cursor: s.cursor !== null ? hex(s.cursor) : undefined,
     abi: s.liftOptions.abi,
@@ -148,8 +151,12 @@ export async function askAgent(question: string, selection = '') {
         case 'navigate':
           navigate(big(e.data.addr));
           break;
+        case 'open_method':
+          openMethod(e.data.sym);
+          break;
         case 'annotate':
-          refreshAnnotations().then(refreshFunctions);
+          if (getState().session?.kind === 'dex') refreshDexAnnotations();
+          else refreshAnnotations().then(refreshFunctions);
           break;
         case 'summaries':
           refreshSummaries();
@@ -197,7 +204,8 @@ export function AgentPane() {
     api.agentModels().then(setReach).catch(() => setReach(null));
   }, [agent?.endpoint]);
 
-  useEffect(() => { if (session) pollNaming(); }, [session?.path]);
+  const isDex = session?.kind === 'dex';
+  useEffect(() => { if (session && !isDex) pollNaming(); }, [session?.path]);
 
   const send = () => {
     const q = text;
@@ -206,7 +214,12 @@ export function AgentPane() {
     askAgent(q);
   };
 
-  const suggestions = [
+  const suggestions = isDex ? [
+    'What does this method do?',
+    'Deobfuscate this method and explain the result.',
+    'Which strings does the app decrypt, and where are they used?',
+    'Who calls this method, and with what?',
+  ] : [
     'What does this function do?',
     'Lift this function and explain the result; rename it if you understand it.',
     'Are there unresolved jumps here? Why?',
@@ -221,18 +234,19 @@ export function AgentPane() {
           {agent?.model || reach?.models?.[0] || 'default model'} @ {agent?.endpoint}
           {reach && !reach.local && <span style={{ color: 'var(--warn)' }}> (not local)</span>}
         </span>
-        <button className="btn small" disabled={!session || naming?.running}
+        {!isDex && <button className="btn small" disabled={!session || naming?.running}
                 title="Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports"
-                onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>
+                onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>}
         <button className="btn small" onClick={() => setState({ dialog: { kind: 'agentSettings' } })}>Settings</button>
         <button className="btn small" disabled={busy} onClick={() => { setState({ chat: [], agentItems: [] }); saveConversation(); }}>Clear</button>
       </div>
-      {naming && (naming.running || (naming.log?.length ?? 0) > 0) && <NamingPanel />}
+      {!isDex && naming && (naming.running || (naming.log?.length ?? 0) > 0) && <NamingPanel />}
       <div className="agent-log" ref={log}
            onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollTop + t.clientHeight > t.scrollHeight - 40; }}>
         {items.length === 0 && (
           <div className="empty" style={{ textAlign: 'left' }}>
-            <p>Ask about the code. The agent can disassemble, lift, compile, emulate, search, and rename on its own.</p>
+            <p>{isDex ? 'Ask about the app. The agent can list classes, read methods (pseudo-Java, smali, IR), deobfuscate, and follow cross references on its own.'
+                      : 'Ask about the code. The agent can disassemble, lift, compile, emulate, search, and rename on its own.'}</p>
             {reach && !reach.reachable && (
               <p style={{ color: 'var(--warn)' }}>
                 The LLM endpoint is not reachable. Start llama.cpp, e.g.<br />

@@ -1,0 +1,22 @@
+# Variable names from the debug info: parameters, locals, loop variables
+# assigned in several places (one variable, declared once), catch
+# parameters.
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac -g --release 11 -d %t/cls %S/../Inputs/dex/Plain.java %S/../Inputs/dex/Ops.java
+# RUN: %d8 --debug --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-dex --emit=java --class='LPlain;' --method=checkLicense %t/classes.dex | FileCheck %s
+# RUN: kraftwerk-dex --emit=java --class='LOps;' --method=tryCatch %t/classes.dex | FileCheck %s --check-prefix=TRY
+# CHECK: public static boolean checkLicense(String key) {
+# CHECK-NEXT: int sum;
+# CHECK-NEXT: int i;
+# CHECK: if (key.startsWith("KW-")) {
+# CHECK: int c = key.charAt(i);
+# CHECK: sum += c - 48;
+# CHECK-NEXT: i++;
+# TRY: static int tryCatch(int a, int b) {
+# TRY-NEXT: int r;
+# TRY-NEXT: try {
+# TRY-NEXT: r = a / b;
+# TRY-NEXT: } catch (ArithmeticException e) {
+# TRY-NEXT: r = 99;

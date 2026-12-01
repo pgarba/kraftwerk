@@ -39,6 +39,10 @@ if d8 and dexdump and shutil.which("javac"):
     config.substitutions.append(("%dexdump", dexdump))
 if shutil.which("java") and shutil.which("javac") and shutil.which("clang"):
     config.available_features.add("jvm")
+android_jars = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "platforms", "android-*", "android.jar")))
+if android_jars:
+    config.available_features.add("android-jar")
+    config.substitutions.append(("%android_jar", android_jars[-1]))
 config.substitutions.append(("%jvm-difftest", os.path.join(os.path.dirname(__file__), "..", "utils", "kraftwerk-jvm-difftest")))
 llvm_config.with_system_environment(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
 

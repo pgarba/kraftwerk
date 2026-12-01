@@ -1,4 +1,5 @@
 add_mlir_library(KraftwerkDalvik
+  AES.cpp
   Deobfuscate.cpp
   DexImport.cpp
   LiftJIR.cpp

@@ -22,6 +22,7 @@
 #include "llvm/ADT/StringSet.h"
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,14 @@ public:
   mlir::LogicalResult liftInto(llvm::ArrayRef<std::string> syms, mlir::ModuleOp into, bool deobfuscate,
                                std::string &error, DeobfuscateStats *stats = nullptr);
 
+  /// liftInto for many methods on `threads` threads (0: all cores): each
+  /// method is lifted, simplified and deobfuscated in its own module, and
+  /// the functions are moved into `into` in the order of `syms`. Methods
+  /// that fail are skipped and reported in `failures`.
+  mlir::LogicalResult liftParallel(llvm::ArrayRef<std::string> syms, mlir::ModuleOp into, bool deobfuscate,
+                                   std::vector<std::string> &failures, DeobfuscateStats *stats = nullptr,
+                                   unsigned threads = 0);
+
   ProgramModel &model() { return prog; }
 
 private:
@@ -65,8 +74,10 @@ private:
   llvm::StringMap<MethodOp> methods;
   llvm::StringMap<ClassOp> classes;
   llvm::StringMap<mlir::Attribute> staticInit;
+  llvm::StringSet<> mutableStatics; ///< static fields written outside their <clinit>
   llvm::StringMap<mlir::func::FuncOp> liftCache;
   llvm::StringMap<std::string> liftErrors;
+  std::recursive_mutex liftMu; ///< the cache and the library module
   std::unique_ptr<ClassPath> framework;
   ProgramModel prog;
 };

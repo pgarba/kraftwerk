@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+struct sqlite3;
+
 namespace mlir {
 class MLIRContext;
 }
@@ -71,6 +73,25 @@ public:
   /// String literals with where they are used.
   std::vector<Ref> strings();
 
+  //===--- Project database (PATH.kraftwerk.db, SQLite) -----------------===//
+  // User names for classes ("Lcls;"), methods ("Lcls;->m(..)R") and fields
+  // ("Lcls;->f:T"), comments on any of them, and UI state (agent chat).
+  // Names show in the pseudo-Java view and the class list.
+
+  const std::string &databasePath() const { return dbPath; }
+  std::map<std::string, std::string> names();
+  std::map<std::string, std::string> comments();
+  /// The user name of a symbol, or "".
+  std::string userName(const std::string &sym);
+  /// Sets (empty: removes) a name; false with `error` for an unknown symbol
+  /// or a name that is not a Java identifier.
+  bool rename(const std::string &sym, const std::string &name, std::string &error);
+  bool setComment(const std::string &sym, const std::string &text, std::string &error);
+  std::string extra(const std::string &key);
+  void setExtra(const std::string &key, const std::string &json);
+  /// Whether `sym` names a class, method or field of the app.
+  bool knownSymbol(const std::string &sym);
+
 private:
   DexSession() = default;
   void buildIndex();
@@ -83,6 +104,14 @@ private:
   bool indexed = false;
   std::multimap<std::string, Ref> refIndex;
   std::vector<Ref> stringList;
+
+  void openDatabase();
+  void dropJavaViews();
+  void dbPut(const char *table, const std::string &key, const std::string &value);
+  std::string dbPath;
+  ::sqlite3 *db = nullptr;
+  std::mutex annMu; ///< the maps below and the database
+  std::map<std::string, std::string> userNames, userComments, extras;
 };
 
 } // namespace kraftwerk

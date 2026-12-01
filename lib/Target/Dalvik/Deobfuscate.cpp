@@ -22,6 +22,11 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/MD5.h"
+#include "llvm/Support/SHA1.h"
+#include "llvm/Support/SHA256.h"
+#include "AES.h"
 
 #include <cmath>
 #include <memory>
@@ -69,11 +74,146 @@ struct IVal {
 };
 
 struct Obj {
-  enum Kind { String, Array, Builder, Class } kind;
+  enum Kind { String, Array, Builder, Class, Opaque } kind;
   std::u16string s;          ///< String, Builder
-  std::string desc;          ///< Array: element descriptor; Class: descriptor
+  std::string desc;          ///< Array: element descriptor; Class: descriptor;
+                             ///< Opaque: the modelled class
   std::vector<IVal> elems;   ///< Array
+  // Opaque (models of library objects: keys, ciphers, digests, ...).
+  std::string text;          ///< algorithm / transformation / charset
+  std::vector<uint8_t> bytes, bytes2; ///< key / buffered input, IV
+  int mode = 0;              ///< Cipher: 1 encrypt, 2 decrypt
 };
+
+std::string toUtf8Lossy(const std::u16string &s);
+
+std::shared_ptr<Obj> makeOpaque(StringRef cls, std::string text = "") {
+  auto o = std::make_shared<Obj>();
+  o->kind = Obj::Opaque;
+  o->desc = cls.str();
+  o->text = std::move(text);
+  return o;
+}
+
+std::shared_ptr<Obj> makeByteArray(const std::vector<uint8_t> &b) {
+  auto o = std::make_shared<Obj>();
+  o->kind = Obj::Array;
+  o->desc = "B";
+  for (uint8_t c : b)
+    o->elems.push_back(IVal::integer(int8_t(c), 32));
+  return o;
+}
+
+/// Java's UTF-8 decoding (malformed input becomes U+FFFD).
+std::u16string decodeUtf8(const std::vector<uint8_t> &b) {
+  std::u16string out;
+  for (size_t i = 0; i < b.size();) {
+    uint8_t c = b[i];
+    auto cont = [&](size_t k) { return i + k < b.size() && (b[i + k] & 0xc0) == 0x80; };
+    uint32_t cp;
+    if (c < 0x80) { cp = c; i += 1; }
+    else if ((c & 0xe0) == 0xc0 && c >= 0xc2 && cont(1)) { cp = ((c & 0x1fu) << 6) | (b[i + 1] & 0x3f); i += 2; }
+    else if ((c & 0xf0) == 0xe0 && cont(1) && cont(2)) {
+      cp = ((c & 0x0fu) << 12) | ((b[i + 1] & 0x3fu) << 6) | (b[i + 2] & 0x3f); i += 3;
+      if (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000)) cp = 0xfffd;
+    } else if ((c & 0xf8) == 0xf0 && c <= 0xf4 && cont(1) && cont(2) && cont(3)) {
+      cp = ((c & 0x07u) << 18) | ((b[i + 1] & 0x3fu) << 12) | ((b[i + 2] & 0x3fu) << 6) | (b[i + 3] & 0x3f); i += 4;
+      if (cp < 0x10000 || cp > 0x10ffff) cp = 0xfffd;
+    } else { cp = 0xfffd; i += 1; }
+    if (cp >= 0x10000) {
+      cp -= 0x10000;
+      out += char16_t(0xd800 + (cp >> 10));
+      out += char16_t(0xdc00 + (cp & 0x3ff));
+    } else {
+      out += char16_t(cp);
+    }
+  }
+  return out;
+}
+
+/// Decodes with the named charset (UTF-8, ISO-8859-1, US-ASCII; others fail).
+std::optional<std::u16string> decodeCharset(StringRef cs, const std::vector<uint8_t> &b) {
+  std::string n = cs.upper();
+  if (n == "UTF-8" || n == "UTF8")
+    return decodeUtf8(b);
+  if (n == "ISO-8859-1" || n == "LATIN1" || n == "ISO8859_1") {
+    std::u16string out;
+    for (uint8_t c : b) out += char16_t(c);
+    return out;
+  }
+  if (n == "US-ASCII" || n == "ASCII") {
+    std::u16string out;
+    for (uint8_t c : b) out += c < 0x80 ? char16_t(c) : char16_t(0xfffd);
+    return out;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<uint8_t>> encodeCharset(StringRef cs, const std::u16string &s) {
+  std::string n = cs.upper();
+  if (n == "UTF-8" || n == "UTF8") {
+    std::string u = toUtf8Lossy(s);
+    return std::vector<uint8_t>(u.begin(), u.end());
+  }
+  if (n == "ISO-8859-1" || n == "LATIN1" || n == "US-ASCII" || n == "ASCII") {
+    std::vector<uint8_t> out;
+    bool latin = n[0] == 'I' || n[0] == 'L';
+    for (char16_t c : s) out.push_back(c < (latin ? 0x100 : 0x80) ? uint8_t(c) : uint8_t('?'));
+    return out;
+  }
+  return std::nullopt;
+}
+
+/// Base64 with padding optional. `strict` (java.util's basic and URL
+/// decoders): only the one alphabet (`url`) and '=', anything else throws;
+/// otherwise (android.util, MIME) both alphabets and whitespace is skipped.
+std::optional<std::vector<uint8_t>> base64Decode(StringRef in, bool strict = false, bool url = false) {
+  if (strict)
+    for (char c : in) {
+      bool ok = llvm::isAlnum(c) || c == '=' || (url ? (c == '-' || c == '_') : (c == '+' || c == '/'));
+      if (!ok)
+        return std::nullopt;
+    }
+  std::vector<uint8_t> out;
+  uint32_t acc = 0;
+  int bits = 0;
+  for (char c : in) {
+    int v;
+    if (c >= 'A' && c <= 'Z') v = c - 'A';
+    else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+    else if (c >= '0' && c <= '9') v = c - '0' + 52;
+    else if (c == '+' || c == '-') v = 62;
+    else if (c == '/' || c == '_') v = 63;
+    else if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+    else return std::nullopt;
+    acc = (acc << 6) | uint32_t(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(uint8_t(acc >> bits));
+    }
+  }
+  return out;
+}
+
+std::string base64Encode(const std::vector<uint8_t> &b, bool urlSafe, bool pad) {
+  const char *tab = urlSafe ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                            : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  size_t i = 0;
+  for (; i + 3 <= b.size(); i += 3) {
+    uint32_t v = (uint32_t(b[i]) << 16) | (uint32_t(b[i + 1]) << 8) | b[i + 2];
+    for (int k = 18; k >= 0; k -= 6) out += tab[(v >> k) & 63];
+  }
+  if (size_t rest = b.size() - i) {
+    uint32_t v = uint32_t(b[i]) << 16 | (rest == 2 ? uint32_t(b[i + 1]) << 8 : 0);
+    out += tab[(v >> 18) & 63];
+    out += tab[(v >> 12) & 63];
+    if (rest == 2) out += tab[(v >> 6) & 63];
+    if (pad) out.append(3 - rest, '=');
+  }
+  return out;
+}
 
 std::shared_ptr<Obj> makeString(std::u16string s) {
   auto o = std::make_shared<Obj>();
@@ -85,6 +225,17 @@ std::shared_ptr<Obj> makeString(std::u16string s) {
 // Java strings may hold unpaired surrogates: convert losslessly (WTF-8).
 std::u16string toU16(StringRef utf8) { return wtf8ToUtf16(utf8); }
 std::string toUtf8(const std::u16string &s) { return utf16ToWtf8(s); }
+/// String.getBytes(UTF-8): unpaired surrogates become '?'.
+std::string toUtf8Lossy(const std::u16string &s) {
+  std::u16string fixed = s;
+  for (size_t i = 0; i < fixed.size(); ++i) {
+    char16_t c = fixed[i];
+    bool hi = c >= 0xd800 && c < 0xdc00, lo = c >= 0xdc00 && c < 0xe000;
+    if (hi && i + 1 < fixed.size() && fixed[i + 1] >= 0xdc00 && fixed[i + 1] < 0xe000) { ++i; continue; }
+    if (hi || lo) fixed[i] = u'?';
+  }
+  return utf16ToWtf8(fixed);
+}
 
 IVal zeroOf(StringRef desc) {
   switch (desc.empty() ? 'L' : desc[0]) {
@@ -126,6 +277,9 @@ private:
 };
 
 std::optional<IVal> Interpreter::getStatic(StringRef field, unsigned depth) {
+  // Written outside <clinit> (a lazily filled cache, state): unknown here.
+  if (prog.staticMutable && prog.staticMutable(field))
+    return std::nullopt;
   auto it = statics.find(field);
   if (it != statics.end())
     return it->second;
@@ -160,6 +314,12 @@ std::optional<IVal> Interpreter::getStatic(StringRef field, unsigned depth) {
   StringRef desc = field.rsplit(':').second;
   if (prog.isAppClass && prog.isAppClass(owner))
     return zeroOf(desc);
+  if (owner == "Ljava/nio/charset/StandardCharsets;") {
+    StringRef n = field.split("->").second.split(':').first;
+    std::string cs = n == "UTF_8" ? "UTF-8" : n == "ISO_8859_1" ? "ISO-8859-1" : n == "US_ASCII" ? "US-ASCII" : "";
+    if (!cs.empty())
+      return IVal::object(makeOpaque("Ljava/nio/charset/Charset;", cs));
+  }
   return std::nullopt;
 }
 
@@ -190,10 +350,16 @@ std::optional<IVal> Interpreter::library(StringRef m, ArrayRef<IVal> a, bool &ha
     return IVal();
   }
   if ((m == "Ljava/lang/String;-><init>([B)V" || m == "Ljava/lang/String;-><init>([BLjava/lang/String;)V") && str(0) && arr(1)) {
-    std::string bytes;
-    for (const IVal &e : arr(1)->elems) bytes += char(e.i);
-    for (unsigned char c : bytes) if (c >= 0x80) return std::nullopt; // only ASCII is unambiguous
-    str(0)->s = toU16(bytes);
+    std::vector<uint8_t> bytes;
+    for (const IVal &e : arr(1)->elems) bytes.push_back(uint8_t(e.i));
+    if (m == "Ljava/lang/String;-><init>([BLjava/lang/String;)V") {
+      if (!str(2)) return std::nullopt;
+      auto d = decodeCharset(toUtf8(str(2)->s), bytes);
+      if (!d) return std::nullopt;
+      str(0)->s = *d;
+    } else {
+      str(0)->s = decodeUtf8(bytes); // Android's default charset
+    }
     return IVal();
   }
   if (m == "Ljava/lang/String;->length()I" && str(0)) return IVal::integer(int64_t(str(0)->s.size()), 32);
@@ -258,6 +424,200 @@ std::optional<IVal> Interpreter::library(StringRef m, ArrayRef<IVal> a, bool &ha
     return IVal::integer(bld(0)->s[size_t(I(1))], 32);
   }
   if (m == "Ljava/lang/Object;-><init>()V") return IVal();
+  // --- Library models used by string decryptors ------------------------
+  auto bytesOf = [&](unsigned i) -> std::optional<std::vector<uint8_t>> {
+    Obj *a = arr(i);
+    if (!a) return std::nullopt;
+    std::vector<uint8_t> b;
+    for (const IVal &e : a->elems) b.push_back(uint8_t(e.i));
+    return b;
+  };
+  auto opq = [&](unsigned i, StringRef cls) -> Obj * {
+    return i < a.size() && a[i].kind == IVal::Ref && a[i].ref && a[i].ref->kind == Obj::Opaque &&
+                   a[i].ref->desc == cls ? a[i].ref.get() : nullptr;
+  };
+  auto retBytes = [&](const std::vector<uint8_t> &b) { return IVal::object(makeByteArray(b)); };
+  auto charsetName = [&](unsigned i) -> std::optional<std::string> {
+    if (Obj *s = str(i)) return toUtf8(s->s);
+    if (Obj *c = opq(i, "Ljava/nio/charset/Charset;")) return c->text;
+    return std::nullopt;
+  };
+  // Strings with charsets.
+  if ((m == "Ljava/lang/String;-><init>([BLjava/lang/String;)V" ||
+       m == "Ljava/lang/String;-><init>([BLjava/nio/charset/Charset;)V") && str(0)) {
+    auto b = bytesOf(1);
+    auto cs = charsetName(2);
+    if (!b || !cs) return std::nullopt;
+    auto d = decodeCharset(*cs, *b);
+    if (!d) return std::nullopt;
+    str(0)->s = *d;
+    return IVal();
+  }
+  if ((m == "Ljava/lang/String;->getBytes(Ljava/lang/String;)[B" ||
+       m == "Ljava/lang/String;->getBytes(Ljava/nio/charset/Charset;)[B") && str(0)) {
+    auto cs = charsetName(1);
+    if (!cs) return std::nullopt;
+    auto e = encodeCharset(*cs, str(0)->s);
+    if (!e) return std::nullopt;
+    return retBytes(*e);
+  }
+  if (m == "Ljava/nio/charset/Charset;->forName(Ljava/lang/String;)Ljava/nio/charset/Charset;" && str(0))
+    return IVal::object(makeOpaque("Ljava/nio/charset/Charset;", toUtf8(str(0)->s)));
+  // Base64 (android.util and java.util).
+  if ((m == "Landroid/util/Base64;->decode(Ljava/lang/String;I)[B" && str(0)) ||
+      (m == "Landroid/util/Base64;->decode([BI)[B" && arr(0))) {
+    std::string in = str(0) ? toUtf8(str(0)->s) : [&] { auto b = bytesOf(0); return std::string(b->begin(), b->end()); }();
+    auto d = base64Decode(in);
+    if (!d) return std::nullopt;
+    return retBytes(*d);
+  }
+  if ((m == "Landroid/util/Base64;->encodeToString([BI)Ljava/lang/String;" ||
+       m == "Landroid/util/Base64;->encode([BI)[B") && arr(0)) {
+    int64_t flags = I(1);
+    std::string e = base64Encode(*bytesOf(0), flags & 8, !(flags & 1));
+    if (!(flags & 2) && !e.empty()) { // DEFAULT wraps at 76 columns and ends with a newline
+      std::string w;
+      for (size_t i = 0; i < e.size(); i += 76) w += e.substr(i, 76) + ((flags & 4) ? "\r\n" : "\n");
+      e = w;
+    }
+    if (m.ends_with("String;")) return retStr(toU16(e));
+    return retBytes(std::vector<uint8_t>(e.begin(), e.end()));
+  }
+  if (m == "Ljava/util/Base64;->getDecoder()Ljava/util/Base64$Decoder;")
+    return IVal::object(makeOpaque("Ljava/util/Base64$Decoder;", "basic"));
+  if (m == "Ljava/util/Base64;->getUrlDecoder()Ljava/util/Base64$Decoder;")
+    return IVal::object(makeOpaque("Ljava/util/Base64$Decoder;", "url"));
+  if (m == "Ljava/util/Base64;->getMimeDecoder()Ljava/util/Base64$Decoder;")
+    return IVal::object(makeOpaque("Ljava/util/Base64$Decoder;", "mime"));
+  if (m == "Ljava/util/Base64;->getEncoder()Ljava/util/Base64$Encoder;" ||
+      m == "Ljava/util/Base64;->getUrlEncoder()Ljava/util/Base64$Encoder;")
+    return IVal::object(makeOpaque("Ljava/util/Base64$Encoder;", m.contains("Url") ? "url" : ""));
+  if (Obj *dec = opq(0, "Ljava/util/Base64$Decoder;");
+      dec && (m == "Ljava/util/Base64$Decoder;->decode(Ljava/lang/String;)[B" || m == "Ljava/util/Base64$Decoder;->decode([B)[B")) {
+    std::string in = str(1) ? toUtf8(str(1)->s) : [&] { auto b = bytesOf(1); return b ? std::string(b->begin(), b->end()) : std::string("!"); }();
+    auto d = base64Decode(in, dec->text != "mime", dec->text == "url");
+    if (!d) return std::nullopt;
+    return retBytes(*d);
+  }
+  if (Obj *enc = opq(0, "Ljava/util/Base64$Encoder;");
+      enc && (m == "Ljava/util/Base64$Encoder;->encodeToString([B)Ljava/lang/String;" || m == "Ljava/util/Base64$Encoder;->encode([B)[B")) {
+    auto b = bytesOf(1);
+    if (!b) return std::nullopt;
+    std::string e = base64Encode(*b, enc->text == "url", true);
+    if (m.ends_with("String;")) return retStr(toU16(e));
+    return retBytes(std::vector<uint8_t>(e.begin(), e.end()));
+  }
+  // javax.crypto: AES (ECB/CBC, PKCS5Padding or NoPadding).
+  if (Obj *k = opq(0, "Ljavax/crypto/spec/SecretKeySpec;"); k && m == "Ljavax/crypto/spec/SecretKeySpec;-><init>([BLjava/lang/String;)V") {
+    auto b = bytesOf(1);
+    if (!b || !str(2)) return std::nullopt;
+    k->bytes = *b;
+    k->text = toUtf8(str(2)->s);
+    return IVal();
+  }
+  if (Obj *iv = opq(0, "Ljavax/crypto/spec/IvParameterSpec;"); iv && m == "Ljavax/crypto/spec/IvParameterSpec;-><init>([B)V") {
+    auto b = bytesOf(1);
+    if (!b) return std::nullopt;
+    iv->bytes = *b;
+    return IVal();
+  }
+  if (m == "Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;" && str(0))
+    return IVal::object(makeOpaque("Ljavax/crypto/Cipher;", toUtf8(str(0)->s)));
+  if (Obj *c = opq(0, "Ljavax/crypto/Cipher;")) {
+    if (m == "Ljavax/crypto/Cipher;->init(ILjava/security/Key;)V" ||
+        m == "Ljavax/crypto/Cipher;->init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V") {
+      Obj *k = opq(2, "Ljavax/crypto/spec/SecretKeySpec;");
+      if (!k || (I(1) != 1 && I(1) != 2)) return std::nullopt;
+      c->mode = int(I(1));
+      c->bytes = k->bytes;
+      c->bytes2.clear();
+      if (a.size() > 3) {
+        Obj *iv = opq(3, "Ljavax/crypto/spec/IvParameterSpec;");
+        if (!iv) return std::nullopt;
+        c->bytes2 = iv->bytes;
+      }
+      return IVal();
+    }
+    if (m == "Ljavax/crypto/Cipher;->doFinal([B)[B") {
+      auto in = bytesOf(1);
+      if (!in || !c->mode) return std::nullopt;
+      // "AES", "AES/ECB/PKCS5Padding", "AES/CBC/NoPadding", ...
+      SmallVector<StringRef> parts;
+      StringRef(c->text).split(parts, '/');
+      if (parts.empty() || !parts[0].equals_insensitive("AES")) return std::nullopt;
+      StringRef modeS = parts.size() > 1 ? parts[1] : "ECB", padS = parts.size() > 2 ? parts[2] : "PKCS5Padding";
+      aes::Mode mode;
+      if (modeS.equals_insensitive("ECB")) mode = aes::Mode::ECB;
+      else if (modeS.equals_insensitive("CBC")) mode = aes::Mode::CBC;
+      else return std::nullopt;
+      bool pad = padS.equals_insensitive("PKCS5Padding") || padS.equals_insensitive("PKCS7Padding");
+      if (!pad && !padS.equals_insensitive("NoPadding")) return std::nullopt;
+      auto out = aes::crypt(c->mode == 1, mode, pad, c->bytes, c->bytes2, *in);
+      if (!out) return std::nullopt;
+      return retBytes(*out);
+    }
+  }
+  // java.security.MessageDigest: MD5, SHA-1, SHA-256.
+  if (m == "Ljava/security/MessageDigest;->getInstance(Ljava/lang/String;)Ljava/security/MessageDigest;" && str(0)) {
+    std::string alg = StringRef(toUtf8(str(0)->s)).upper();
+    if (alg != "MD5" && alg != "SHA-1" && alg != "SHA1" && alg != "SHA-256" && alg != "SHA256") return std::nullopt;
+    return IVal::object(makeOpaque("Ljava/security/MessageDigest;", alg));
+  }
+  if (Obj *md = opq(0, "Ljava/security/MessageDigest;")) {
+    auto finish = [&]() {
+      std::vector<uint8_t> out;
+      ArrayRef<uint8_t> data(md->bytes);
+      if (md->text == "MD5") {
+        llvm::MD5 h; h.update(data); llvm::MD5::MD5Result r; h.final(r);
+        out.assign(r.begin(), r.end());
+      } else if (md->text == "SHA-256" || md->text == "SHA256") {
+        auto r = llvm::SHA256::hash(data); out.assign(r.begin(), r.end());
+      } else {
+        auto r = llvm::SHA1::hash(data); out.assign(r.begin(), r.end());
+      }
+      md->bytes.clear();
+      return out;
+    };
+    if (m == "Ljava/security/MessageDigest;->update([B)V") {
+      auto b = bytesOf(1);
+      if (!b) return std::nullopt;
+      md->bytes.insert(md->bytes.end(), b->begin(), b->end());
+      return IVal();
+    }
+    if (m == "Ljava/security/MessageDigest;->digest()[B") return retBytes(finish());
+    if (m == "Ljava/security/MessageDigest;->digest([B)[B") {
+      auto b = bytesOf(1);
+      if (!b) return std::nullopt;
+      md->bytes.insert(md->bytes.end(), b->begin(), b->end());
+      return retBytes(finish());
+    }
+  }
+  // Small helpers decryptors use.
+  if (m == "Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I" || m == "Ljava/lang/Integer;->parseInt(Ljava/lang/String;I)I") {
+    if (!str(0)) return std::nullopt;
+    long long v;
+    std::string t = toUtf8(str(0)->s);
+    unsigned radix = a.size() > 1 ? unsigned(I(1)) : 10;
+    if (t.empty() || StringRef(t).getAsInteger(radix, v) || v < INT32_MIN || v > INT32_MAX) return std::nullopt;
+    return IVal::integer(v, 32);
+  }
+  if (m == "Ljava/lang/Integer;->toString(I)Ljava/lang/String;") return retStr(toU16(std::to_string(int32_t(I(0)))));
+  if (m == "Ljava/lang/String;->replace(CC)Ljava/lang/String;" && str(0)) {
+    std::u16string t = str(0)->s;
+    for (char16_t &ch : t) if (ch == char16_t(I(1))) ch = char16_t(I(2));
+    return retStr(t);
+  }
+  if (m == "Ljava/lang/String;->isEmpty()Z" && str(0)) return IVal::integer(str(0)->s.empty(), 32);
+  if (m == "Ljava/lang/StringBuilder;->insert(IC)Ljava/lang/StringBuilder;" && bld(0)) {
+    if (I(1) < 0 || size_t(I(1)) > bld(0)->s.size()) return std::nullopt;
+    bld(0)->s.insert(size_t(I(1)), 1, char16_t(I(2)));
+    return a[0];
+  }
+  if (m == "Ljava/lang/StringBuilder;->setCharAt(IC)V" && bld(0)) {
+    if (I(1) < 0 || size_t(I(1)) >= bld(0)->s.size()) return std::nullopt;
+    bld(0)->s[size_t(I(1))] = char16_t(I(2));
+    return IVal();
+  }
   if (m == "Ljava/lang/Math;->abs(I)I") return IVal::integer(I(0) < 0 ? -I(0) : I(0), 32);
   handled = false;
   return std::nullopt;
@@ -549,6 +909,9 @@ std::optional<IVal> Interpreter::call(func::FuncOp f, ArrayRef<IVal> args, unsig
             auto x = std::make_shared<Obj>();
             if (o.getType() == "Ljava/lang/String;") x->kind = Obj::String;
             else if (o.getType() == "Ljava/lang/StringBuilder;") x->kind = Obj::Builder;
+            else if (o.getType() == "Ljavax/crypto/spec/SecretKeySpec;" ||
+                     o.getType() == "Ljavax/crypto/spec/IvParameterSpec;")
+              x = makeOpaque(o.getType());
             else return false;
             env[o->getResult(0)] = IVal::object(x);
             setExcNull();
@@ -897,7 +1260,11 @@ unsigned threadJumps(func::FuncOp f) {
           auto br = dyn_cast<BranchOpInterface>((*pi)->getTerminator());
           if (!br) { stateLike = false; break; }
           SuccessorOperands so = br.getSuccessorOperands(pi.getSuccessorIndex());
-          if (a.getArgNumber() >= so.size()) { stateLike = false; break; }
+          // Produced operands (jir.dispatch's exception) are no constants.
+          if (a.getArgNumber() >= so.size() || a.getArgNumber() < so.getProducedOperandCount()) {
+            stateLike = false;
+            break;
+          }
           Value in = so[a.getArgNumber()];
           if (in != a && !matchPattern(in, m_Constant()))
             stateLike = false;

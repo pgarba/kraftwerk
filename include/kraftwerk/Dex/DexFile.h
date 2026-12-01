@@ -165,6 +165,22 @@ public:
   uint32_t callSiteCount() const { return callSiteIdsSize; }
   uint32_t methodHandleCount() const { return methodHandlesSize; }
 
+  /// A method_handle_item: kind (0 static-put, 1 static-get, 2 instance-put,
+  /// 3 instance-get, 4 invoke-static, 5 invoke-instance, 6 invoke-constructor,
+  /// 7 invoke-direct, 8 invoke-interface) and the field or method index.
+  struct MethodHandleItem {
+    uint16_t kind = 0;
+    uint16_t ref = 0;
+  };
+  std::optional<MethodHandleItem> methodHandle(uint32_t idx) const;
+  /// "invoke-static Lcls;->m(...)R" / "static-get Lcls;->f:T".
+  std::string methodHandleText(uint32_t idx) const;
+  /// A call site's encoded array: [bootstrap method handle, name, method
+  /// type, extra bootstrap arguments...].
+  llvm::Expected<std::vector<EncodedValue>> callSite(uint32_t idx) const;
+  /// File offset of a call site's encoded array.
+  uint32_t callSiteOffset(uint32_t idx) const;
+
   /// Parameter type indices of a proto.
   std::vector<uint32_t> protoParameters(uint32_t protoIdx) const;
   /// "(IJLjava/lang/String;)V".

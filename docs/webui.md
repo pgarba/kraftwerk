@@ -222,20 +222,23 @@ in `web/` serves on port 5173 and proxies `/api` to the server.
 Opening a `.dex` file or an APK/zip with `classes.dex` loads a `DexSession`
 (`lib/Service/DexSession.cpp`) instead of a native `Session`; the UI switches
 to its own layout (`web/src/components/DexPanes.tsx`, saved as
-`kw.layout.dex.v1`):
+`kw.layout.dex.v2`):
 
 | Pane | Content |
 |---|---|
 | Classes | Classes (dotted names) with their methods; the filter matches classes and method names; methods without code are dimmed. |
 | Strings | `const-string` literals with the method using them (encrypted strings show up decrypted in the views when *deobfuscate* is on). |
-| Method | Tabs Java (structured pseudocode), Smali, jir, JNI C, dex; the *deobfuscate* switch runs string decryption, unflattening, opaque predicates, MBA and reflection resolution (Java, jir, JNI C); the footer shows the time and what deobfuscation did. |
+| Method | Tabs Java (structured pseudocode), Smali, jir, JNI C, LLVM IR, LLVM IR -O2, dex; the *deobfuscate* switch runs string decryption, unflattening, opaque predicates, MBA and reflection resolution (Java, jir, JNI C); the footer shows the time and what deobfuscation did. |
 | Xrefs | Callers (method and pc) and callees of the current method; click to open. Esc goes back. |
+| Agent | The agent pane (tabbed with Xrefs), with the DEX tools below; its conversation is saved in the project database. |
 
 | Method and path | Purpose |
 |---|---|
 | `GET /api/dex/classes` | `[{d, a, s, src, m: [[name, proto, access, hasCode]], f: [[name, type]]}]` |
-| `GET /api/dex/view?sym&view=java\|smali\|jir\|jni\|dex&deobf=0\|1` | `{text, error, stats, seconds}` (cached per method, view and switch) |
+| `GET /api/dex/view?sym&view=java\|smali\|jir\|jni\|llvm\|llvm-opt\|dex&deobf=0\|1` | `{text, error, stats, seconds}` (cached per method, view and switch) |
 | `GET /api/dex/xrefs?ref` | `{refs: [{method, pc, kind}], callees: [sym]}` |
 | `GET /api/dex/strings` | `[[text, method, pc]]` |
 
-`/api/state` and `/api/open` return `{kind: "dex", path, name, format: "DEX"|"APK", dexFiles, classes, methods}` for these sessions. The agent tools and the project database do not cover DEX sessions yet.
+`/api/state` and `/api/open` return `{kind: "dex", path, name, format: "DEX"|"APK", dexFiles, classes, methods}` for these sessions. The agent has its own tools on a DEX session (`lib/Service/DexTools.cpp`): `list_classes`, `list_methods`, `view_method` (any view, optional deobfuscation; opens the method in the UI via an `open_method` event), `xrefs`, `strings`, `read_result`; its context is the current method and view, and method symbols in its answers are links. `kraftwerk-server app.dex --tool=view_method --tool-args='{"method":"Lcls;->m"}'` runs one tool. The agent can also `rename` and `comment`.
+
+Project database for DEX sessions (`PATH.kraftwerk.db`, tables `dex_names`, `dex_comments`, `extra`): user names for classes (`Lcls;`), methods (`Lcls;->m(..)R`) and fields (`Lcls;->f:T`), comments on any of them, and the agent conversation. Names must be Java identifiers; constructors cannot be renamed. The Java view prints the names (declaration, calls, field accesses, types) and the method's comment above it; the Classes pane, Xrefs and the footer show them too. Right-click a class or method to rename it; `n` renames and `;` comments the current method. `GET /api/dex/annotations` gives `{names, comments}`, `POST /api/dex/annotate {sym, name?, comment?}` sets them (an empty value removes), and `/api/extra` works for DEX sessions.

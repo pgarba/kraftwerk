@@ -1,0 +1,20 @@
+# invoke-custom (javac string concatenation, lambdas, method references),
+# invoke-polymorphic (MethodHandle.invokeExact/invoke): dexdump parity
+# including the method handle and call site sections, readable pseudocode,
+# and JNI C that runs the bootstrap methods on the JVM.
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Indy.java
+# RUN: %d8 --no-desugaring --min-api 26 --output %t %t/cls/*.class
+# RUN: %dexdump -d %t/classes.dex > %t/ref.txt
+# RUN: kraftwerk-dex --dexdump %t/classes.dex > %t/mine.txt
+# RUN: diff %t/ref.txt %t/mine.txt
+# RUN: kraftwerk-dex --emit=java --class='LIndy;' %t/classes.dex | FileCheck %s
+# CHECK: Function function0 = (Function) Indy::lambda$capture$0 /* captures p1 */;
+# CHECK: return "s=" + p0 + " n=" + p1 + " c=" + p2 + " l=" + p3 + " d=" + p4 + "!";
+# CHECK: int i0 = methodHandle0.invokeExact(p0, p1);
+# CHECK: return ((IntBinaryOperator) Indy::lambda$lambda$0).applyAsInt(p0, p1);
+# CHECK: Function function0 = (Function) String::toUpperCase;
+# RUN: %if jvm %{ %python %jvm-difftest --classes %t/cls --dex %t/classes.dex --kraftwerk-dex kraftwerk-dex --trials 50 2>/dev/null | FileCheck %s --check-prefix=DIFF %}
+# DIFF-NOT: FAIL
+# DIFF: passed 9, failed 0

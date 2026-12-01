@@ -1,0 +1,24 @@
+# String decryption through library models: AES (CBC and ECB, PKCS5
+# padding) with keys derived in <clinit> by MessageDigest (MD5, SHA-256),
+# java.util.Base64, String/byte[] conversions with charsets (UTF-8 with
+# multi-byte characters and a surrogate pair).
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Obf2.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-dex --emit=java --deobfuscate --class='LObf2;' --method=greet --method=url --method=unicode %t/classes.dex 2>%t/stats | FileCheck %s
+# RUN: FileCheck %s --check-prefix=STATS < %t/stats
+# STATS: deobfuscation: 4 strings decrypted
+# CHECK: return stringBuilder0.append("Hello, ").append(p0).append("!").toString();
+# CHECK: return "Gr\u00f6\u00dfe \u4e2d\u6587 \ud83d\ude00";
+# CHECK: return "https://example.invalid/api/v2";
+# The deobfuscated methods behave like the encrypted originals on the JVM.
+# RUN: %if jvm %{ %python %jvm-difftest --classes %t/cls --dex %t/classes.dex --kraftwerk-dex kraftwerk-dex --trials 30 --filter 'LObf2;->' -- --deobfuscate 2>/dev/null | FileCheck %s --check-prefix=DIFF %}
+# DIFF-NOT: FAIL
+# DIFF: PASS 30  LObf2;->greet(Ljava/lang/String;)Ljava/lang/String;
+# DIFF: PASS 30  LObf2;->unicode()Ljava/lang/String;
+# DIFF: PASS 30  LObf2;->url()Ljava/lang/String;
+
+# android.util.Base64 (no JVM run: the class exists only on Android).
+# RUN: %if android-jar %{ mkdir -p %t/acls %t/a && javac --release 11 -cp %android_jar -d %t/acls %S/../Inputs/dex/ObfAndroid.java && %d8 --min-api 26 --output %t/a %t/acls/ObfAndroid.class && kraftwerk-dex --emit=java --deobfuscate --method=message %t/a/classes.dex 2>/dev/null | FileCheck %s --check-prefix=ANDROID %}
+# ANDROID: return "Android Base64: ok";

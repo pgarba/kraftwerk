@@ -273,6 +273,54 @@ std::string DexFile::fieldRef(uint32_t idx) const {
   return (type(f.classIdx) + "->" + string(f.nameIdx) + ":" + type(f.typeIdx)).str();
 }
 
+std::optional<DexFile::MethodHandleItem> DexFile::methodHandle(uint32_t idx) const {
+  if (idx >= methodHandlesSize)
+    return std::nullopt;
+  Reader r{data};
+  size_t p = methodHandlesOff + 8 * size_t(idx);
+  MethodHandleItem m{r.u16(p), r.u16(p + 4)};
+  if (!r.ok)
+    return std::nullopt;
+  return m;
+}
+
+std::string DexFile::methodHandleText(uint32_t idx) const {
+  static const char *const kinds[] = {"static-put", "static-get", "instance-put", "instance-get",
+                                      "invoke-static", "invoke-instance", "invoke-constructor",
+                                      "invoke-direct", "invoke-interface"};
+  auto m = methodHandle(idx);
+  if (!m)
+    return "<invalid-method-handle>";
+  bool field = m->kind <= 3;
+  std::string kind = m->kind < 9 ? kinds[m->kind] : "kind" + std::to_string(m->kind);
+  return kind + " " + (field ? fieldRef(m->ref) : methodRef(m->ref));
+}
+
+uint32_t DexFile::callSiteOffset(uint32_t idx) const {
+  if (idx >= callSiteIdsSize)
+    return 0;
+  Reader r{data};
+  return r.u32(callSiteIdsOff + 4 * size_t(idx));
+}
+
+Expected<std::vector<EncodedValue>> DexFile::callSite(uint32_t idx) const {
+  if (idx >= callSiteIdsSize)
+    return fail(llvm::formatv("{0}: call site {1} out of range", loc, idx));
+  Reader r{data};
+  size_t pos = r.u32(callSiteIdsOff + 4 * size_t(idx));
+  uint32_t n = r.uleb(pos);
+  if (!r.ok || n > data.size())
+    return fail(llvm::formatv("{0}: bad call site {1}", loc, idx));
+  std::vector<EncodedValue> out(n);
+  for (uint32_t i = 0; i < n; ++i)
+    if (!readValue(pos, out[i], 0))
+      return fail(llvm::formatv("{0}: bad call site {1}", loc, idx));
+  if (n < 3 || out[0].kind != EncodedValue::MethodHandle || out[1].kind != EncodedValue::String ||
+      out[2].kind != EncodedValue::MethodType)
+    return fail(llvm::formatv("{0}: call site {1} is not [handle, name, type, ...]", loc, idx));
+  return out;
+}
+
 std::vector<uint32_t> DexFile::interfaces(const ClassDef &cd) const {
   std::vector<uint32_t> out;
   if (!cd.interfacesOff)

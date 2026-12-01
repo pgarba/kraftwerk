@@ -246,17 +246,17 @@ Effects effectsOf(Operation *op, const OpcodeInfo &info) {
     std::vector<uint32_t> regs = argRegs(op);
     std::vector<std::string> params;
     std::string ret;
-    if (info.index == IndexKind::CallSite) {
-      e.error = "invoke-custom is not supported";
-      return e;
-    }
-    StringRef proto = info.index == IndexKind::MethodProto ? strAttr(op, "proto") : protoOf(strAttr(op, "ref"));
+    // invoke-custom: the call site's method type, no receiver.
+    bool custom = info.index == IndexKind::CallSite;
+    StringRef proto = custom ? strAttr(op, "site_proto")
+                      : info.index == IndexKind::MethodProto ? strAttr(op, "proto")
+                                                             : protoOf(strAttr(op, "ref"));
     if (!parseProto(proto, params, ret)) {
       e.error = "bad proto";
       return e;
     }
     size_t k = 0;
-    if (!n.starts_with("invoke-static")) {
+    if (!n.starts_with("invoke-static") && !custom) {
       if (regs.empty()) {
         e.error = "invoke without receiver";
         return e;
@@ -361,6 +361,16 @@ private:
   Value rd(uint32_t r, Type t, Location loc);
   void wr(uint32_t r, Value v, Location loc);
   SmallVector<Value> edgeArgs(Block *target, Location loc, bool exceptional = false);
+  struct LocalVar {
+    uint32_t reg;
+    int64_t start, end;
+    std::string name;
+  };
+  std::vector<LocalVar> locals;
+  int64_t curPc = -1;     ///< pc of the instruction being lifted
+  int64_t curNextPc = -1; ///< pc of the instruction after it
+  int64_t codeEnd = -1;   ///< insns size (end of the last instruction)
+  StringRef localName(uint32_t r, int64_t pc, bool def) const;
 
   MethodOp method;
   ModuleOp into;
@@ -411,11 +421,42 @@ Value Lifter::rd(uint32_t r, Type t, Location loc) {
   return convert(cur[r], t, loc);
 }
 
+StringRef Lifter::localName(uint32_t r, int64_t pc, bool def) const {
+  // A local that starts right after the defining instruction (javac and d8
+  // put DBG_START_LOCAL at the next pc), else one that is live at pc.
+  if (def && curNextPc >= 0)
+    for (const LocalVar &l : locals)
+      if (l.reg == r && l.start == curNextPc)
+        return l.name;
+  for (const LocalVar &l : locals)
+    if (l.reg == r && l.start <= pc && pc < l.end)
+      return l.name;
+  return "";
+}
+
+/// Names a value after a source variable (a NameLoc around its location).
+static void nameValue(Value v, StringRef name) {
+  if (name.empty() || name == "this")
+    return;
+  MLIRContext *ctx = v.getContext();
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    if (!isa<NameLoc>(arg.getLoc()))
+      arg.setLoc(NameLoc::get(StringAttr::get(ctx, name), arg.getLoc()));
+    return;
+  }
+  Operation *op = v.getDefiningOp();
+  if (op && op->getNumResults() >= 1 && op->getResult(0) == v && !isa<NameLoc>(op->getLoc()) &&
+      !op->hasTrait<OpTrait::ConstantLike>())
+    op->setLoc(NameLoc::get(StringAttr::get(ctx, name), op->getLoc()));
+}
+
 void Lifter::wr(uint32_t r, Value v, Location loc) {
   if (r >= nregs) {
     fail(llvm::formatv("register v{0} out of range", r));
     return;
   }
+  if (!locals.empty() && curPc >= 0)
+    nameValue(v, localName(r, curPc, /*def=*/true));
   Type t = v.getType();
   if (isa<FloatType>(t))
     v = arith::BitcastOp::create(b, loc, t.isF32() ? b.getI32Type() : b.getI64Type(), v);
@@ -578,6 +619,14 @@ bool Lifter::liftBlock(Block *db) {
   if (Block *pred = db->getSinglePredecessor())
     pendingResult = endResult.lookup(pred);
   for (Operation &op : *db) {
+    // The pc after this instruction: the next op's, or the next block's.
+    curNextPc = -1;
+    if (Operation *n = op.getNextNode(); n && !isa<NextOp>(n))
+      curNextPc = getDexPc(n);
+    else if (Block *nb = db->getNextNode(); nb && !nb->empty())
+      curNextPc = getDexPc(&nb->front());
+    else
+      curNextPc = int64_t(method.getRegisters().value_or(0)) < 0 ? -1 : codeEnd;
     if (auto next = dyn_cast<NextOp>(op)) {
       Location loc = op.getLoc();
       if (pendingResult)
@@ -603,6 +652,7 @@ bool Lifter::liftOp(Operation *op, const OpcodeInfo &oi, Block *db) {
   auto objT = [&](StringRef = "") { return RefType::get(ctx); };
   auto reg = [&](StringRef a) { return regAttr(op, a); };
   int64_t pc = getDexPc(op);
+  curPc = pc;
   const TryRange *inTry = (oi.flags & Throw) ? tryAt(pc) : nullptr;
 
   // Creates a jir op that may throw; inside a try range it gets the
@@ -698,7 +748,7 @@ bool Lifter::liftOp(Operation *op, const OpcodeInfo &oi, Block *db) {
   }
   if (n == "const-method-handle" || n == "const-method-type") {
     bool h = n == "const-method-handle";
-    Attribute v = h ? op->getAttr("index") : op->getAttr("ref");
+    Attribute v = h ? op->getAttr("handle") : op->getAttr("ref");
     wr(reg("a"), simple("jir.const_opaque", objT(h ? "Ljava/lang/invoke/MethodHandle;" : "Ljava/lang/invoke/MethodType;"), {},
                         {named("kind", str(h ? "method_handle" : "method_type")), named("value", v)})->getResult(0), loc);
     return true;
@@ -754,24 +804,39 @@ bool Lifter::liftOp(Operation *op, const OpcodeInfo &oi, Block *db) {
     Value e = rd(reg("a"), objT(), loc);
     if (const TryRange *t = tryAt(pc)) {
       // A throw inside a try range goes to the handlers like any exception.
-      SmallVector<Block *> handlers;
-      SmallVector<Attribute> types;
-      SmallVector<SmallVector<Value>> hops;
-      for (auto &[type, hpc] : t->handlers) {
-        Block *h = dexBlockAt(hpc);
-        handlers.push_back(info[h].jir);
-        types.push_back(b.getStringAttr(type));
-        hops.push_back(edgeArgs(h, loc, /*exceptional=*/true));
-      }
-      // The normal successor is unreachable (the exception is never null:
-      // a null operand throws NullPointerException, which the C output models).
-      Block *dead = new Block();
-      func.getBody().push_back(dead);
-      SmallVector<ValueRange> hranges(hops.begin(), hops.end());
-      jir::DispatchOp::create(b, loc, e, ValueRange(), hranges, b.getArrayAttr(types), dead, handlers);
-      OpBuilder::InsertionGuard g(b);
-      b.setInsertionPointToEnd(dead);
-      jir::ThrowOp::create(b, loc, jir::NullOp::create(b, loc, objT("Ljava/lang/Throwable;")));
+      auto dispatchTo = [&](Value exc) {
+        SmallVector<Block *> handlers;
+        SmallVector<Attribute> types;
+        SmallVector<SmallVector<Value>> hops;
+        for (auto &[type, hpc] : t->handlers) {
+          Block *h = dexBlockAt(hpc);
+          handlers.push_back(info[h].jir);
+          types.push_back(b.getStringAttr(type));
+          hops.push_back(edgeArgs(h, loc, /*exceptional=*/true));
+        }
+        // The normal successor is unreachable: `exc` is never null here.
+        Block *dead = new Block();
+        func.getBody().push_back(dead);
+        SmallVector<ValueRange> hranges(hops.begin(), hops.end());
+        jir::DispatchOp::create(b, loc, exc, ValueRange(), hranges, b.getArrayAttr(types), dead, handlers);
+        OpBuilder::InsertionGuard g(b);
+        b.setInsertionPointToEnd(dead);
+        jir::ThrowOp::create(b, loc, jir::NullOp::create(b, loc, objT("Ljava/lang/Throwable;")));
+      };
+      // `throw null` throws a NullPointerException, which the handlers see
+      // too (the branch folds away when the operand is known non-null).
+      Value isNull = jir::RefEqOp::create(b, loc, b.getI1Type(), e, jir::NullOp::create(b, loc, objT()));
+      Block *thr = new Block(), *npe = new Block();
+      thr->insertAfter(b.getInsertionBlock());
+      npe->insertAfter(thr);
+      cf::CondBranchOp::create(b, loc, isNull, npe, ValueRange(), thr, ValueRange());
+      b.setInsertionPointToEnd(thr);
+      dispatchTo(e);
+      b.setInsertionPointToEnd(npe);
+      Value n = simple("jir.new", objT(), {}, {named("type", str("Ljava/lang/NullPointerException;"))})->getResult(0);
+      simple("jir.invoke", Type(), {n},
+             {named("kind", str("direct")), named("method", str("Ljava/lang/NullPointerException;-><init>()V"))});
+      dispatchTo(n);
       return true;
     }
     jir::ThrowOp::create(b, loc, e);
@@ -884,19 +949,22 @@ bool Lifter::liftOp(Operation *op, const OpcodeInfo &oi, Block *db) {
     return true;
   }
   if (oi.flags & Invoke) {
-    if (oi.index == IndexKind::CallSite)
-      return fail("invoke-custom is not supported");
-    StringRef m = strAttr(op, "ref");
+    bool custom = oi.index == IndexKind::CallSite;
+    // invoke-custom: `method` is the call site's name, `proto` its method
+    // type; the bootstrap method and its extra arguments come along.
+    StringRef m = custom ? strAttr(op, "site_name") : strAttr(op, "ref");
     StringRef kind = n.drop_front(7).split('/').first; // virtual, super, ...
     std::vector<std::string> params;
     std::string ret;
-    StringRef proto = oi.index == IndexKind::MethodProto ? strAttr(op, "proto") : protoOf(m);
+    StringRef proto = custom ? strAttr(op, "site_proto")
+                      : oi.index == IndexKind::MethodProto ? strAttr(op, "proto")
+                                                           : protoOf(m);
     if (!parseProto(proto, params, ret))
       return fail("bad proto " + proto);
     std::vector<uint32_t> regs = argRegs(op);
     SmallVector<Value> args;
     size_t k = 0;
-    if (kind != "static")
+    if (kind != "static" && !custom)
       args.push_back(rd(regs[k++], objT(m.split("->").first), loc));
     for (const std::string &p : params) {
       if (k >= regs.size())
@@ -907,6 +975,11 @@ bool Lifter::liftOp(Operation *op, const OpcodeInfo &oi, Block *db) {
     SmallVector<NamedAttribute> attrs = {named("kind", str(kind)), named("method", str(m))};
     if (oi.index == IndexKind::MethodProto)
       attrs.push_back(named("proto", op->getAttr("proto")));
+    if (custom) {
+      attrs.push_back(named("proto", op->getAttr("site_proto")));
+      attrs.push_back(named("jir.bootstrap", op->getAttr("bootstrap")));
+      attrs.push_back(named("jir.site_args", op->getAttr("site_args")));
+    }
     Operation *call = simple("jir.invoke", jirTypeFor(ctx, ret), args, attrs);
     if (!ret.empty() && ret != "V")
       pendingResult = call->getResult(0);
@@ -1006,6 +1079,17 @@ FailureOr<func::FuncOp> Lifter::run(std::string &error) {
     return failure();
   }
   nregs = uint32_t(method.getRegisters().value_or(0));
+  if (auto ls = method->getAttrOfType<ArrayAttr>("dex.locals")) {
+    // The end of the code: the largest local end (locals end at insns size).
+    for (Attribute a : ls)
+      codeEnd = std::max<int64_t>(codeEnd, cast<IntegerAttr>(cast<ArrayAttr>(a)[2]).getInt());
+  }
+  if (auto ls = method->getAttrOfType<ArrayAttr>("dex.locals"))
+    for (Attribute a : ls) {
+      auto e = cast<ArrayAttr>(a);
+      locals.push_back({uint32_t(cast<IntegerAttr>(e[0]).getInt()), cast<IntegerAttr>(e[1]).getInt(),
+                        cast<IntegerAttr>(e[2]).getInt(), cast<StringAttr>(e[3]).getValue().str()});
+    }
   if (auto ts = method.getTries())
     for (Attribute a : *ts) {
       auto d = cast<DictionaryAttr>(a);
@@ -1059,8 +1143,11 @@ FailureOr<func::FuncOp> Lifter::run(std::string &error) {
     func.getBody().push_back(bi.jir);
     if (bi.handler)
       bi.jir->addArgument(RefType::get(ctx), db.front().getLoc());
-    for (uint32_t r : bi.liveIn)
-      bi.jir->addArgument(storageOf(bi.in[r]), db.front().getLoc());
+    int64_t startPc = getDexPc(&db.front());
+    for (uint32_t r : bi.liveIn) {
+      BlockArgument a = bi.jir->addArgument(storageOf(bi.in[r]), db.front().getLoc());
+      nameValue(a, localName(r, startPc, /*def=*/false));
+    }
   }
   // Entry registers from the parameters.
   cur.assign(nregs, Value());
@@ -1073,6 +1160,7 @@ FailureOr<func::FuncOp> Lifter::run(std::string &error) {
       cur[r++] = entry->getArgument(ai++);
     for (const std::string &p : params) {
       Value v = entry->getArgument(ai++);
+      nameValue(v, localName(r, 0, /*def=*/false));
       if (r < nregs)
         wr(r, v, method.getLoc());
       r += catOfDesc(p) == Cat::Wide ? 2 : 1;

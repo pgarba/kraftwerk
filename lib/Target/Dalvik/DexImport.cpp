@@ -45,7 +45,7 @@ Attribute encodedValueAttr(Builder &b, const DexFile &dex, const EncodedValue &v
   case EncodedValue::Enum: return ref("enum", dex.fieldRef(uint32_t(v.bits)));
   case EncodedValue::Method: return ref("method", dex.methodRef(uint32_t(v.bits)));
   case EncodedValue::MethodType: return ref("method_type", dex.protoSignature(uint32_t(v.bits)));
-  case EncodedValue::MethodHandle: return ref("method_handle", std::to_string(v.bits));
+  case EncodedValue::MethodHandle: return ref("method_handle", dex.methodHandleText(uint32_t(v.bits)));
   case EncodedValue::Array: {
     SmallVector<Attribute> elems;
     for (const EncodedValue &e : v.elements)
@@ -328,9 +328,30 @@ bool BodyBuilder::emit(const Instruction &insn) {
       st.addAttribute("ref", b.getStringAttr(dex.methodRef(idx)));
       st.addAttribute("proto", b.getStringAttr(dex.protoSignature(insn.h)));
       break;
-    case IndexKind::CallSite:
-    case IndexKind::MethodHandle:
+    case IndexKind::CallSite: {
       i32("index", idx);
+      // The call site, resolved: bootstrap method, name, method type and
+      // the extra bootstrap arguments.
+      auto site = dex.callSite(idx);
+      if (!site) {
+        fail(llvm::toString(site.takeError()));
+        return false;
+      }
+      const std::vector<EncodedValue> &cs = *site;
+      st.addAttribute("bootstrap", b.getStringAttr(dex.methodHandleText(uint32_t(cs[0].bits))));
+      st.addAttribute("site_name", b.getStringAttr(mutf8ToUtf8(dex.string(uint32_t(cs[1].bits)))));
+      st.addAttribute("site_proto", b.getStringAttr(dex.protoSignature(uint32_t(cs[2].bits))));
+      SmallVector<Attribute> extra;
+      for (size_t k = 3; k < cs.size(); ++k)
+        extra.push_back(encodedValueAttr(b, dex, cs[k]));
+      st.addAttribute("site_args", b.getArrayAttr(extra));
+      break;
+    }
+    case IndexKind::MethodHandle:
+      if (!checked(dex.methodHandleCount(), "method handle"))
+        return false;
+      i32("index", idx);
+      st.addAttribute("handle", b.getStringAttr(dex.methodHandleText(idx)));
       break;
     }
   }
@@ -417,6 +438,20 @@ LogicalResult kraftwerk::dex::importMethodBody(MethodOp method, const DexFile &d
       tries.push_back(b.getDictionaryAttr(d));
     }
     method->setAttr("tries", b.getArrayAttr(tries));
+  }
+  // Local variables from the debug info: [reg, start, end, name, descriptor]
+  // (parameters start at 0). The lifter names SSA values after them.
+  {
+    SmallVector<Attribute> locals;
+    dex.decodeLocals(*code, method.getAccess() & AccStatic, methodIdx, [&](const LocalEntry &e) {
+      if (!e.name)
+        return;
+      locals.push_back(b.getArrayAttr({b.getI32IntegerAttr(e.reg), b.getI32IntegerAttr(int32_t(e.start)),
+                                       b.getI32IntegerAttr(int32_t(e.end)), b.getStringAttr(mutf8ToUtf8(e.name)),
+                                       b.getStringAttr(e.descriptor ? e.descriptor : "")}));
+    });
+    if (!locals.empty())
+      method->setAttr("dex.locals", b.getArrayAttr(locals));
   }
   StringAttr locName = b.getStringAttr(dex.methodRef(methodIdx));
   BodyBuilder bb(method, dex, *code, locName);

@@ -1,0 +1,18 @@
+# LLVM IR from jir: exceptions as jir.take_exception and handler tests,
+# Java compares expanded exactly (NaN on the unordered side), object
+# operations as declared runtime calls; the module passes LLVM's verifier.
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Ops.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-dex --emit=llvm --class='LOps;' %t/classes.dex > %t/ops.ll
+# RUN: opt -passes=verify -disable-output %t/ops.ll
+# RUN: FileCheck %s < %t/ops.ll
+# CHECK-LABEL: define i32 @"LOps;->compares(JJFFDD)I"
+# CHECK: fcmp olt float
+# CHECK: fcmp ugt float
+# CHECK-LABEL: define i32 @"LOps;->tryCatch(II)I"
+# CHECK: call i32 @jir.div.div(i32 %0, i32 %1)
+# CHECK-NEXT: call ptr @jir.take_exception()
+# CHECK: call i1 @"jir.is_instance:Ljava/lang/ArithmeticException;"(ptr
+# CHECK-DAG: declare i32 @"jir.get_field:LOps;->fi:I"(ptr)

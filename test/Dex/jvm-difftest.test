@@ -10,4 +10,5 @@
 # CHECK: PASS 100  LOps;->arrayData()I
 # CHECK: PASS 100  LOps;->nestedTry(Ljava/lang/String;I)Ljava/lang/String;
 # CHECK: PASS 100  LOps;->stringSwitch(Ljava/lang/String;)I
-# CHECK: passed 39, failed 0
+# CHECK: PASS 100  LOps;->throwNull(I)Ljava/lang/String;
+# CHECK: passed 40, failed 0

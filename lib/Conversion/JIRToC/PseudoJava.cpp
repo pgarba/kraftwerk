@@ -35,6 +35,7 @@
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <functional>
 #include <map>
 #include <set>
 
@@ -42,6 +43,21 @@ using namespace mlir;
 using namespace kraftwerk::jir;
 
 namespace {
+
+/// User names (project database) for the printer running on this thread:
+/// class descriptors, methods "Lc;->m(..)R" and fields "Lc;->f:T".
+thread_local const llvm::StringMap<std::string> *userNames = nullptr;
+
+/// The user's name for a method or field symbol, else its own name.
+std::string memberName(StringRef sym) {
+  if (userNames) {
+    auto it = userNames->find(sym);
+    if (it != userNames->end())
+      return it->second;
+  }
+  StringRef rest = sym.split("->").second;
+  return rest.split('(').first.split(':').first.str();
+}
 
 /// "Ljava/lang/String;" -> "String", "La/b/C$D;" -> "C.D", "[I" -> "int[]".
 std::string javaType(StringRef d) {
@@ -65,6 +81,11 @@ std::string javaType(StringRef d) {
   case 'V': base = "void"; break;
   default: {
     StringRef n = d;
+    if (auto it = userNames ? userNames->find(d) : llvm::StringMap<std::string>::const_iterator();
+        userNames && it != userNames->end()) {
+      base = it->second;
+      break;
+    }
     if (n.starts_with("L") && n.ends_with(";"))
       n = n.drop_front().drop_back();
     n = n.rsplit('/').second.empty() ? n : n.rsplit('/').second;
@@ -146,6 +167,7 @@ private:
   std::string name(Value v);
   std::string expr(Value v, int prec = 100);
   std::string exprOf(Operation *op, int &prec);
+  std::string indyText(InvokeOp o, int &prec);
   std::string shiftCount(Value cnt);
   std::string cond(Value v, bool negate);
   bool inlined(Value v);
@@ -193,6 +215,11 @@ private:
   std::vector<unsigned> loopSwitchDepth; ///< switchDepth when each loop opened
   std::vector<Value> hoisted; ///< declared at the top (defined inside a try)
   std::vector<Block *> orphans; ///< blocks reached only through labels
+  llvm::DenseSet<Value> debugNamed, sharedVars;
+  std::vector<std::pair<std::string, std::string>> sharedDecls; ///< type, name
+  void assignDebugNames();
+  bool edgeIsNoop(Block *dest, ValueRange args);
+  void assign(const std::string &n, const std::string &e, bool isInt);
   llvm::StringSet<> pureDecls;
 };
 
@@ -208,6 +235,89 @@ std::string Printer::typeName(Value v) {
   if (t.isInteger(8)) return "byte";
   if (t.isInteger(16)) return "short";
   return "var";
+}
+
+/// The source variable name of a value (debug info: a NameLoc on its
+/// definition or block argument), or "".
+static std::string debugName(Value v) {
+  Location loc = isa<BlockArgument>(v) ? cast<BlockArgument>(v).getLoc() : v.getDefiningOp()->getLoc();
+  std::function<std::string(Location)> find = [&](Location l) -> std::string {
+    if (auto n = dyn_cast<NameLoc>(l))
+      return n.getName().str();
+    if (auto f = dyn_cast<FusedLoc>(l))
+      for (Location c : f.getLocations())
+        if (std::string r = find(c); !r.empty())
+          return r;
+    return "";
+  };
+  return find(loc);
+}
+
+/// Values named after source variables: a name used by several SSA values
+/// (or by a block argument) is one Java variable, declared at the top and
+/// assigned at each definition; values whose type differs from the
+/// variable's get a suffixed name.
+void Printer::assignDebugNames() {
+  std::map<std::string, std::vector<Value>> groups;
+  std::vector<std::string> order;
+  auto isException = [](Value v) {
+    auto a = dyn_cast<BlockArgument>(v);
+    return a && a.getArgNumber() == 0 &&
+           llvm::any_of(a.getOwner()->getPredecessors(), [](Block *p) { return isa<DispatchOp>(p->getTerminator()); });
+  };
+  auto visit = [&](Value v) {
+    if (isa<RefType>(v.getType()) || v.getType().isIntOrFloat()) {
+      std::string n = debugName(v);
+      if (n.empty())
+        return;
+      if (isException(v)) { // a catch parameter: its own scope
+        names[v] = n;
+        debugNamed.insert(v);
+        return;
+      }
+      if (!groups.count(n))
+        order.push_back(n);
+      groups[n].push_back(v);
+    }
+  };
+  for (Block &b : f.getBody()) {
+    for (BlockArgument a : b.getArguments())
+      visit(a);
+    for (Operation &op : b)
+      if (op.getNumResults() >= 1)
+        visit(op.getResult(0));
+  }
+  for (const std::string &n : order) {
+    std::vector<Value> &vs = groups[n];
+    std::map<std::string, std::vector<Value>> byType;
+    std::vector<std::string> typeOrder;
+    for (Value v : vs) {
+      std::string t = typeName(v);
+      if (!byType.count(t))
+        typeOrder.push_back(t);
+      byType[t].push_back(v);
+    }
+    for (size_t k = 0; k < typeOrder.size(); ++k) {
+      std::string vn = k == 0 ? n : n + "_" + std::to_string(k);
+      std::vector<Value> &tv = byType[typeOrder[k]];
+      bool shared = tv.size() > 1 || llvm::any_of(tv, [](Value v) {
+        auto a = dyn_cast<BlockArgument>(v);
+        return a && !a.getOwner()->isEntryBlock();
+      });
+      for (Value v : tv) {
+        names[v] = vn;
+        debugNamed.insert(v);
+        if (shared)
+          sharedVars.insert(v);
+      }
+      nameCount[vn]++;
+      if (shared && !llvm::any_of(tv, [](Value v) {
+            auto a = dyn_cast<BlockArgument>(v);
+            return a && a.getOwner()->isEntryBlock();
+          }))
+        sharedDecls.push_back({typeOrder[k], vn});
+    }
+  }
 }
 
 std::string Printer::name(Value v) {
@@ -257,6 +367,8 @@ bool Printer::inlined(Value v) {
   Operation *def = v.getDefiningOp();
   if (!def)
     return false;
+  if (debugNamed.count(v) && !isa<arith::ConstantOp, NullOp, ConstStringOp>(def))
+    return false; // a source variable stays a variable
   if (isa<arith::ConstantOp, NullOp, ConstStringOp>(def))
     return true;
   // Truncations only feeding extensions print as one cast.
@@ -351,6 +463,72 @@ std::string Printer::shiftCount(Value cnt) {
     if (auto i = dyn_cast<IntegerAttr>(k.getValue()))
       return std::to_string(i.getInt());
   return expr(cnt, 4);
+}
+
+/// invoke-custom, readably: javac's string concatenation as `a + "x" + b`,
+/// lambdas and method references as Owner::method (with what they
+/// capture), anything else as an annotated invokedynamic.
+std::string Printer::indyText(InvokeOp o, int &prec) {
+  StringRef bsm = o->getAttrOfType<StringAttr>("jir.bootstrap") ? o->getAttrOfType<StringAttr>("jir.bootstrap").getValue() : "";
+  ArrayAttr extra = o->getAttrOfType<ArrayAttr>("jir.site_args");
+  auto argList = [&](unsigned from) {
+    std::string s;
+    for (unsigned i = from; i < o.getArgs().size(); ++i)
+      s += (i > from ? ", " : "") + expr(o.getArgs()[i], 15);
+    return s;
+  };
+  if (bsm.contains("StringConcatFactory;->makeConcatWithConstants") && extra && extra.size() >= 1 &&
+      isa<StringAttr>(extra[0])) {
+    // Recipe: \1 = the next argument, \2 = the next constant.
+    StringRef recipe = cast<StringAttr>(extra[0]).getValue();
+    std::vector<std::string> parts;
+    std::string lit;
+    unsigned argI = 0, constI = 1;
+    auto flush = [&]() {
+      if (!lit.empty())
+        parts.push_back(javaString(lit));
+      lit.clear();
+    };
+    for (char c : recipe) {
+      if (c == '\1' && argI < o.getArgs().size()) {
+        flush();
+        parts.push_back(expr(o.getArgs()[argI++], 4));
+      } else if (c == '\2' && extra.size() > constI) {
+        flush();
+        Attribute k = extra[constI++];
+        parts.push_back(isa<StringAttr>(k) ? javaString(cast<StringAttr>(k).getValue()) : "?");
+      } else {
+        lit += c;
+      }
+    }
+    flush();
+    if (parts.empty())
+      return "\"\"";
+    // Keep it a string concatenation even if no literal comes first.
+    if (parts.size() == 1 || (parts[0].front() != '"' && parts[1].front() != '"'))
+      parts.insert(parts.begin(), "\"\"");
+    prec = 4;
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i)
+      out += (i ? " + " : "") + parts[i];
+    return out;
+  }
+  if (bsm.contains("LambdaMetafactory;->") && extra && extra.size() >= 2 && isa<DictionaryAttr>(extra[1])) {
+    // The implementation method handle: "invoke-static La/B;->m(...)R".
+    StringRef impl = cast<StringAttr>(cast<DictionaryAttr>(extra[1]).get("value")).getValue();
+    StringRef ref = impl.split(' ').second;
+    auto [owner, rest] = ref.split("->");
+    std::string target = (impl.starts_with("invoke-constructor") ? javaType(owner) + "::new"
+                                                                 : javaType(owner) + "::" + rest.split('(').first.str());
+    std::string iface = javaType(protoOfMethod("x->x" + (o.getProto() ? o.getProto()->str() : std::string("()V"))).rsplit(')').second);
+    prec = 2; // a cast
+    if (o.getArgs().empty())
+      return "(" + iface + ") " + target;
+    return "(" + iface + ") " + target + " /* captures " + argList(0) + " */";
+  }
+  std::string owner = bsm.split(' ').second.split("->").first.str();
+  std::string bname = bsm.split("->").second.split('(').first.str();
+  return "invokedynamic " + o.getMethod().str() + "(" + argList(0) + ") /* bootstrap " + javaType(owner) + "." + bname + " */";
 }
 
 std::string Printer::exprOf(Operation *op, int &prec) {
@@ -526,34 +704,35 @@ std::string Printer::exprOf(Operation *op, int &prec) {
       .Case([&](FilledNewArrayOp o) { return "new " + javaType(o.getType()) + " {" + args(o.getElements()) + "}"; })
       .Case([&](ArrayLengthOp o) { return expr(o.getArray(), 1) + ".length"; })
       .Case([&](AloadOp o) { return expr(o.getArray(), 1) + "[" + expr(o.getIndex(), 15) + "]"; })
-      .Case([&](GetFieldOp o) { return expr(o.getObject(), 1) + "." + o.getField().split("->").second.split(':').first.str(); })
-      .Case([&](GetStaticOp o) {
-        auto [owner, rest] = o.getField().split("->");
-        return javaType(owner) + "." + rest.split(':').first.str();
-      })
+      .Case([&](GetFieldOp o) { return expr(o.getObject(), 1) + "." + memberName(o.getField()); })
+      .Case([&](GetStaticOp o) { return javaType(o.getField().split("->").first) + "." + memberName(o.getField()); })
       .Case([&](InvokeOp o) -> std::string {
-        auto [owner, rest] = o.getMethod().split("->");
-        StringRef mname = rest.split('(').first;
+        StringRef owner = o.getMethod().split("->").first;
         StringRef kind = o.getKind();
+        if (kind == "custom")
+          return indyText(o, prec);
+        std::string mname = memberName(o.getMethod());
         if (kind == "static")
-          return javaType(owner) + "." + mname.str() + "(" + args(o.getArgs()) + ")";
-        if (kind == "custom" || kind == "polymorphic")
-          return "invoke_" + kind.str() + "(" + o.getMethod().str() + ", " + args(o.getArgs()) + ")";
+          return javaType(owner) + "." + mname + "(" + args(o.getArgs()) + ")";
         std::string recv = kind == "super" ? "super" : expr(o.getArgs()[0], 1);
-        return recv + "." + mname.str() + "(" + args(o.getArgs(), 1) + ")";
+        return recv + "." + mname + "(" + args(o.getArgs(), 1) + ")";
       })
       .Case([&](CheckCastOp o) { prec = 2; return "(" + javaType(o.getType()) + ") " + expr(o.getObject(), 2); })
       .Case([&](InstanceOfOp o) { prec = 6; return expr(o.getObject(), 6) + " instanceof " + javaType(o.getType()); })
-      .Case([&](ConstOpaqueOp o) {
-        std::string s;
-        llvm::raw_string_ostream ss(s);
-        ss << o.getKind() << "(" << o.getValue() << ")";
-        return s;
+      .Case([&](ConstOpaqueOp o) -> std::string {
+        StringRef v = isa<StringAttr>(o.getValue()) ? cast<StringAttr>(o.getValue()).getValue() : StringRef();
+        if (o.getKind() == "method_type")
+          return "MethodType(\"" + v.str() + "\")";
+        return "MethodHandle(" + v.str() + ")";
       })
       .Default([&](Operation *o) { return "/* " + o->getName().getStringRef().str() + " */"; });
 }
 
-std::string Printer::declare(Value v) { return typeName(v) + " " + name(v); }
+std::string Printer::declare(Value v) {
+  if (sharedVars.count(v))
+    return name(v); // declared at the top
+  return typeName(v) + " " + name(v);
+}
 
 void Printer::statements(Block *b) {
   for (Operation &op : *b) {
@@ -647,7 +826,10 @@ void Printer::statements(Block *b) {
         hoisted.push_back(r);
         line(name(r) + " = " + e + ";");
       } else {
-        line(declare(r) + " = " + e + ";");
+        if (sharedVars.count(r))
+          assign(name(r), e, r.getType().isInteger(32) || r.getType().isInteger(64));
+        else
+          line(declare(r) + " = " + e + ";");
       }
       if (!hasSideEffects(&op))
         pureDecls.insert(name(r));
@@ -655,10 +837,9 @@ void Printer::statements(Block *b) {
     }
     llvm::TypeSwitch<Operation *>(&op)
         .Case([&](AstoreOp o) { line(expr(o.getArray(), 1) + "[" + expr(o.getIndex(), 15) + "] = " + expr(o.getValue(), 14) + ";"); })
-        .Case([&](PutFieldOp o) { line(expr(o.getObject(), 1) + "." + o.getField().split("->").second.split(':').first.str() + " = " + expr(o.getValue(), 14) + ";"); })
+        .Case([&](PutFieldOp o) { line(expr(o.getObject(), 1) + "." + memberName(o.getField()) + " = " + expr(o.getValue(), 14) + ";"); })
         .Case([&](PutStaticOp o) {
-          auto [owner, rest] = o.getField().split("->");
-          line(javaType(owner) + "." + rest.split(':').first.str() + " = " + expr(o.getValue(), 14) + ";");
+          line(javaType(o.getField().split("->").first) + "." + memberName(o.getField()) + " = " + expr(o.getValue(), 14) + ";");
         })
         .Case([&](InvokeOp o) { int p; line(exprOf(o, p) + ";"); })
         .Case([&](MonitorOp o) { line(std::string(o.getEnter() ? "monitor_enter(" : "monitor_exit(") + expr(o.getObject(), 15) + ");"); })
@@ -670,6 +851,43 @@ void Printer::statements(Block *b) {
         })
         .Default([&](Operation *o) { int p; line(exprOf(o, p) + ";"); });
   }
+}
+
+/// `n = e;` as `n++`, `n--` or `n += ...` where that reads better (ints).
+void Printer::assign(const std::string &n, const std::string &e, bool isInt) {
+  if (e == n) // a source variable assigned to itself
+    return;
+  if (isInt && (e == n + " + 1" || e == n + " + 1L"))
+    return line(n + "++;");
+  if (isInt && (e == n + " - 1" || e == n + " + -1" || e == n + " - 1L" || e == n + " + -1L"))
+    return line(n + "--;");
+  if (isInt && StringRef(e).starts_with(n + " + ")) {
+    std::string r = e.substr(n.size() + 3);
+    if (r.size() > 2 && r.front() == '(' && r.back() == ')') {
+      int depth = 0;
+      bool whole = true;
+      for (size_t k = 0; k < r.size(); ++k) {
+        depth += r[k] == '(' ? 1 : r[k] == ')' ? -1 : 0;
+        if (depth == 0 && k + 1 < r.size())
+          whole = false;
+      }
+      if (whole)
+        r = r.substr(1, r.size() - 2);
+    }
+    return line(n + " += " + r + ";");
+  }
+  line(n + " = " + e + ";");
+}
+
+/// True if an edge assigns nothing visible: every argument receives itself
+/// or the same source variable.
+bool Printer::edgeIsNoop(Block *dest, ValueRange args) {
+  for (unsigned i = 0; i < args.size(); ++i) {
+    Value a = dest->getArgument(i);
+    if (args[i] != a && !(sharedVars.count(a) && names.count(args[i]) && names[args[i]] == name(a)))
+      return false;
+  }
+  return true;
 }
 
 /// Assignments of the block arguments of `dest` for an edge (parallel copy).
@@ -701,27 +919,7 @@ void Printer::copies(Block *dest, ValueRange args, unsigned skip) {
   }
   for (auto &[a, v] : moves) {
     std::string e = special.count(v) && !v.getDefiningOp() ? special[v] : expr(v, 14);
-    std::string n = name(a);
-    bool isInt = a.getType().isInteger(32) || a.getType().isInteger(64);
-    if (isInt && (e == n + " + 1" || e == n + " + 1L"))
-      line(n + "++;");
-    else if (isInt && (e == n + " - 1" || e == n + " + -1" || e == n + " - 1L" || e == n + " + -1L"))
-      line(n + "--;");
-    else if (isInt && StringRef(e).starts_with(n + " + ")) {
-      std::string r = e.substr(n.size() + 3);
-      if (r.size() > 2 && r.front() == '(' && r.back() == ')') {
-        int depth = 0;
-        bool whole = true;
-        for (size_t k = 0; k < r.size(); ++k) {
-          depth += r[k] == '(' ? 1 : r[k] == ')' ? -1 : 0;
-          if (depth == 0 && k + 1 < r.size()) whole = false;
-        }
-        if (whole) r = r.substr(1, r.size() - 2);
-      }
-      line(n + " += " + r + ";");
-    }
-    else
-      line(n + " = " + e + ";");
+    assign(name(a), e, a.getType().isInteger(32) || a.getType().isInteger(64));
   }
   for (auto &[a, v] : moves)
     if (!v.getDefiningOp())
@@ -948,8 +1146,8 @@ Block *Printer::emitOne(Block *b, Block *follow) {
       fol = follow;
     if (fol && isLoopJump(fol))
       fol = nullptr;
-    bool tEmpty = tt == fol && br.getTrueDestOperands().empty();
-    bool fEmpty = ff == fol && br.getFalseDestOperands().empty();
+    bool tEmpty = tt == fol && edgeIsNoop(tt, br.getTrueDestOperands());
+    bool fEmpty = ff == fol && edgeIsNoop(ff, br.getFalseDestOperands());
     if (tEmpty && !fEmpty) {
       line("if (" + cond(br.getCondition(), true) + ") {");
       ++indent;
@@ -1047,6 +1245,8 @@ void Printer::print() {
     l.exit = best;
   }
 
+  assignDebugNames();
+
   // Header: signature.
   StringRef sym = f.getSymName();
   auto [owner, rest] = sym.split("->");
@@ -1068,7 +1268,7 @@ void Printer::print() {
   else if (mname == "<clinit>")
     sig = "static ";
   else
-    sig += javaType(ret) + " " + mname.str();
+    sig += javaType(ret) + " " + memberName(sym);
   Block &entry = f.getBody().front();
   if (mname != "<clinit>") {
     sig += "(";
@@ -1099,12 +1299,15 @@ void Printer::print() {
       continue;
     for (BlockArgument a : b.getArguments()) {
       bool isExc = a.getArgNumber() == 0 && llvm::any_of(b.getPredecessors(), [](Block *p) { return isa<DispatchOp>(p->getTerminator()); });
-      if (!isExc && !a.use_empty())
+      if (!isExc && !a.use_empty() && !sharedVars.count(a))
         decls += "    " + declare(a) + ";\n";
     }
   }
+  for (auto &[t, n] : sharedDecls)
+    decls += "    " + t + " " + n + ";\n";
   for (Value v : hoisted)
-    decls += "    " + declare(v) + ";\n";
+    if (!sharedVars.count(v))
+      decls += "    " + declare(v) + ";\n";
   // Resolve label markers: keep labels that are jumped to.
   std::string text;
   std::set<unsigned> printedLabels;
@@ -1185,6 +1388,10 @@ void Printer::print() {
 
 } // namespace
 
-void kraftwerk::jir::printPseudoJava(func::FuncOp f, llvm::raw_ostream &os) {
+void kraftwerk::jir::printPseudoJava(func::FuncOp f, llvm::raw_ostream &os,
+                                     const llvm::StringMap<std::string> *names) {
+  const llvm::StringMap<std::string> *saved = userNames;
+  userNames = names;
   Printer(f, os).print();
+  userNames = saved;
 }

@@ -11,6 +11,7 @@
 
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/DexSession.h"
+#include "kraftwerk/Service/DexTools.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Patcher.h"
@@ -466,7 +467,8 @@ private:
 std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
                                              const json::Array &messages,
                                              EventStream &ev,
-                                             std::string &error) {
+                                             std::string &error,
+                                             json::Array toolList = toolSchemas()) {
   Endpoint ep = splitEndpoint(cfg.endpoint);
   httplib::Client cli(ep.origin);
   cli.set_connection_timeout(10);
@@ -474,7 +476,7 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
   cli.set_write_timeout(60);
 
   json::Object body{{"messages", json::Array(messages)},
-                    {"tools", toolSchemas()},
+                    {"tools", std::move(toolList)},
                     {"tool_choice", "auto"},
                     {"stream", true},
                     {"temperature", cfg.temperature}};
@@ -654,8 +656,87 @@ std::optional<json::Object> streamCompletion(const AgentConfig &cfg,
   return msg;
 }
 
+/// The agent on a DEX/APK: the same loop with the DEX tools.
+void runDexAgent(json::Object body, std::shared_ptr<DexSession> dex, EventStream &ev) {
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  state.agentCancel = false;
+  json::Array messages;
+  messages.push_back(json::Object{{"role", "system"}, {"content", dexAgentSystemPrompt(*dex)}});
+  if (const json::Object *ctx = body.getObject("context")) {
+    std::string c = "Current view:";
+    if (auto m = ctx->getString("method"))
+      c += " method " + m->str();
+    if (auto v = ctx->getString("view"))
+      c += ", view " + v->str();
+    if (auto sel = ctx->getString("selection"); sel && !sel->empty())
+      c += "\nSelected text:\n" + sel->substr(0, 4000).str();
+    messages.push_back(json::Object{{"role", "system"}, {"content", json::fixUTF8(c)}});
+  }
+  if (const json::Array *hist = body.getArray("messages"))
+    for (const json::Value &m : *hist)
+      messages.push_back(m);
+  DexToolContext tctx{*dex, state.results,
+                      [&](const std::string &type, json::Value data) { ev.send(type, std::move(data)); }};
+  for (unsigned step = 0; step < cfg.maxSteps; ++step) {
+    std::string error;
+    auto msg = streamCompletion(cfg, messages, ev, error, dexToolSchemas());
+    if (!msg) {
+      ev.send("error", json::Object{{"message", error}});
+      break;
+    }
+    json::Object forHistory = *msg;
+    forHistory.erase("reasoning_content");
+    ev.send("message", json::Object(forHistory));
+    messages.push_back(json::Object(forHistory));
+    const json::Array *tcs = msg->getArray("tool_calls");
+    if (!tcs || tcs->empty())
+      break;
+    for (const json::Value &tv : *tcs) {
+      const json::Object *tc = tv.getAsObject();
+      const json::Object *fn = tc ? tc->getObject("function") : nullptr;
+      if (!fn)
+        continue;
+      std::string id = tc->getString("id").value_or("").str();
+      std::string name = fn->getString("name").value_or("").str();
+      std::string args = fn->getString("arguments").value_or("{}").str();
+      ev.send("tool_call", json::Object{{"id", id}, {"name", name}, {"arguments", args}});
+      auto t0 = std::chrono::steady_clock::now();
+      std::string out = runDexTool(tctx, name, args);
+      double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::string forModel = out;
+      if (out.size() > cfg.maxToolChars) {
+        unsigned rid = state.results.next++;
+        state.results.results[rid] = out;
+        forModel = json::fixUTF8(out.substr(0, cfg.maxToolChars)) +
+                   formatv("\n[cut: {0} of {1} characters shown; this is result#{2}, use read_result to read more]",
+                           cfg.maxToolChars, out.size(), rid)
+                       .str();
+      }
+      ev.send("tool_result", json::Object{{"id", id}, {"name", name},
+                                          {"content", json::fixUTF8(out.substr(0, 200000))},
+                                          {"chars", int64_t(out.size())}, {"seconds", secs}});
+      json::Object toolMsg{{"role", "tool"}, {"tool_call_id", id}, {"name", name}, {"content", forModel}};
+      ev.send("message", json::Object(toolMsg));
+      messages.push_back(std::move(toolMsg));
+      if (!ev.alive() || state.agentCancel.load())
+        break;
+    }
+    if (!ev.alive() || state.agentCancel.load())
+      break;
+    if (step + 1 == cfg.maxSteps)
+      ev.send("error", json::Object{{"message", formatv("stopped after {0} steps (step cap)", cfg.maxSteps).str()}});
+  }
+  ev.send("done", json::Object{});
+}
+
 void runAgent(json::Object body, httplib::DataSink &sink) {
   EventStream ev(sink);
+  if (auto dex = state.currentDex())
+    return runDexAgent(std::move(body), dex, ev);
   std::shared_ptr<Session> session = state.current();
   if (!session) {
     ev.send("error", json::Object{{"message", "no binary is open"}});
@@ -1496,6 +1577,33 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, json::Object{{"refs", std::move(to)}, {"callees", std::move(from)}});
   });
 
+  svr.Get("/api/dex/annotations", [](const httplib::Request &, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    json::Object names, comments;
+    for (auto &[k, n] : d->names())
+      names[json::fixUTF8(k)] = json::fixUTF8(n);
+    for (auto &[k, c] : d->comments())
+      comments[json::fixUTF8(k)] = json::fixUTF8(c);
+    sendJson(res, json::Object{{"names", std::move(names)}, {"comments", std::move(comments)}});
+  });
+
+  svr.Post("/api/dex/annotate", [](const httplib::Request &req, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string sym = body->getString("sym").value_or("").str(), error;
+    if (auto n = body->getString("name"); n && !d->rename(sym, n->str(), error))
+      return sendError(res, error);
+    if (auto c = body->getString("comment"); c && !d->setComment(sym, c->str(), error))
+      return sendError(res, error);
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
   svr.Get("/api/dex/strings", [](const httplib::Request &, httplib::Response &res) {
     auto d = state.currentDex();
     if (!d)
@@ -1716,18 +1824,26 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
+    if (auto d = state.currentDex()) {
+      std::string v = d->extra(req.get_param_value("key"));
+      return res.set_content(v.empty() ? "null" : v, "application/json");
+    }
     NEED_SESSION(s);
     std::string v = s->extra(req.get_param_value("key"));
     res.set_content(v.empty() ? "null" : v, "application/json");
   });
 
   svr.Post("/api/extra", [](const httplib::Request &req, httplib::Response &res) {
-    NEED_SESSION(s);
     auto v = json::parse(req.body);
     if (!v) {
       llvm::consumeError(v.takeError());
       return sendError(res, "invalid JSON");
     }
+    if (auto d = state.currentDex()) {
+      d->setExtra(req.get_param_value("key"), req.body);
+      return sendJson(res, json::Object{{"ok", true}});
+    }
+    NEED_SESSION(s);
     s->setExtra(req.get_param_value("key"), req.body);
     sendJson(res, json::Object{{"ok", true}});
   });
@@ -2130,7 +2246,7 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Get("/api/agent/tools", [](const httplib::Request &, httplib::Response &res) {
-    sendJson(res, toolSchemas());
+    sendJson(res, state.currentDex() ? dexToolSchemas() : toolSchemas());
   });
 
   svr.Post("/api/agent/stop", [](const httplib::Request &, httplib::Response &res) {
@@ -2140,7 +2256,6 @@ void addRoutes(httplib::Server &svr) {
 
   svr.Post("/api/agent/tool", [](const httplib::Request &req, httplib::Response &res) {
     // Run one tool directly (UI testing and debugging of tools).
-    NEED_SESSION(s);
     auto body = parseBody(req, res);
     if (!body)
       return;
@@ -2151,6 +2266,11 @@ void addRoutes(httplib::Server &svr) {
       args.clear();
       os << *a;
     }
+    if (auto dex = state.currentDex()) {
+      DexToolContext dctx{*dex, state.results, nullptr};
+      return sendJson(res, json::Object{{"output", runDexTool(dctx, name, args)}});
+    }
+    NEED_SESSION(s);
     std::atomic<bool> cancel{false};
     ToolContext tctx{*s, state.results, &cancel, nullptr, ""};
     sendJson(res, json::Object{{"output", runTool(tctx, name, args)}});
@@ -2185,6 +2305,17 @@ int main(int argc, char **argv) {
     if (inputFile.empty()) {
       llvm::errs() << "need BINARY\n";
       return 1;
+    }
+    if (!oneTool.empty() && DexSession::looksLikeDex(inputFile)) {
+      auto d = DexSession::open(inputFile);
+      if (!d) {
+        llvm::errs() << inputFile << ": " << llvm::toString(d.takeError()) << "\n";
+        return 1;
+      }
+      DexToolContext dctx{**d, state.results, nullptr};
+      std::string out = runDexTool(dctx, oneTool, oneToolArgs);
+      llvm::outs() << out;
+      return llvm::StringRef(out).starts_with("error:") ? 1 : 0;
     }
     auto opened = Session::open(inputFile);
     if (!opened) {

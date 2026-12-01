@@ -1,0 +1,46 @@
+# The Studio agent's tools on a DEX file (one-shot mode).
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Obf2.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-server %t/classes.dex --tool=list_methods --tool-args='{"class":"LObf2;"}' | FileCheck %s --check-prefix=METHODS
+# METHODS: field K1:[B
+# METHODS: LObf2;->d(Ljava/lang/String;)Ljava/lang/String;
+# A unique method name needs no prototype; deobfuscation decrypts.
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->url","deobfuscate":true}' | FileCheck %s --check-prefix=VIEW
+# VIEW: ; 1 strings decrypted
+# VIEW: return "https://example.invalid/api/v2";
+# RUN: kraftwerk-server %t/classes.dex --tool=xrefs --tool-args='{"ref":"LObf2;->d(Ljava/lang/String;)Ljava/lang/String;"}' | FileCheck %s --check-prefix=XREFS
+# XREFS: ; 3 references to
+# XREFS: LObf2;->unicode()Ljava/lang/String; @0x0002 invoke
+# XREFS: Ljavax/crypto/Cipher;->doFinal([B)[B
+# RUN: kraftwerk-server %t/classes.dex --tool=strings --tool-args='{"filter":"ecb"}' | FileCheck %s --check-prefix=STR
+# STR: "AES/ECB/PKCS5Padding"  LObf2;->e(Ljava/lang/String;)Ljava/lang/String; @0x0000
+# RUN: not kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->nope"}' | FileCheck %s --check-prefix=ERR
+# ERR: error: no method LObf2;->nope
+
+# Project database: names and comments persist next to the file and show
+# in the java view (declaration, calls, fields, class names).
+# RUN: rm -f %t/classes.dex.kraftwerk.db*
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d","name":"decryptCbc"}' | FileCheck %s --check-prefix=REN
+# REN: renamed LObf2;->d(Ljava/lang/String;)Ljava/lang/String; to decryptCbc
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;","name":"Strings"}'
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->K1:[B","name":"cbcKey"}'
+# RUN: kraftwerk-server %t/classes.dex --tool=comment --tool-args='{"sym":"LObf2;->greet","text":"builds the greeting"}'
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->greet"}' | FileCheck %s --check-prefix=NAMED
+# NAMED: // builds the greeting
+# NAMED: public static String greet(String p0) {
+# NAMED: Strings.decryptCbc(
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->d"}' | FileCheck %s --check-prefix=DECL
+# DECL: static String decryptCbc(String p0) {
+# DECL: Strings.cbcKey
+# RUN: kraftwerk-server %t/classes.dex --tool=list_methods --tool-args='{"class":"LObf2;"}' | FileCheck %s --check-prefix=LISTN
+# LISTN: user: "Strings"
+# LISTN: field K1:[B "cbcKey"
+# LISTN: LObf2;->d(Ljava/lang/String;)Ljava/lang/String; "decryptCbc"
+# LISTN: LObf2;->greet(Ljava/lang/String;)Ljava/lang/String;  // builds the greeting
+# RUN: not kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->url","name":"no way"}' | FileCheck %s --check-prefix=BADN
+# BADN: error: not a Java identifier: no way
+# RUN: kraftwerk-server %t/classes.dex --tool=rename --tool-args='{"sym":"LObf2;->d","name":""}'
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf2;->d"}' | FileCheck %s --check-prefix=UNNAMED
+# UNNAMED: static String d(String p0) {

@@ -17,7 +17,15 @@
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/raw_ostream.h"
+
+#include <memory>
+
+namespace llvm {
+class LLVMContext;
+class Module;
+} // namespace llvm
 
 #include <string>
 #include <vector>
@@ -35,8 +43,16 @@ struct JNIOptions {
 mlir::LogicalResult printJNIC(mlir::ModuleOp module, llvm::raw_ostream &os, std::string &error,
                               const JNIOptions &opts = {});
 
-/// Prints a function as structured Java-like pseudocode.
-void printPseudoJava(mlir::func::FuncOp f, llvm::raw_ostream &os);
+/// LLVM IR for analysis (see JIRToLLVM.cpp): object operations as calls of
+/// declared runtime functions, exceptions explicit. `input` is not changed.
+mlir::LogicalResult translateToLLVMIR(mlir::ModuleOp input, llvm::LLVMContext &llctx,
+                                      std::unique_ptr<llvm::Module> &out, std::string &error);
+
+/// Prints a function as structured Java-like pseudocode. `names` (optional):
+/// user names for class descriptors, methods "Lc;->m(..)R" and fields
+/// "Lc;->f:T", printed instead of the names in the DEX.
+void printPseudoJava(mlir::func::FuncOp f, llvm::raw_ostream &os,
+                     const llvm::StringMap<std::string> *names = nullptr);
 
 } // namespace kraftwerk::jir
 

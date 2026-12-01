@@ -16,6 +16,7 @@ find_package(ZLIB REQUIRED)
 add_mlir_library(KraftwerkService
   Analysis.cpp
   DexSession.cpp
+  DexTools.cpp
   Disassembler.cpp
   FunctionEmulator.cpp
   LiftPipeline.cpp

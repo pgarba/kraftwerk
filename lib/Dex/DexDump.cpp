@@ -107,6 +107,8 @@ public:
   Dumper(llvm::raw_ostream &os, const DexFile &dex) : os(os), dex(dex) {}
 
   void dumpClass(uint32_t idx);
+  void dumpMethodHandle(uint32_t idx);
+  void dumpCallSite(uint32_t idx);
 
 private:
   void dumpField(const EncodedField &f, uint32_t i, const EncodedValue *value);
@@ -219,6 +221,81 @@ void Dumper::dumpClass(uint32_t idx) {
   const char *file = dex.stringData(cd.sourceFileIdx);
   os << fmt("  source_file_idx   : %d (%s)\n\n", int32_t(cd.sourceFileIdx),
             cd.sourceFileIdx == kNoIndex ? "unknown" : orNull(file));
+}
+
+void Dumper::dumpMethodHandle(uint32_t idx) {
+  auto mh = dex.methodHandle(idx);
+  std::string type = "??", cls = "??", member = "??", memberType = "??";
+  if (mh) {
+    static const char *const kTypes[] = {"put-static", "get-static", "put-instance", "get-instance",
+                                         "invoke-static", "invoke-instance", "invoke-constructor",
+                                         "invoke-direct", "invoke-interface"};
+    if (mh->kind < 9) {
+      type = kTypes[mh->kind];
+      bool invoke = mh->kind >= 4;
+      bool instance = mh->kind == 2 || mh->kind == 3 || mh->kind == 5 || mh->kind == 7 || mh->kind == 8;
+      if (invoke && mh->ref < dex.methodIds().size()) {
+        const MethodId &m = dex.methodIds()[mh->ref];
+        cls = orNull(dex.typeDescriptor(m.classIdx));
+        member = orNull(dex.stringData(m.nameIdx));
+        memberType = dex.protoSignature(m.protoIdx);
+      } else if (!invoke && mh->ref < dex.fieldIds().size()) {
+        const FieldId &f = dex.fieldIds()[mh->ref];
+        cls = orNull(dex.typeDescriptor(f.classIdx));
+        member = orNull(dex.stringData(f.nameIdx));
+        memberType = orNull(dex.typeDescriptor(f.typeIdx));
+      }
+      if (instance)
+        memberType = "(" + cls + (memberType.empty() ? "" : memberType.substr(1));
+    }
+  }
+  os << fmt("Method handle #%u:\n", idx);
+  os << fmt("  type        : %s\n", type.c_str());
+  os << fmt("  target      : %s %s\n", cls.c_str(), member.c_str());
+  os << fmt("  target_type : %s\n", memberType.c_str());
+}
+
+void Dumper::dumpCallSite(uint32_t idx) {
+  os << fmt("Call site #%u: // offset %u\n", idx, dex.callSiteOffset(idx));
+  auto cs = dex.callSite(idx);
+  if (!cs) {
+    llvm::consumeError(cs.takeError());
+    return;
+  }
+  for (size_t i = 0; i < cs->size(); ++i) {
+    const EncodedValue &v = (*cs)[i];
+    std::string type, value;
+    switch (v.kind) {
+    case EncodedValue::Byte: type = "byte"; value = fmt("%" PRId8, int8_t(v.bits)); break;
+    case EncodedValue::Short: type = "short"; value = fmt("%" PRId16, int16_t(v.bits)); break;
+    case EncodedValue::Char: type = "char"; value = fmt("%" PRIu16, uint16_t(v.bits)); break;
+    case EncodedValue::Int: type = "int"; value = fmt("%" PRId32, int32_t(v.bits)); break;
+    case EncodedValue::Long: type = "long"; value = fmt("%" PRId64, int64_t(v.bits)); break;
+    case EncodedValue::Float: {
+      uint32_t b32 = uint32_t(v.bits);
+      float f;
+      std::memcpy(&f, &b32, 4);
+      type = "float";
+      value = fmt("%g", f);
+      break;
+    }
+    case EncodedValue::Double: {
+      double d;
+      std::memcpy(&d, &v.bits, 8);
+      type = "double";
+      value = fmt("%g", d);
+      break;
+    }
+    case EncodedValue::MethodType: type = "MethodType"; value = dex.protoSignature(uint32_t(v.bits)); break;
+    case EncodedValue::MethodHandle: type = "MethodHandle"; value = std::to_string(v.bits); break;
+    case EncodedValue::String: type = "String"; value = orNull(dex.stringData(uint32_t(v.bits))); break;
+    case EncodedValue::Type: type = "Class"; value = orNull(dex.typeDescriptor(uint32_t(v.bits))); break;
+    case EncodedValue::Null: type = "Null"; value = "null"; break;
+    case EncodedValue::Boolean: type = "boolean"; value = v.bits ? "true" : "false"; break;
+    default: type = "Unknown"; value = "?"; break;
+    }
+    os << fmt("  link_argument[%zu] : %s (%s)\n", i, value.c_str(), type.c_str());
+  }
 }
 
 void Dumper::dumpField(const EncodedField &f, uint32_t i, const EncodedValue *value) {
@@ -511,4 +588,8 @@ void kraftwerk::dex::dumpDexFile(llvm::raw_ostream &os, const DexFile &dex,
   Dumper d(os, dex);
   for (uint32_t c = 0; c < dex.classDefs().size(); ++c)
     d.dumpClass(c);
+  for (uint32_t i = 0; i < dex.methodHandleCount(); ++i)
+    d.dumpMethodHandle(i);
+  for (uint32_t i = 0; i < dex.callSiteCount(); ++i)
+    d.dumpCallSite(i);
 }

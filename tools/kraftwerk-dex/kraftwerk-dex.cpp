@@ -23,6 +23,8 @@
 #include "kraftwerk/Target/Dalvik/Program.h"
 
 #include "mlir/IR/MLIRContext.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/InitLLVM.h"
@@ -33,7 +35,7 @@ using namespace kraftwerk::dex;
 
 static cl::list<std::string> inputs(cl::Positional, cl::desc("<dex/apk files>"), cl::OneOrMore);
 static cl::opt<bool> dexdump("dexdump", cl::desc("Print the listing of `dexdump -d`"));
-enum class Emit { List, Dex, Smali, JIR, JIRRaw, JNI, Java };
+enum class Emit { List, Dex, Smali, JIR, JIRRaw, JNI, Java, LLVM };
 static cl::opt<Emit> emit("emit", cl::desc("Output"), cl::init(Emit::List),
                           cl::values(clEnumValN(Emit::List, "list", "classes and methods"),
                                      clEnumValN(Emit::Dex, "dex", "the dex dialect"),
@@ -41,13 +43,15 @@ static cl::opt<Emit> emit("emit", cl::desc("Output"), cl::init(Emit::List),
                                      clEnumValN(Emit::JIR, "jir", "jir (simplified)"),
                                      clEnumValN(Emit::JIRRaw, "jir-raw", "jir as lifted"),
                                      clEnumValN(Emit::JNI, "jni", "JNI C"),
-                                     clEnumValN(Emit::Java, "java", "structured pseudocode")));
+                                     clEnumValN(Emit::Java, "java", "structured pseudocode"),
+                                     clEnumValN(Emit::LLVM, "llvm", "LLVM IR (object operations as runtime calls)")));
 static cl::opt<bool> difftestDispatch("difftest-dispatch",
                                       cl::desc("With --emit=jni: add the JVM difftest entry points"));
 static cl::list<std::string> classes("class", cl::desc("Class descriptor to import (repeatable)"));
 static cl::list<std::string> methods("method", cl::desc("Method name or name(proto) (repeatable)"));
 static cl::opt<bool> stats("import-stats", cl::desc("Report import and lift failures"));
 static cl::opt<bool> deobf("deobfuscate", cl::desc("Run the deobfuscation passes on jir"));
+static cl::opt<unsigned> threads("threads", cl::desc("Threads for lifting (0: all cores)"), cl::init(0));
 static cl::opt<std::string> androidJar("android-jar",
                                        cl::desc("android.jar for framework signatures (default: newest SDK platform)"));
 
@@ -133,24 +137,18 @@ static int liftProgram(mlir::MLIRContext &ctx, StringRef path) {
       rc = 1;
     }
   } else {
-    // Lift one by one first so a method that fails is reported and skipped.
-    std::vector<std::string> ok;
-    for (const std::string &s : syms) {
-      std::string error;
-      if ((*prog)->lifted(s, &error)) {
-        ok.push_back(s);
-        ++nLifted;
-      } else {
-        ++nFail;
-        errs() << s << ": lift: " << error << "\n";
-      }
-    }
-    std::string error;
+    // In parallel (--threads), each method in its own module; methods that
+    // fail are reported and skipped.
+    std::vector<std::string> failures;
     DeobfuscateStats ds;
-    if (failed((*prog)->liftInto(ok, *out, deobf, error, &ds))) {
-      errs() << "error: " << error << "\n";
+    if (failed((*prog)->liftParallel(syms, *out, deobf, failures, &ds, threads))) {
+      errs() << "error: lifting failed\n";
       rc = 1;
     }
+    for (const std::string &f : failures)
+      errs() << f << "\n";
+    nFail = unsigned(failures.size());
+    nLifted = unsigned(syms.size()) - nFail;
     if (deobf)
       errs() << "deobfuscation: " << ds.strings << " strings decrypted, " << ds.threaded << " jumps threaded, "
              << ds.predicates << " opaque predicates, " << ds.mbaSimplified << " MBA simplifications, "
@@ -165,6 +163,16 @@ static int liftProgram(mlir::MLIRContext &ctx, StringRef path) {
     if (failed(kraftwerk::jir::printJNIC(*out, outs(), error, jo))) {
       errs() << "error: " << error << "\n";
       rc = 1;
+    }
+  } else if (emit == Emit::LLVM) {
+    llvm::LLVMContext llctx;
+    std::unique_ptr<llvm::Module> mod;
+    std::string error;
+    if (failed(kraftwerk::jir::translateToLLVMIR(*out, llctx, mod, error))) {
+      errs() << "error: " << error << "\n";
+      rc = 1;
+    } else {
+      mod->print(outs(), nullptr);
     }
   } else if (emit == Emit::Java) {
     for (auto f : out->getOps<mlir::func::FuncOp>()) {
@@ -183,7 +191,8 @@ int main(int argc, char **argv) {
   mlir::MLIRContext ctx;
   ctx.getOrLoadDialect<DexDialect>();
   int rc = 0;
-  bool lifting = emit == Emit::JIR || emit == Emit::JIRRaw || emit == Emit::JNI || emit == Emit::Java;
+  bool lifting = emit == Emit::JIR || emit == Emit::JIRRaw || emit == Emit::JNI || emit == Emit::Java ||
+                 emit == Emit::LLVM;
   for (const std::string &path : inputs) {
     if (lifting && !dexdump) {
       rc |= liftProgram(ctx, path);

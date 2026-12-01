@@ -376,14 +376,15 @@ Plan and status: `docs/dex-design.md`. Committed at the end of the session on br
 - Later in session 7: SiMBA thread-safety fixes committed and pushed (`33f7768` on `core-library`); Studio: DEX xrefs layout, permanent scrollbars, ABI chosen from the binary, Pseudo C explains missing options, clicking a function lifts it, number operands that point into a section follow to the IDA view (code) or the hex view (data), MBA counts in Diagnostics (`LiftResult::mba`); ELF `_start` analysis names `main`/`__libc_csu_init`/`__libc_csu_fini` (`BinaryImage::addEntryStubFunctions`, `test/Lift/entry-stub.test`).
 - Fixed: `if (mbaSimplify)` / `if (req.mba)` without braces in `liftAndSimplify` (LiftPipeline.cpp), `kraftwerk-lift` (twice) and `kraftwerk-difftest` let the Z3 path proofs (`proveConditionUnder`) run in resolved lifts even without `--mba`. Now both provers need `--mba`. sample-maximum 0x14001b9f0 still resolves completely: with `--mba` 76 proven predicates, 0 unresolved, 19 s; without, 0 proven, 0 unresolved, 5 s.
 - Studio's DEX panes were type-checked and built, the API tested with curl; the UI was not looked at in a browser in this session.
+- **DEX front end finished (session 7, after `2ab787c`)**: debug-info local names in pseudo-Java and jir (`NameLoc`); a `throw` of null inside a try range dispatches a new `NullPointerException`; `invoke-custom`, `invoke-polymorphic`, `const-method-handle/type` in jir, pseudo-Java and JNI C (difftest `test/Dex/indy.test`); `dexdump` parity for the method-handle and call-site sections; parallel method lifting (`liftParallel`, `--threads`); decryptor library models (Base64, AES via `Cipher`, `MessageDigest`, charsets; `test/Dex/deobfuscate-crypto.test`); LLVM IR from jir (`--emit=llvm`, Studio tabs LLVM IR and LLVM IR -O2, `test/Dex/llvm.test`); agent tools for DEX sessions (`lib/Service/DexTools.cpp`, `test/Dex/agent-tools.test`). Details in `docs/dex-design.md`.
 
 ## Next steps
 
 **AArch64** is planned next: `docs/aarch64-plan.md` (phases A0-A7, decisions to settle first, test strategy).
 
-0. **Android/DEX front end**: D1-D4 done (session 7, below; status table in `docs/dex-design.md`). Next: debug-info
-   local names in pseudo-Java, jir -> LLVM IR, `invoke-custom` in JNI C, more decryptor library models (Base64,
-   Cipher), a real protected APK as corpus, D5 (APK rewriting) if wanted.
+0. **Android/DEX front end**: D1-D4 done and the follow-ups finished (session 7, below; status table and known gaps in
+   `docs/dex-design.md`). Open: a real protected APK as corpus (none on this machine), the project database (names,
+   comments) for DEX sessions, D5 (APK rewriting) if wanted.
 
 1. **Instruction gaps left**: x87 (57 functions, mostly one MinGW DLL; needs an FPU stack model). AES-NI and the SSE4.2 string compares are lifted as `mach.opaque "x86.KIND"` (`intrin` in the semantics DSL) that MachToLLVM lowers to the exact LLVM intrinsics (`llvm.x86.aesni.*`, `llvm.x86.sse42.pcmp[ie]stri*`), difftested (a rare pcmpestrm mismatch against Unicorn is a QEMU emulation edge case: the host CPU agrees with the lift over 12000 trials). EVEX: unmasked forms on xmm/ymm 0-15 are lifted like VEX (the k0 operand is dropped; masking, broadcast, rounding, zmm and xmm16+ are refused); vpmullq has a semantic and is difftested on the host (AVX-512DQ). EADesktop.exe and d3d12SDKLayers now lift without gaps except one x87 function in the latter. The protected samples have no gaps left.
 2. **Resolution leftovers on ordinary code**: the 8 MSVC-style tables left in Qt5Core (`kraftwerk-lift --survey --resolve --survey-promote=win64 --survey-unresolved Qt5Core.dll`); jump tables in functions with unknown callee effects when no convention is given.
