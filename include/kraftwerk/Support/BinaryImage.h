@@ -116,6 +116,11 @@ private:
   std::vector<uint64_t> funcs;
   std::map<uint64_t, std::string> imports; // pointer slot -> name
   std::map<uint64_t, std::string> thunks;  // jmp [slot] -> import name
+  unsigned addImportThunksA64();
+  unsigned addEntryStubFunctionsA64();
+  /// Names a thunk at `a` after import `imp` (IDA style) and makes it a
+  /// function start.
+  void nameThunk(uint64_t a, const std::string &imp);
   std::vector<Export> exportList;
   bool mayProtect = false;
   uint64_t entry = 0;

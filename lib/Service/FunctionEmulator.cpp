@@ -259,6 +259,8 @@ struct Runner {
 
 llvm::Expected<EmulateResult>
 service::emulateFunction(const BinaryImage &image, const EmulateRequest &req) {
+  if (image.arch() != BinaryImage::Arch::X86_64)
+    return llvm::createStringError("the emulator runs x86-64 code only so far");
   Runner r(image, req);
   if (llvm::Error e = r.setup())
     return std::move(e);

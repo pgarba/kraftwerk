@@ -9,7 +9,8 @@
 // for this host, then run against the original bytes in Unicorn (CPU "max")
 // from the same random state: x0-x30, sp, NZCV, v0-v31, tpidr_el0, the
 // stack and a scratch buffer must match. ARGKINDS apply to x0-x7 (`any`,
-// `small` 0..63, `ptr` into the scratch buffer). Image segments, stack and
+// `small` 0..63, `edge` mostly flag-boundary values, `ptr` into the scratch
+// buffer, `0xADDR` that value, e.g. a function pointer). Image segments, stack and
 // scratch are mapped at the same addresses in this process and in Unicorn
 // (uc_mem_map_ptr), so lifted loads and stores see the same memory.
 //
@@ -123,6 +124,10 @@ void onLiftedFault(int sig) {
   raise(sig);
 }
 
+class Harness;
+Harness *activeHarness = nullptr;
+void kraftwerkA64CallState(uint64_t target, uint8_t *buf);
+
 struct Jitted {
   std::unique_ptr<mlir::ExecutionEngine> engine;
   void (*fn)(void *) = nullptr;
@@ -164,7 +169,10 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
       return createStringError("--promote-stack needs none or aapcs64");
     x86::addPromoteStackPipeline(pm, {*conv});
   }
-  pm.addPass(kraftwerk::createConvertMachToLLVM());
+  // Calls run in Unicorn through the call bridge (kraftwerkA64CallState).
+  kraftwerk::ConvertMachToLLVMOptions lowerOpts;
+  lowerOpts.callBridge = true;
+  pm.addPass(kraftwerk::createConvertMachToLLVM(lowerOpts));
   if (failed(pm.run(*module)))
     return createStringError("lowering failed: " + diag);
   auto engine = mlir::ExecutionEngine::create(*module);
@@ -172,11 +180,15 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     return engine.takeError();
   std::vector<std::string> callStubs;
   module->walk([&](mlir::LLVM::LLVMFuncOp f) {
-    if (f.isExternal() && f.getName().starts_with("__kraftwerk_call"))
+    if (f.isExternal() && f.getName().starts_with("__kraftwerk_call") &&
+        f.getName() != "__kraftwerk_call_state")
       callStubs.push_back(f.getName().str());
   });
   (*engine)->registerSymbols([&](orc::MangleAndInterner interner) {
     orc::SymbolMap map;
+    map[interner("__kraftwerk_call_state")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64CallState),
+        JITSymbolFlags::Exported};
     map[interner("__kraftwerk_jump_indirect")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkA64JumpIndirect),
         JITSymbolFlags::Exported};
@@ -243,8 +255,16 @@ public:
   /// Register choice for forms: random, small, or a pointer into scratch.
   void randomizeForForms(State &in) {
     for (unsigned i = 0; i <= 30; ++i) {
-      unsigned k = rng() % 20;
-      if (k < 5)
+      // Values at the flag boundaries (carry/overflow at 32 and 64 bits).
+      static const uint64_t edges[] = {
+          0, 1, 2, ~0ull, ~0ull - 1, 0x7fffffffffffffffull,
+          0x8000000000000000ull, 0x8000000000000001ull, 0x7fffffff,
+          0x80000000, 0x80000001, 0xffffffff, 0xfffffffe, 0x100000000ull,
+          0xffffffff7fffffffull, 0xffffffff80000000ull};
+      unsigned k = rng() % 24;
+      if (k >= 20)
+        in.x[i] = edges[rng() % std::size(edges)];
+      else if (k < 5)
         in.x[i] = rng();
       else if (k < 12)
         in.x[i] = rng() % 64;
@@ -269,8 +289,15 @@ public:
     if (formsMode)
       randomizeForForms(in);
     for (size_t i = 0; i < argKinds.size() && i < 8; ++i) {
+      static const uint64_t edgeArgs[] = {
+          0, 1, ~0ull, 0x7fffffffffffffffull, 0x8000000000000000ull,
+          0x7fffffff, 0x80000000, 0xffffffff, 0x100000000ull, 2};
       if (argKinds[i] == "small")
         in.x[i] = rng() % 64;
+      else if (StringRef(argKinds[i]).starts_with("0x"))
+        StringRef(argKinds[i]).drop_front(2).getAsInteger(16, in.x[i]);
+      else if (argKinds[i] == "edge")
+        in.x[i] = rng() % 4 ? edgeArgs[rng() % std::size(edgeArgs)] : rng();
       else if (argKinds[i] == "ptr")
         in.x[i] = scratch + kScratchSize / 2 + 8 * (rng() % 64);
     }
@@ -345,6 +372,8 @@ public:
       return Incomplete;
     }
     unresolvedExit = &exit;
+    bridgeError.clear();
+    activeHarness = this;
     if (int sig = sigsetjmp(liftedFault, 1)) {
       unresolvedExit = nullptr;
       return mismatch(
@@ -363,6 +392,10 @@ public:
     sigaction(SIGSEGV, &oldSegv, nullptr);
     sigaction(SIGBUS, &oldBus, nullptr);
     unresolvedExit = nullptr;
+    if (!bridgeError.empty())
+      return mismatch(formatv("trial {0}: {1} (the reference run passed)", n,
+                              bridgeError)
+                          .str());
 
     // With --abi, only what AAPCS64 defines at a return. Written out here,
     // independently of the lifter's ConventionInfo.
@@ -416,6 +449,41 @@ public:
   }
 
   const std::string &error() const { return err; }
+
+  /// The call bridge: runs `target` in Unicorn from the state in `buf`
+  /// (16-byte slots in state order) until it returns to x30, and writes
+  /// the state back.
+  void bridge(uint64_t target, uint8_t *buf) {
+    auto slot = [&](unsigned i) { return buf + 16 * i; };
+    for (unsigned i = 0; i <= kNumXRegs; ++i)
+      uc_reg_write(uc, ucX(i), slot(i));
+    uint64_t nzcv = 0;
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      nzcv |= uint64_t(*slot(kFlagIdx0 + i) & 1) << (31 - i);
+    uc_reg_write(uc, UC_ARM64_REG_NZCV, &nzcv);
+    for (unsigned i = 0; i < kNumVRegs; ++i)
+      uc_reg_write(uc, UC_ARM64_REG_Q0 + i, slot(kVIdx0 + i));
+    uc_reg_write(uc, UC_ARM64_REG_TPIDR_EL0, slot(kTpidrIdx));
+    uint64_t lr;
+    std::memcpy(&lr, slot(30), 8);
+    uc_err e = uc_emu_start(uc, target, lr, 0, 50'000'000);
+    uint64_t pc = 0;
+    uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
+    if (bridgeError.empty() && (e != UC_ERR_OK || pc != lr))
+      bridgeError = formatv("call to {0:x}: {1}", target,
+                            e != UC_ERR_OK ? std::string(uc_strerror(e))
+                                           : "did not return")
+                        .str();
+    for (unsigned i = 0; i <= kNumXRegs; ++i)
+      uc_reg_read(uc, ucX(i), slot(i));
+    uc_reg_read(uc, UC_ARM64_REG_NZCV, &nzcv);
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      *slot(kFlagIdx0 + i) = (nzcv >> (31 - i)) & 1;
+    for (unsigned i = 0; i < kNumVRegs; ++i)
+      uc_reg_read(uc, UC_ARM64_REG_Q0 + i, slot(kVIdx0 + i));
+    uc_reg_read(uc, UC_ARM64_REG_TPIDR_EL0, slot(kTpidrIdx));
+  }
+  std::string bridgeError;
 
   /// Forms mode: replaces the first region by a page of `ret`s with `insn`
   /// at `at`, and `add x16, x16, #1` after it (so a fall-through differs
@@ -494,6 +562,10 @@ private:
   uint64_t stack = 0, scratch = 0;
   std::string err;
 };
+
+void kraftwerkA64CallState(uint64_t target, uint8_t *buf) {
+  activeHarness->bridge(target, buf);
+}
 
 } // namespace
 

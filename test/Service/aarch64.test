@@ -1,0 +1,14 @@
+# AArch64 binaries in the service (Studio, agent tools): MC listing with
+# names at call targets, and the C view under AAPCS64 with callee arity
+# from the analysis of the callees.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/aarch64/more.c -o %t
+# RUN: kraftwerk-server %t --tool=disassemble --tool-args='{"addr":"caller","count":6}' | FileCheck %s --check-prefix=DIS
+# DIS: caller:
+# DIS: stp x29, x30, [sp, #-32]!
+# DIS: bl 0x{{[0-9a-f]+}} ; callee_mix
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"caller","view":"c"}' | FileCheck %s --check-prefix=C
+# C: C signature: i64 caller(x0, x1)
+# C: uint64_t caller(uint64_t x0, uint64_t x1) {
+# C: callee_mix(x0, x1);
+# C: callee_mix(x1, ret);

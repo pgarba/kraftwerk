@@ -1,7 +1,7 @@
 # AArch64 support: plan and handoff
 
 Status (session 8, 2026-12-01): decisions settled, A0 done for the pieces
-A1 needs, A1 done (plus parts of A2/A3), see "Progress" below. Branch
+A1-A3 need, A1 and A2 done, A3 mostly done, see "Progress" below. Branch
 `aarch64` (from `main`, which now includes the DEX work).
 Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
 design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
@@ -74,10 +74,48 @@ A1:
   2384 functions without gaps; gaps: `svc` (232 functions), NEON (movi,
   orr, dup, ins, umov, addp...), scalar FP (fadd/fmul/fcmp/fcvt...).
 
-Next: A2 (flagcheck for NZCV, condition-code canonicalization checks),
-A3 (calls under AAPCS64 in the difftest via a call bridge, PLT thunks,
-`_start`, Pseudo C register names, LiftPipeline/Studio), A4 (svc stub,
-LSE atomics, scalar FP), A5 (NEON).
+A2 (done): no new flag kinds were needed (NZCV is composed from the
+checked `mach.flag` definitions), so instead of a second flagcheck the
+forms difftest draws a quarter of its register values from flag-boundary
+constants (0, ±1, INT_MIN/MAX at 32 and 64 bits...): 270 encodings of the
+45 flag-setting and conditional opcodes x 400 trials, 0 failures.
+`test/Lift/aarch64-cond.test`: every comparison at 32/64 bits as branch
+and select, overflow checks, 128-bit compares on `edge` arguments (raw and
+AAPCS64), and the canonical forms: all 36 comparisons become one
+`arith.cmpi` without flag ops.
+
+A3 (mostly done):
+- Difftest call bridge for AArch64 (callees run in Unicorn from the lifted
+  state until they return to x30); `0xADDR` argument kind.
+- Stack promotion: a slot that saves the link register (`stp x29, x30`) is
+  a save slot like a callee-saved one (with a convention).
+- ELF: `R_AARCH64_JUMP_SLOT/GLOB_DAT` imports, PLT stubs (`[bti c] adrp
+  x16; ldr x17, [x16, #o]; add x16; br x17`) named after their import,
+  `_start` for glibc (`__libc_start_main(main, ...)`) and Bionic (`_start`
+  -> `_start_main` -> `__libc_init(.., .., main, ..)`), Arm mapping symbols
+  (`$x`, `$d`) ignored (`BinaryImage::addImportThunksA64`,
+  `addEntryStubFunctionsA64`; bit-pattern decoding, Support does not link
+  MC). Tests `aarch64-elf.test`, `aarch64-ndk.test` (lit feature `ndk`).
+- Service/Studio: sessions open AArch64 ELF; the listing uses MC (kinds,
+  targets, adr/adrp/literal references); `Session::defaultConvention()`/
+  `defaultAbi()` (aapcs64 for AArch64) replace the PE/ELF choices;
+  `LiftPipeline` lifts with the AArch64 front end (resolution refused with
+  a note), and the C view works: `computeCSignature`, `addCWrapper`,
+  `rewriteStateCalls`, `typedImportCall`, `summaryFromPrototype` read the
+  descriptors (return register, stack-argument offset, home space, special
+  values: tpidr_el0 as a global like fs/gs). AAPCS64 prototypes: 8+8
+  argument registers, hidden result pointer in x8 (typed calls with a
+  hidden result are not rewritten yet). Toolbar has aapcs64. The patcher
+  and the emulator refuse AArch64. x86 service output unchanged (121 C/
+  LLVM views of the test inputs and d3d12SDKLayers against the baseline).
+  Test `test/Service/aarch64.test`.
+- Open: Pseudo C shows addresses of string literals as numbers (check how
+  x86 handles rodata strings there), the graph view and Studio in a
+  browser were not looked at, the Analysis pass ("Analyze all") was not
+  run on an AArch64 binary.
+
+Next: A4 (svc stub, LSE atomics, scalar FP), A5 (NEON), A6 (jump tables:
+Resolve.cpp is still x86-only).
 
 ## Goal
 

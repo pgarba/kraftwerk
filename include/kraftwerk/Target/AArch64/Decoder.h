@@ -58,6 +58,9 @@ public:
   /// Direct target of a branch or call (pc-relative immediate).
   std::optional<uint64_t> branchTarget(const llvm::MCInst &inst,
                                        uint64_t addr) const;
+  /// The address an adr/adrp computes or a literal load reads.
+  std::optional<uint64_t> pcRelativeRef(const llvm::MCInst &inst,
+                                        uint64_t addr) const;
   RegRef reg(unsigned mcReg) const;
   llvm::StringRef regName(unsigned mcReg) const;
 

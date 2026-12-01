@@ -46,6 +46,7 @@ export function Toolbar() {
           <option value="">none</option>
           <option value="win64">win64</option>
           <option value="sysv">sysv</option>
+          <option value="aapcs64">aapcs64</option>
         </select>
       </label>
       <label title="Signature of the LLVM views: the full machine state, or a C function taking the convention's argument registers and returning rax (void if no return path sets rax). Needs an ABI.">

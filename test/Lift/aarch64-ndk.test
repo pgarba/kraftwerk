@@ -1,0 +1,17 @@
+# Android (Bionic) executables: PLT stubs become functions named after their
+# import, and _start -> _start_main -> __libc_init(.., .., main, ..) names
+# main in a stripped binary. No Arm mapping symbols ($x, $d) as names.
+# REQUIRES: ndk
+# RUN: printf '#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\nint helper(const char *s){return (int)strlen(s)*3;}\nint main(int c,char**v){puts(getenv("HOME"));return helper(v[0])+c;}\n' > %t.c
+# RUN: %ndk-clang -O2 %t.c -o %t && %ndk-strip %t
+# RUN: kraftwerk-lift %t --list-functions | FileCheck %s
+# CHECK-NOT: $x
+# CHECK-DAG: _start
+# CHECK-DAG: main
+# CHECK-DAG: __libc_init
+# CHECK-DAG: strlen
+# CHECK-DAG: getenv
+# CHECK-DAG: puts
+# The PLT stub itself lifts to a jump through its GOT slot.
+# RUN: kraftwerk-lift %t --func=puts -O | FileCheck %s --check-prefix=PLT
+# PLT: mach.jump_indirect {{.*}}kraftwerk.import = "puts"

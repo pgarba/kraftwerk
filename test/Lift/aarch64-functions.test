@@ -1,5 +1,6 @@
-# AArch64: compiled leaf functions lifted, JIT-compiled and compared with
-# Unicorn ARM64 (raw, after stack promotion, and under AAPCS64).
+# AArch64: compiled functions lifted, JIT-compiled and compared with
+# Unicorn ARM64 (raw and under AAPCS64); callees run in Unicorn through the
+# call bridge (caller, tail).
 # REQUIRES: aarch64-cross
 # RUN: %clang-a64 %S/../Inputs/basic.c -o %t.basic
 # RUN: %clang-a64 %S/../Inputs/aarch64/more.c -o %t.more
@@ -25,6 +26,7 @@
 # RUN:   --func=csel_mix --func=bit_tests --func=rev16w \
 # RUN:   --func=loads:ptr,ptr,ptr,ptr --func=stores:ptr \
 # RUN:   --func=copy_big:ptr,ptr --func=thread_word --func=spills:ptr,small \
+# RUN:   --func=caller --func=tail \
 # RUN:   | FileCheck %s --check-prefix=MORE
 # RUN: kraftwerk-difftest %t.more --trials=50 --abi=aapcs64 \
 # RUN:   --func=local_array:any,small --func=pressure:ptr,small \
@@ -34,9 +36,10 @@
 # RUN:   --func=csel_mix --func=bit_tests --func=rev16w \
 # RUN:   --func=loads:ptr,ptr,ptr,ptr --func=stores:ptr \
 # RUN:   --func=copy_big:ptr,ptr --func=thread_word --func=spills:ptr,small \
+# RUN:   --func=caller --func=tail \
 # RUN:   | FileCheck %s --check-prefix=MORE
 # MORE-NOT: FAIL
-# MORE-COUNT-21: PASS
+# MORE-COUNT-23: PASS
 
 # Lifted functions carry the architecture; cmp + csel lt is a signed compare.
 # RUN: kraftwerk-lift %t.basic --func=clamp -O | FileCheck %s --check-prefix=LIFT

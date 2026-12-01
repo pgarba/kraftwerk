@@ -54,6 +54,20 @@ public:
 
   const std::string &path() const { return filePath; }
   bool isPE() const { return pe; }
+  bool isAArch64() const {
+    auto img = image();
+    return img && img->arch() == BinaryImage::Arch::AArch64;
+  }
+  /// The binary's calling convention: AAPCS64 for AArch64, Win64 for PE,
+  /// SysV otherwise; and its name ("aapcs64", "win64", "sysv").
+  x86::Convention defaultConvention() const {
+    return isAArch64() ? x86::Convention::AAPCS64
+           : pe        ? x86::Convention::Win64
+                       : x86::Convention::SysV;
+  }
+  const char *defaultAbi() const {
+    return isAArch64() ? "aapcs64" : pe ? "win64" : "sysv";
+  }
   /// The current image; copies of the pointer stay valid when the loader
   /// emulation replaces it.
   std::shared_ptr<const BinaryImage> image() const;

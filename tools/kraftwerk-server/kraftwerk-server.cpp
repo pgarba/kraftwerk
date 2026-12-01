@@ -196,7 +196,7 @@ json::Value insnJson(Session &s, const Insn &in,
     }
     if (imp) {
       x86::Convention conv =
-          s.isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+          s.defaultConvention();
       if (auto p = PrototypeDB::forConvention(conv).function(*imp))
         o["comment"] = p->text();
     }
@@ -266,7 +266,7 @@ json::Value sessionJson(Session &s) {
   json::Object o{{"path", s.path()},
                  {"name", llvm::sys::path::filename(s.path()).str()},
                  {"format", s.isPE() ? "PE" : "ELF"},
-                 {"abi", s.isPE() ? "win64" : "sysv"},
+                 {"abi", s.defaultAbi()},
                  {"entry", hex(img->entryPoint())},
                  {"base", hex(s.imageBase())},
                  {"functions", int64_t(img->functions().size())},
@@ -982,7 +982,7 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
     cfg = state.agent;
   }
   x86::Convention conv =
-      s->isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+      s->defaultConvention();
   // Signatures first: they make the code the model sees much clearer.
   if (s->summaries(conv).empty()) {
     setPhase("analyzing signatures");
@@ -1730,7 +1730,7 @@ void addRoutes(httplib::Server &svr) {
   // how often the code refers to their slot.
   svr.Get("/api/imports", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
-    x86::Convention conv = s->isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+    x86::Convention conv = s->defaultConvention();
     const PrototypeDB &db = PrototypeDB::forConvention(conv);
     json::Array arr;
     for (auto &[slot, full] : s->image()->importSlots()) {
@@ -1757,7 +1757,7 @@ void addRoutes(httplib::Server &svr) {
   // the function's analysis summary.
   svr.Get("/api/exports", [](const httplib::Request &, httplib::Response &res) {
     NEED_SESSION(s);
-    x86::Convention conv = s->isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+    x86::Convention conv = s->defaultConvention();
     const PrototypeDB &db = PrototypeDB::forConvention(conv);
     auto summaries = s->summaries(conv);
     json::Array arr;
@@ -1893,7 +1893,7 @@ void addRoutes(httplib::Server &svr) {
         unsigned(body->getInteger("calleeDepth").value_or(2));
     auto img = s->image();
     std::thread([job, img, lr, s, calleeArity, calleeDepth]() mutable {
-      auto conv = x86::parseConvention(lr.abi);
+      auto conv = common::parseConvention(lr.abi);
       if (lr.returnRax && calleeArity && conv &&
           *conv != x86::Convention::None) {
         AnalysisOptions ao;
@@ -2001,8 +2001,8 @@ void addRoutes(httplib::Server &svr) {
     auto body = parseBody(req, res);
     if (!body)
       return;
-    auto conv = x86::parseConvention(
-        body->getString("abi").value_or(s->isPE() ? "win64" : "sysv"));
+    auto conv = common::parseConvention(
+        body->getString("abi").value_or(s->defaultAbi()));
     if (!conv || *conv == x86::Convention::None)
       return sendError(res, "the analysis needs a calling convention");
     std::lock_guard<std::mutex> g(state.mu);
@@ -2058,8 +2058,8 @@ void addRoutes(httplib::Server &svr) {
     NEED_SESSION(s);
     std::string abi = req.get_param_value("abi");
     if (abi.empty())
-      abi = s->isPE() ? "win64" : "sysv";
-    auto conv = x86::parseConvention(abi);
+      abi = s->defaultAbi();
+    auto conv = common::parseConvention(abi);
     if (!conv || *conv == x86::Convention::None)
       return sendJson(res, json::Array{});
     json::Array arr;
@@ -2325,7 +2325,7 @@ int main(int argc, char **argv) {
     }
     Session &s = **opened;
     x86::Convention conv =
-        s.isPE() ? x86::Convention::Win64 : x86::Convention::SysV;
+        s.defaultConvention();
     if (!oneTool.empty()) {
       std::atomic<bool> cancel{false};
       ToolContext tctx{s, state.results, &cancel, nullptr, ""};
@@ -2344,7 +2344,7 @@ int main(int argc, char **argv) {
       if (oneCfgResolve) {
         LiftRequest lr;
         lr.addr = *a;
-        lr.abi = sp->isPE() ? "win64" : "sysv";
+        lr.abi = sp->defaultAbi();
         lr.resolve = true;
         lr.mba = oneCfgMBA;
         lr.wantLLVM = lr.wantLLVMOpt = lr.wantAsm = false;

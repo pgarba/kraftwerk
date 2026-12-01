@@ -2,6 +2,9 @@
 
 #include "kraftwerk/Service/Disassembler.h"
 
+#include "kraftwerk/Target/AArch64/Decoder.h"
+
+#include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include <algorithm>
@@ -22,7 +25,59 @@ Disassembler::Disassembler() {
                             ZYDIS_PADDING_DISABLED);
 }
 
+/// AArch64 through LLVM MC: fixed 4-byte instructions, kinds from the MC
+/// instruction descriptions.
+static Insn decodeA64(const BinaryImage &image, uint64_t addr) {
+  Insn out;
+  out.addr = addr;
+  llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);
+  a64::Decoder &dec = a64::Decoder::get();
+  llvm::MCInst inst;
+  if (bytes.size() < 4 || (addr & 3) || !dec.decode(bytes, addr, inst)) {
+    out.kind = Insn::Kind::Invalid;
+    out.length = bytes.size() >= 4 && !(addr & 3) ? 4 : 1;
+    if (bytes.empty()) {
+      out.text = "?? (unmapped)";
+      out.mnemonic = "db";
+      return out;
+    }
+    out.bytes.assign(bytes.begin(), bytes.begin() + out.length);
+    if (out.length == 4) {
+      uint32_t w = uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 |
+                   uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24;
+      out.mnemonic = ".inst";
+      out.text = llvm::formatv(".inst 0x{0:x-8}", w).str();
+    } else {
+      out.mnemonic = "db";
+      out.text = llvm::formatv("db 0x{0:x-2}", bytes[0]).str();
+    }
+    return out;
+  }
+  out.length = 4;
+  out.bytes.assign(bytes.begin(), bytes.begin() + 4);
+  out.text = dec.print(inst, addr);
+  out.mnemonic = llvm::StringRef(out.text).split(' ').first.str();
+  const llvm::MCInstrDesc &d = dec.desc(inst.getOpcode());
+  llvm::StringRef name = dec.opcodeName(inst.getOpcode());
+  out.target = d.isIndirectBranch() ? std::nullopt
+                                    : dec.branchTarget(inst, addr);
+  out.memRef = dec.pcRelativeRef(inst, addr);
+  if (d.isReturn())
+    out.kind = Insn::Kind::Ret;
+  else if (d.isCall())
+    out.kind = out.target ? Insn::Kind::Call : Insn::Kind::IndirectCall;
+  else if (d.isBranch())
+    out.kind = d.isConditionalBranch() ? Insn::Kind::CondJump
+               : out.target            ? Insn::Kind::Jump
+                                       : Insn::Kind::IndirectJump;
+  else if (name == "BRK" || name == "UDF" || name == "HLT")
+    out.kind = Insn::Kind::Trap;
+  return out;
+}
+
 Insn Disassembler::decode(const BinaryImage &image, uint64_t addr) const {
+  if (image.arch() == BinaryImage::Arch::AArch64)
+    return decodeA64(image, addr);
   Insn out;
   out.addr = addr;
   llvm::ArrayRef<uint8_t> bytes = image.bytesAt(addr);

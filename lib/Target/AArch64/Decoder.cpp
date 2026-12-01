@@ -174,6 +174,27 @@ std::optional<uint64_t> Decoder::branchTarget(const MCInst &inst,
   return std::nullopt;
 }
 
+std::optional<uint64_t> Decoder::pcRelativeRef(const MCInst &inst,
+                                               uint64_t addr) const {
+  StringRef n = opcodeName(inst.getOpcode());
+  auto immAt = [&](unsigned i) -> std::optional<int64_t> {
+    if (i < inst.getNumOperands() && inst.getOperand(i).isImm())
+      return inst.getOperand(i).getImm();
+    return std::nullopt;
+  };
+  if (n == "ADRP")
+    if (auto v = immAt(1))
+      return (addr & ~0xfffull) + uint64_t(*v) * 4096;
+  if (n == "ADR")
+    if (auto v = immAt(1))
+      return addr + uint64_t(*v);
+  // ldr literal: LDRXl, LDRWl, LDRSWl, LDRQl, ..., PRFMl.
+  if (n.starts_with("LDR") && n.ends_with("l"))
+    if (auto v = immAt(1))
+      return addr + uint64_t(*v * 4);
+  return std::nullopt;
+}
+
 RegRef Decoder::reg(unsigned mcReg) const {
   if (mcReg >= impl->regs.size())
     return {};

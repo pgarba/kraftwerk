@@ -168,7 +168,8 @@ export async function loadSession(session: SessionInfo | null) {
     } catch { /* none */ }
     return;
   }
-  // The binary decides the calling convention: win64 for PE, sysv for ELF
+  // The binary decides the calling convention: win64 for PE, aapcs64 for
+  // AArch64, sysv for other ELF
   // (the toolbar can still change it for this session).
   if (state.liftOptions.abi !== session.abi) setLiftOptions({ abi: session.abi });
   setStatus(`Loading ${session.name}…`);

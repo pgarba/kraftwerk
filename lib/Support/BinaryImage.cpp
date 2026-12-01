@@ -198,6 +198,14 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
       consumeError(type.takeError());
       return;
     }
+    // Arm mapping symbols ($x code, $d data, $a/$t AArch32), maybe with a
+    // ".N" suffix: they mark code/data boundaries, they are not names.
+    {
+      StringRef n = *name;
+      if (n.size() >= 2 && n[0] == '$' && StringRef("xdat").contains(n[1]) &&
+          (n.size() == 2 || n[2] == '.'))
+        return;
+    }
     if (img.symbols.try_emplace(*name, *addr).second)
       img.byAddr.push_back({*addr, name->str()});
     if (*type == SymbolRef::ST_Function)
@@ -266,7 +274,12 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     for (const SectionRef &sec : obj->sections())
       for (const RelocationRef &r : sec.relocations()) {
         uint64_t type = r.getType();
-        if (type != ELF::R_X86_64_JUMP_SLOT && type != ELF::R_X86_64_GLOB_DAT)
+        bool slot = img.archKind == Arch::AArch64
+                        ? type == ELF::R_AARCH64_JUMP_SLOT ||
+                              type == ELF::R_AARCH64_GLOB_DAT
+                        : type == ELF::R_X86_64_JUMP_SLOT ||
+                              type == ELF::R_X86_64_GLOB_DAT;
+        if (!slot)
           continue;
         auto sym = r.getSymbol();
         if (sym == obj->symbol_end())
@@ -324,6 +337,8 @@ bool BinaryImage::addFunctionStart(uint64_t a, StringRef name) {
 }
 
 unsigned BinaryImage::addEntryStubFunctions() {
+  if (archKind == Arch::AArch64)
+    return addEntryStubFunctionsA64();
   if (archKind != Arch::X86_64 || !entry || !isExecutable(entry))
     return 0;
   unsigned added = addFunctionStart(entry, "_start") ? 1 : 0;
@@ -418,6 +433,8 @@ unsigned BinaryImage::addEntryStubFunctions() {
 }
 
 unsigned BinaryImage::addImportThunks() {
+  if (archKind == Arch::AArch64)
+    return addImportThunksA64();
   if (imports.empty() || archKind != Arch::X86_64)
     return 0;
   // The import a thunk at `a` jumps through: [48] FF 25 disp32.
@@ -465,22 +482,180 @@ unsigned BinaryImage::addImportThunks() {
     auto imp = thunkAt(a);
     if (!imp)
       continue;
-    thunks[a] = *imp;
+    nameThunk(a, *imp);
     ++added;
-    if (std::binary_search(funcs.begin(), funcs.end(), a) == false)
-      funcs.insert(std::upper_bound(funcs.begin(), funcs.end(), a), a);
-    if (symbolAt(a))
-      continue; // a real symbol wins
-    StringRef base = StringRef(*imp).rsplit('!').second;
-    if (base.empty())
-      base = *imp;
-    std::string name = base.str();
-    for (unsigned n = 1; symbols.count(name); ++n)
-      name = (base + "_" + Twine(n)).str();
-    symbols[name] = a;
-    auto pos = std::lower_bound(byAddr.begin(), byAddr.end(),
-                                std::make_pair(a, std::string()));
-    byAddr.insert(pos, {a, name});
+  }
+  return added;
+}
+
+void BinaryImage::nameThunk(uint64_t a, const std::string &imp) {
+  thunks[a] = imp;
+  if (std::binary_search(funcs.begin(), funcs.end(), a) == false)
+    funcs.insert(std::upper_bound(funcs.begin(), funcs.end(), a), a);
+  if (symbolAt(a))
+    return; // a real symbol wins
+  StringRef base = StringRef(imp).rsplit('!').second;
+  if (base.empty())
+    base = imp;
+  std::string name = base.str();
+  for (unsigned n = 1; symbols.count(name); ++n)
+    name = (base + "_" + Twine(n)).str();
+  symbols[name] = a;
+  auto pos = std::lower_bound(byAddr.begin(), byAddr.end(),
+                              std::make_pair(a, std::string()));
+  byAddr.insert(pos, {a, name});
+}
+
+//===--- AArch64 (decoded by bit patterns: Support does not link MC) ------===//
+
+namespace {
+uint32_t word(ArrayRef<uint8_t> b) {
+  return uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 |
+         uint32_t(b[3]) << 24;
+}
+int64_t sext(uint64_t v, unsigned bits) {
+  return int64_t(v << (64 - bits)) >> (64 - bits);
+}
+/// adrp xd: the page it computes at `pc`.
+std::optional<uint64_t> adrpValue(uint32_t w, uint64_t pc) {
+  if ((w & 0x9f000000) != 0x90000000)
+    return std::nullopt;
+  uint64_t imm = (uint64_t((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
+  return (pc & ~0xfffull) + uint64_t(sext(imm, 21) << 12);
+}
+} // namespace
+
+unsigned BinaryImage::addImportThunksA64() {
+  if (imports.empty())
+    return 0;
+  // PLT entries: [bti c] adrp x16, P; ldr x17, [x16, #o]; add x16, x16, #o;
+  // br x17. The GOT slot is P + o.
+  unsigned added = 0;
+  for (const Segment &sg : segs) {
+    if (!sg.executable)
+      continue;
+    uint64_t start = (sg.addr + 3) & ~3ull;
+    for (uint64_t a = start; a + 16 <= sg.addr + sg.bytes.size(); a += 4) {
+      ArrayRef<uint8_t> b = bytesAt(a);
+      uint32_t w0 = word(b);
+      auto page = adrpValue(w0, a);
+      if (!page || (w0 & 31) != 16)
+        continue;
+      uint32_t w1 = word(b.drop_front(4)), w3 = word(b.drop_front(12));
+      if ((w1 & 0xffc003ff) != 0xf9400211 || w3 != 0xd61f0220)
+        continue;
+      uint64_t slot = *page + ((w1 >> 10) & 0xfff) * 8;
+      auto it = imports.find(slot);
+      if (it == imports.end())
+        continue;
+      // With BTI the entry starts one instruction earlier.
+      uint64_t entryAddr = a;
+      if (a >= sg.addr + 4 && word(bytesAt(a - 4)) == 0xd503245f)
+        entryAddr = a - 4;
+      if (thunks.count(entryAddr))
+        continue;
+      nameThunk(entryAddr, it->second);
+      ++added;
+    }
+  }
+  return added;
+}
+
+unsigned BinaryImage::addEntryStubFunctionsA64() {
+  if (!entry || !isExecutable(entry))
+    return 0;
+  unsigned added = addFunctionStart(entry, "_start") ? 1 : 0;
+  // Constants in x0-x30 while following _start (and direct branches, as
+  // Bionic's _start does into _start_main) to the libc entry call:
+  // glibc __libc_start_main(main, argc, argv, init, fini, ...), Bionic
+  // __libc_init(raw_args, onexit, main, structors).
+  std::map<unsigned, uint64_t> known;
+  uint64_t pc = entry;
+  for (unsigned n = 0; n < 64 && isExecutable(pc); ++n) {
+    ArrayRef<uint8_t> b = bytesAt(pc);
+    if (b.size() < 4)
+      return added;
+    uint32_t w = word(b);
+    unsigned rd = w & 31, rn = (w >> 5) & 31;
+    uint64_t next = pc + 4;
+    if (auto page = adrpValue(w, pc)) {
+      known[rd] = *page;
+    } else if ((w & 0x9f000000) == 0x10000000) { // adr
+      uint64_t imm = (uint64_t((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
+      known[rd] = pc + uint64_t(sext(imm, 21));
+    } else if ((w & 0xff800000) == 0x91000000) { // add xd, xn, #imm
+      auto it = known.find(rn);
+      uint64_t imm = uint64_t((w >> 10) & 0xfff) << ((w >> 22) & 1 ? 12 : 0);
+      if (it != known.end() && rn != 31)
+        known[rd] = it->second + imm;
+      else
+        known.erase(rd);
+    } else if ((w & 0xffc00000) == 0xf9400000) { // ldr xt, [xn, #imm]
+      // A GOT slot holding a local address (PIE: main through the GOT).
+      auto it = known.find(rn);
+      std::optional<uint64_t> v;
+      if (it != known.end() && rn != 31) {
+        uint64_t slot = it->second + ((w >> 10) & 0xfff) * 8;
+        ArrayRef<uint8_t> sb = readOnlyBytes(slot, 8);
+        if (sb.empty() && isExecutable(slot) == false)
+          if (const Segment *s = segmentFor(slot))
+            if (slot + 8 <= s->addr + s->bytes.size())
+              sb = ArrayRef<uint8_t>(s->bytes).slice(slot - s->addr, 8);
+        if (sb.size() == 8) {
+          uint64_t x = 0;
+          for (int i = 7; i >= 0; --i)
+            x = x << 8 | sb[i];
+          if (x && isExecutable(x))
+            v = x;
+        }
+      }
+      if (v)
+        known[rd] = *v;
+      else
+        known.erase(rd);
+    } else if ((w & 0xffe0ffe0) == 0xaa0003e0) { // mov xd, xm
+      unsigned rm = (w >> 16) & 31;
+      auto it = known.find(rm);
+      if (it != known.end() && rm != 31)
+        known[rd] = it->second;
+      else
+        known.erase(rd);
+    } else if ((w & 0xfc000000) == 0x14000000) { // b: follow
+      next = pc + uint64_t(sext(w & 0x3ffffff, 26) * 4);
+    } else if ((w & 0xfc000000) == 0x94000000) { // bl
+      uint64_t t = pc + uint64_t(sext(w & 0x3ffffff, 26) * 4);
+      std::string target;
+      if (auto it = thunks.find(t); it != thunks.end())
+        target = it->second;
+      else if (auto s = symbolAt(t))
+        target = *s;
+      StringRef tn = StringRef(target).split('@').first;
+      auto arg = [&](unsigned r, StringRef name) {
+        auto it = known.find(r);
+        if (it != known.end() && it->second && addFunctionStart(it->second, name))
+          ++added;
+      };
+      if (tn == "__libc_init") {
+        arg(2, "main");
+        return added;
+      }
+      if (tn == "__libc_start_main" || (target.empty() && known.count(0))) {
+        arg(0, "main");
+        arg(3, "__libc_csu_init");
+        arg(4, "__libc_csu_fini");
+        return added;
+      }
+      // Some other call: argument registers are clobbered.
+      for (unsigned r = 0; r <= 18; ++r)
+        known.erase(r);
+      known.erase(30);
+    } else if ((w & 0xfffffc1f) == 0xd65f0000 || (w & 0xffe0001f) == 0xd4200000) {
+      return added; // ret, brk
+    } else {
+      // Other writes: forget the destination (rd for most encodings).
+      known.erase(rd);
+    }
+    pc = next;
   }
   return added;
 }

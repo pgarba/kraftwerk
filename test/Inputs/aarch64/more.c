@@ -129,3 +129,17 @@ uint64_t spills(const uint64_t *p, uint32_t n) {
       X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23)
       X(24) X(25);
 }
+
+// Calls (bl, blr, tail calls); in the difftest callees run in Unicorn.
+__attribute__((noinline)) uint64_t callee_mix(uint64_t a, uint64_t b) {
+  return a * 7 + (b ^ (a >> 3));
+}
+uint64_t caller(uint64_t a, uint64_t b) {
+  uint64_t x = callee_mix(a, b);
+  uint64_t y = callee_mix(b, x);
+  return x + y * 3;
+}
+uint64_t call_ptr(uint64_t (*fn)(uint64_t, uint64_t), uint64_t a) {
+  return fn(a, a + 1) + 1;
+}
+uint64_t tail(uint64_t a) { return callee_mix(a + 1, a); }

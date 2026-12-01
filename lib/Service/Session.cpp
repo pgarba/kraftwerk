@@ -21,8 +21,10 @@ Session::open(const std::string &path) {
   auto img = BinaryImage::load(path);
   if (!img)
     return img.takeError();
-  if (img->arch() != BinaryImage::Arch::X86_64)
-    return llvm::createStringError("only x86-64 binaries are supported");
+  if (img->arch() != BinaryImage::Arch::X86_64 &&
+      img->arch() != BinaryImage::Arch::AArch64)
+    return llvm::createStringError(
+        "only x86-64 and AArch64 binaries are supported");
   std::unique_ptr<Session> s(new Session());
   s->filePath = path;
   if (auto buf = llvm::MemoryBuffer::getFile(path, /*IsText=*/false,

@@ -85,3 +85,10 @@ if can_cross_aarch64():
         ("%clang-a64", "clang --target=aarch64-linux-gnu -O2 -fno-vectorize "
          "-fno-slp-vectorize -fno-stack-protector -nostdlib -static "
          "-fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables"))
+
+# Android NDK (Bionic, dynamic executables with PLT stubs).
+ndk_clangs = sorted(glob.glob(os.path.join(os.environ.get("HOME", ""), "Android", "Sdk", "ndk", "*", "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin", "aarch64-linux-android3[0-9]-clang")))
+if ndk_clangs:
+    config.available_features.add("ndk")
+    config.substitutions.append(("%ndk-clang", ndk_clangs[-1]))
+    config.substitutions.append(("%ndk-strip", os.path.join(os.path.dirname(ndk_clangs[-1]), "llvm-strip")))

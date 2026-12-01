@@ -1125,8 +1125,8 @@ std::string compareRuns(const EmulateResult &a, const EmulateResult &b,
 
 std::string service::exportPatchIR(Session &session, const PatchOptions &opts,
                                    std::string &error) {
-  if (!session.isPE()) {
-    error = "only PE images can be patched so far";
+  if (!session.isPE() || session.isAArch64()) {
+    error = "only x86-64 PE images can be patched so far";
     return "";
   }
   const BinaryImage &img = session.originalImage();
@@ -1159,8 +1159,8 @@ PatchResult service::buildPatchedBinary(Session &session,
                       .count();
     return res;
   };
-  if (!session.isPE()) {
-    res.error = "only PE images can be patched so far";
+  if (!session.isPE() || session.isAArch64()) {
+    res.error = "only x86-64 PE images can be patched so far";
     return finish();
   }
   auto buf = llvm::MemoryBuffer::getFile(session.path(), false, false);

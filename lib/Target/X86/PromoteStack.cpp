@@ -707,8 +707,9 @@ private:
   /// Callee-saved GPRs of the convention (none without one).
   bool calleeSaved(unsigned r) const { return ci.calleeSavedGPR(r); }
 
-  /// A register save slot (push rbx, mov [rsp+8], rsi, ...): 8 bytes, and
-  /// every store to it writes the entry value of a callee-saved register.
+  /// A register save slot (push rbx, mov [rsp+8], rsi, stp x29, x30, ...):
+  /// 8 bytes, and every store to it writes the entry value of a
+  /// callee-saved register or of the link register (the return address).
   /// Compiled code keeps such saves outside every object, and a callee
   /// that wrote them through an escaped pointer would break the convention
   /// itself, so they are not reachable through escaped addresses.
@@ -728,7 +729,9 @@ private:
       auto arg = dyn_cast<BlockArgument>(st.getValue());
       bool save = arg && arg.getOwner() == &fn.getBody().front() &&
                   arg.getArgNumber() < arch->numGPRs &&
-                  calleeSaved(arg.getArgNumber());
+                  (calleeSaved(arg.getArgNumber()) ||
+                   (opts.convention != Convention::None &&
+                    arch->linkReg == arg.getArgNumber()));
       if (!save) {
         it->second.saveOnly = false;
         it->second.nonSaveStore = true;

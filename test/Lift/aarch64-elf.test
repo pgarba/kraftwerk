@@ -1,0 +1,9 @@
+# AArch64 ELF entry stubs and PLT thunks.
+# glibc-style _start (stripped static binary): main is __libc_start_main's
+# first argument.
+# REQUIRES: aarch64-cross
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld %S/../Inputs/aarch64/glibc-start.s -o %t.glibc
+# RUN: llvm-strip %t.glibc
+# RUN: kraftwerk-lift %t.glibc --list-functions | FileCheck %s --check-prefix=GLIBC
+# GLIBC-DAG: _start
+# GLIBC-DAG: main

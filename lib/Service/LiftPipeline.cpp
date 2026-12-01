@@ -9,6 +9,8 @@
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Dialect/Mach/MachOps.h"
 #include "kraftwerk/Target/X86/Lifter.h"
+#include "kraftwerk/Target/AArch64/Lifter.h"
+#include "kraftwerk/Target/Common/Convention.h"
 #include "kraftwerk/Target/X86/MachineState.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #include "kraftwerk/Target/X86/Resolve.h"
@@ -68,6 +70,8 @@
 using namespace kraftwerk;
 using namespace kraftwerk::service;
 using namespace mlir;
+using kraftwerk::common::ConventionInfo;
+using kraftwerk::common::conventionInfo;
 
 namespace {
 
@@ -424,7 +428,10 @@ struct CSignature {
   /// Inputs the wrapper provides itself instead of taking them as
   /// parameters: a stack of its own (rsp), the segment bases from external
   /// globals (per-thread values in C terms).
+  /// fsGlobal/gsGlobal: the architecture's special state values (x86 fs
+  /// and gs bases, AArch64 tpidr_el0 as fsGlobal).
   bool ownStack = false, fsGlobal = false, gsGlobal = false;
+  const common::ArchInfo *arch = nullptr;
   /// For callers (CallSummary).
   unsigned intCount = 0, fpCount = 0, stackArgs = 0;
   bool complete = true;
@@ -440,37 +447,33 @@ struct CSignature {
   std::map<uint64_t, std::string> callees;
 };
 
-std::string stateValueName(unsigned i) {
-  using namespace x86;
-  if (i < kNumGPRs)
-    return regName(Reg(i));
-  if (i < kXmmIdx0)
-    return flagName(i - kFlagIdx0);
-  if (i < kSegIdx0)
-    return "xmm" + std::to_string(i - kXmmIdx0);
-  if (i < kYmmhIdx0)
-    return segName(i - kSegIdx0);
-  if (i < kMemIdx)
-    return "ymmh" + std::to_string(i - kYmmhIdx0);
-  return "mem";
+std::string stateValueName(unsigned i,
+                           common::Arch arch = common::Arch::X86_64) {
+  return common::archInfo(arch).valueName(i);
+}
+
+/// The convention's descriptor; None counts as SysV (what the helpers
+/// below assumed for code without a convention).
+ConventionInfo convInfo(x86::Convention conv) {
+  return common::conventionInfo(conv == x86::Convention::None
+                                    ? x86::Convention::SysV
+                                    : conv);
 }
 
 void argRegs(x86::Convention conv, std::vector<unsigned> &intArgs,
              std::vector<unsigned> &fpArgs) {
-  using namespace x86;
-  intArgs.clear();
-  fpArgs.clear();
-  if (conv == Convention::Win64) {
-    intArgs = {unsigned(Reg::RCX), unsigned(Reg::RDX), unsigned(Reg::R8),
-               unsigned(Reg::R9)};
-    for (unsigned i = 0; i < 4; ++i)
-      fpArgs.push_back(kXmmIdx0 + i);
-  } else {
-    intArgs = {unsigned(Reg::RDI), unsigned(Reg::RSI), unsigned(Reg::RDX),
-               unsigned(Reg::RCX), unsigned(Reg::R8),  unsigned(Reg::R9)};
-    for (unsigned i = 0; i < 8; ++i)
-      fpArgs.push_back(kXmmIdx0 + i);
-  }
+  ConventionInfo ci = convInfo(conv);
+  intArgs.assign(ci.intArgs.begin(), ci.intArgs.end());
+  fpArgs.assign(ci.fpArgs.begin(), ci.fpArgs.end());
+}
+
+/// The special state values a C wrapper reads from globals (x86 fs/gs
+/// bases, AArch64 tpidr_el0), in fsGlobal/gsGlobal order, and their names.
+std::vector<std::pair<unsigned, const char *>>
+specialValues(const common::ArchInfo &a) {
+  if (a.arch == common::Arch::AArch64)
+    return {{68, "__kraftwerk_tpidr_el0"}};
+  return {{38, "__kraftwerk_fsbase"}, {39, "__kraftwerk_gsbase"}};
 }
 
 /// `base + c` with base == `v0`: c, else nullopt.
@@ -501,6 +504,7 @@ struct ProtoParam {
 };
 std::vector<ProtoParam> protoParams(const Prototype &p, x86::Convention conv) {
   bool win = conv == x86::Convention::Win64;
+  bool a64 = conv == x86::Convention::AAPCS64;
   std::vector<unsigned> intRegs, fpRegs;
   argRegs(conv, intRegs, fpRegs);
   std::vector<std::pair<std::string, CType>> list;
@@ -508,11 +512,14 @@ std::vector<ProtoParam> protoParams(const Prototype &p, x86::Convention conv) {
                 (win ? !(p.ret.size == 1 || p.ret.size == 2 ||
                          p.ret.size == 4 || p.ret.size == 8)
                      : p.ret.size > 16);
-  if (hidden)
+  std::vector<ProtoParam> out;
+  // AAPCS64 passes the result address in x8, outside the argument list.
+  if (hidden && a64)
+    out.push_back({8, "__return", CType{"void *", CType::Int, 8, true}});
+  else if (hidden)
     list.push_back({"__return", CType{"void *", CType::Int, 8, true}});
   for (auto &pp : p.params)
     list.push_back(pp);
-  std::vector<ProtoParam> out;
   unsigned pos = 0, ints = 0, fps = 0;
   for (auto &[name, t] : list) {
     bool fp = t.cls == CType::FP && t.size <= 8;
@@ -550,15 +557,26 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
                                             x86::Convention conv,
                                             const BinaryImage &image,
                                             const SummaryLookup &callees) {
-  using namespace x86;
-  if (fn.getBody().empty() || fn.front().getNumArguments() != kNumStateValues)
+  using x86::Convention;
+  ConventionInfo ci = conventionInfo(conv);
+  const common::ArchInfo *arch = common::archOf(fn);
+  if (fn.getBody().empty() || !arch || arch != ci.arch || ci.intRets.empty() ||
+      ci.fpRets.empty())
     return std::nullopt;
+  // The state indices this function needs, from the descriptors.
+  const unsigned kNumStateValues = arch->numValues;
+  const unsigned kMemIdx = arch->memIdx;
+  const unsigned kSp = arch->spIdx;
+  const unsigned kRet = ci.intRets[0];   // rax, x0
+  const unsigned kFpRet = ci.fpRets[0];  // xmm0, v0
+  auto specials = specialValues(*arch);
+  auto valueName = [&](unsigned i) { return arch->valueName(i); };
   Block &entry = fn.front();
   CSignature sig;
-  ConventionInfo ci = conventionInfo(conv);
+  sig.arch = arch;
   std::vector<unsigned> intArgs, fpArgs;
   argRegs(conv, intArgs, fpArgs);
-  Value entryRsp = entry.getArgument(unsigned(Reg::RSP));
+  Value entryRsp = entry.getArgument(kSp);
   const auto &starts = image.functions();
   auto isStart = [&](uint64_t a) {
     return std::binary_search(starts.begin(), starts.end(), a);
@@ -695,14 +713,14 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     if (auto ret = dyn_cast<func::ReturnOp>(op)) {
       if (ret.getNumOperands() != kNumStateValues)
         return;
-      Value rax = ret.getOperand(unsigned(Reg::RAX));
-      if (rax == entry.getArgument(unsigned(Reg::RAX)) ||
+      Value rax = ret.getOperand(kRet);
+      if (rax == entry.getArgument(kRet) ||
           rax.getDefiningOp<mach::UndefOp>())
         return;
       // rax after a call to a function known to return nothing in rax
       // (void, or float/double in xmm0) is leftover, not a result.
       if (auto call = rax.getDefiningOp<mach::CallOp>();
-          call && cast<OpResult>(rax).getResultNumber() == unsigned(Reg::RAX) &&
+          call && cast<OpResult>(rax).getResultNumber() == kRet &&
           call.getArgs().size() == kNumStateValues)
         if (auto cs = calleeSummary(call.getTarget(), nullptr);
             cs && !cs->returnsRax)
@@ -754,7 +772,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       if (!d)
         return 0;
       if (auto call = dyn_cast<mach::CallOp>(d)) {
-        if (cast<OpResult>(x).getResultNumber() == kXmmIdx0 &&
+        if (cast<OpResult>(x).getResultNumber() == kFpRet &&
             call.getArgs().size() == kNumStateValues)
           if (auto cs = calleeSummary(call.getTarget(), nullptr); cs && cs->returnsFP)
             return cs->returnsFP;
@@ -781,13 +799,13 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   if (!sig.returnsRax) {
     bool all = true, any = false;
     unsigned bits = 0;
-    Value entryX = entry.getArgument(kXmmIdx0);
+    Value entryX = entry.getArgument(kFpRet);
     fn.walk([&](func::ReturnOp ret) {
       if (ret.getNumOperands() != kNumStateValues) {
         all = false;
         return;
       }
-      Value x = ret.getOperand(kXmmIdx0);
+      Value x = ret.getOperand(kFpRet);
       unsigned b = x == entryX ? 0 : fpWidth(x);
       if (!b) {
         all = false;
@@ -804,7 +822,10 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   // returned), the returned memory (stores), branch conditions and ops with
   // side effects. Other returned registers are dropped by the wrapper, so
   // what only feeds them (rsp + 8 in the epilogue) is not an input.
-  int64_t firstArgSlot = conv == Convention::Win64 ? 40 : 8;
+  // Stack arguments start above what the call pushed (the x86 return
+  // address) and the home space.
+  const int64_t pushed = arch->callPushBytes;
+  int64_t firstArgSlot = pushed + ci.homeSpace;
   std::set<int64_t> homeLoads; // home-space slots read back (va_start)
   unsigned stackSlots = 0;
   fn.walk([&](mach::LoadOp ld) {
@@ -814,16 +835,17 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     if (*off >= firstArgSlot)
       stackSlots = std::max<unsigned>(stackSlots,
                                       unsigned((*off - firstArgSlot) / 8 + 1));
-    else if (*off >= 8)
+    else if (*off >= pushed)
       homeLoads.insert(*off & ~7);
   });
   // Win64: spills into the caller's home space ([entry rsp + 8, + 40)) are
   // invisible to the caller unless the function reads them back.
   auto isPrivateSpill = [&](Value addr) {
-    if (conv != Convention::Win64)
+    if (!ci.homeSpace)
       return false;
     auto off = offsetFrom(addr, entryRsp);
-    return off && *off >= 8 && *off < 40 && !homeLoads.count(*off & ~7);
+    return off && *off >= pushed && *off < firstArgSlot &&
+           !homeLoads.count(*off & ~7);
   };
 
   // Narrow writes (al, ax) on the way to a returned rax: the upper bits are
@@ -835,7 +857,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
     llvm::SmallVector<Value> chain;
     fn.walk([&](func::ReturnOp ret) {
       if (ret.getNumOperands() == kNumStateValues)
-        chain.push_back(ret.getOperand(unsigned(Reg::RAX)));
+        chain.push_back(ret.getOperand(kRet));
     });
     while (!chain.empty()) {
       Value v = chain.pop_back_val();
@@ -880,8 +902,10 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         if (ci.arguments.test(i))
           push(state[i]);
     }
-    for (unsigned i : {unsigned(Reg::RSP), kSegIdx0, kSegIdx0 + 1, kMemIdx})
-      push(state[i]);
+    push(state[kSp]);
+    for (auto &sp : specials)
+      push(state[sp.first]);
+    push(state[kMemIdx]);
   };
   llvm::DenseMap<Operation *, std::optional<CallSummary>> callSummaries;
   auto summaryOfCall = [&](mach::CallOp call) -> std::optional<CallSummary> & {
@@ -903,7 +927,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       Value x = chain.pop_back_val();
       if (!raxChainSeen.insert(x).second)
         continue;
-      if (x == entry.getArgument(unsigned(Reg::RAX)))
+      if (x == entry.getArgument(kRet))
         continue;
       if (auto arg = dyn_cast<BlockArgument>(x); arg && arg.getOwner() != &entry) {
         for (auto it = arg.getOwner()->pred_begin();
@@ -922,9 +946,9 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       if (ret.getNumOperands() == kNumStateValues) {
         push(ret.getOperand(kMemIdx));
         if (sig.returnsRax)
-          pushReturnedRax(ret.getOperand(unsigned(Reg::RAX)));
+          pushReturnedRax(ret.getOperand(kRet));
         else if (sig.returnsFP)
-          push(ret.getOperand(kXmmIdx0));
+          push(ret.getOperand(kFpRet));
       } else {
         for (Value v : ret.getOperands())
           push(v);
@@ -993,7 +1017,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         auto arg = dyn_cast<BlockArgument>(st.getValue());
         if (arg && arg.getOwner() == &entry &&
             ci.calleeSaved.test(arg.getArgNumber()) &&
-            arg.getArgNumber() != unsigned(Reg::RSP) &&
+            arg.getArgNumber() != kSp &&
             arg.getArgNumber() != kMemIdx) {
           push(st.getMem());
           push(st.getAddr());
@@ -1011,7 +1035,7 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       if (auto ins = dyn_cast<mach::InsertOp>(d);
           ins && (narrowRaxWrites.count(d) ||
                   (ins.getOffset() == 0 &&
-                   ins.getDest() == entry.getArgument(unsigned(Reg::RAX))))) {
+                   ins.getDest() == entry.getArgument(kRet)))) {
         push(ins.getValue());
         continue;
       }
@@ -1037,21 +1061,25 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
   sig.intCount = addPrefix(intArgs);
   sig.fpCount = addPrefix(fpArgs);
   sig.stackArgs = stackSlots;
-  unsigned rsp = unsigned(Reg::RSP);
+  unsigned rsp = kSp;
   sig.ownStack = used.test(rsp) && stackSlots == 0;
-  sig.fsGlobal = used.test(kSegIdx0);
-  sig.gsGlobal = used.test(kSegIdx0 + 1);
+  auto special = [&](unsigned k) {
+    return k < specials.size() ? std::optional<unsigned>(specials[k].first)
+                               : std::nullopt;
+  };
+  sig.fsGlobal = special(0) && used.test(*special(0));
+  sig.gsGlobal = special(1) && used.test(*special(1));
   // Anything else the code reads stays a parameter (rsp when there are
   // stack arguments, callee-saved registers it uses as inputs): replacing
   // a real input by poison would change the meaning. For callers such a
   // function is not described by an argument count.
   for (unsigned i = 0; i < kNumStateValues; ++i)
     if (used.test(i) && !taken.test(i) && i != kMemIdx &&
-        !(i == rsp && sig.ownStack) && !(i == kSegIdx0 && sig.fsGlobal) &&
-        !(i == kSegIdx0 + 1 && sig.gsGlobal)) {
+        !(i == rsp && sig.ownStack) && !(special(0) == i && sig.fsGlobal) &&
+        !(special(1) == i && sig.gsGlobal)) {
       sig.params.push_back(i);
       if (i != rsp)
-        incomplete("reads " + stateValueName(i) + " on entry");
+        incomplete("reads " + valueName(i) + " on entry");
     }
 
   // 4. The function's own prototype (its C++ mangling, or a C name from the
@@ -1112,8 +1140,10 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
 bool addCWrapper(llvm::Module &m, const std::string &name,
                  const CSignature &sig, uint64_t base, uint64_t entryAddr,
                  std::string &error) {
+  const common::ArchInfo &arch =
+      sig.arch ? *sig.arch : common::archInfo(common::Arch::X86_64);
   llvm::Function *st = m.getFunction(name);
-  if (!st || st->arg_size() != x86::kNumStateValues) {
+  if (!st || st->arg_size() != arch.numValues) {
     error = "unexpected signature of the lifted function";
     return false;
   }
@@ -1152,7 +1182,7 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
                                    llvm::GlobalValue::ExternalLinkage, name, m);
   for (unsigned j = 0; j < sig.params.size(); ++j) {
     std::string pname = j < sig.paramTypes.size() ? sig.paramTypes[j].first : "";
-    w->getArg(j)->setName(pname.empty() ? stateValueName(sig.params[j]) : pname);
+    w->getArg(j)->setName(pname.empty() ? arch.valueName(sig.params[j]) : pname);
   }
   llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", w));
   llvm::Type *i64 = llvm::Type::getInt64Ty(ctx);
@@ -1168,14 +1198,16 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
   };
   llvm::Value *ownRsp = nullptr;
   if (sig.ownStack) {
-    // 64 KB of stack; rsp points at the return-address slot with 64 bytes
-    // (home space, alignment) above it, 8 mod 16 as after a call.
+    // 64 KB of stack; the stack pointer has 64 bytes (home space,
+    // alignment) above it and points at the return-address slot on x86
+    // (8 mod 16 as after a call), 16-byte aligned on AArch64.
     constexpr uint64_t kStack = 0x10000;
     auto *frame = b.CreateAlloca(llvm::ArrayType::get(b.getInt8Ty(), kStack),
                                  nullptr, "stack");
     frame->setAlignment(llvm::Align(16));
     ownRsp = b.CreateAdd(b.CreatePtrToInt(frame, i64),
-                         b.getInt64(kStack - 64 - 8), "rsp");
+                         b.getInt64(kStack - 64 - arch.callPushBytes),
+                         arch.valueName(arch.spIdx));
   }
   auto segGlobal = [&](const char *gname) -> llvm::Value * {
     llvm::GlobalVariable *g = m.getGlobalVariable(gname);
@@ -1185,19 +1217,23 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
                                    nullptr, gname);
     return b.CreateLoad(i64, g, llvm::StringRef(gname).drop_front(12));
   };
+  auto specials = specialValues(arch);
+  auto specialAt = [&](unsigned k, unsigned i) {
+    return k < specials.size() && specials[k].first == i;
+  };
   std::vector<llvm::Value *> args;
-  for (unsigned i = 0; i < x86::kNumStateValues; ++i) {
+  for (unsigned i = 0; i < arch.numValues; ++i) {
     llvm::Type *t = st->getFunctionType()->getParamType(i);
     auto it = std::find(sig.params.begin(), sig.params.end(), i);
     if (it != sig.params.end())
       args.push_back(toState(w->getArg(unsigned(it - sig.params.begin())), t));
-    else if (i == unsigned(x86::Reg::RSP) && ownRsp)
+    else if (i == arch.spIdx && ownRsp)
       args.push_back(ownRsp);
-    else if (i == x86::kSegIdx0 && sig.fsGlobal)
-      args.push_back(segGlobal("__kraftwerk_fsbase"));
-    else if (i == x86::kSegIdx0 + 1 && sig.gsGlobal)
-      args.push_back(segGlobal("__kraftwerk_gsbase"));
-    else if (i == x86::kMemIdx)
+    else if (specialAt(0, i) && sig.fsGlobal)
+      args.push_back(segGlobal(specials[0].second));
+    else if (specialAt(1, i) && sig.gsGlobal)
+      args.push_back(segGlobal(specials[1].second));
+    else if (i == arch.memIdx)
       args.push_back(llvm::Constant::getNullValue(t)); // token placeholder
     else
       args.push_back(llvm::PoisonValue::get(t));
@@ -1216,9 +1252,14 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
     call->setDebugLoc(llvm::DILocation::get(ctx, line, 0, wsp));
     dib.finalize();
   }
+  ConventionInfo wci = common::conventionInfo(
+      arch.arch == common::Arch::AArch64 ? x86::Convention::AAPCS64
+                                         : x86::Convention::SysV);
   if (sig.returnsRax) {
+    unsigned r0 = wci.intRets[0];
     llvm::Value *rax = call->getType()->isStructTy()
-                           ? b.CreateExtractValue(call, {0u}, "rax")
+                           ? b.CreateExtractValue(call, {r0},
+                                                  arch.valueName(r0))
                            : static_cast<llvm::Value *>(call);
     if (ret->isPointerTy())
       rax = b.CreateIntToPtr(rax, ret);
@@ -1226,7 +1267,8 @@ bool addCWrapper(llvm::Module &m, const std::string &name,
       rax = b.CreateTrunc(rax, ret);
     b.CreateRet(rax);
   } else if (sig.returnsFP && call->getType()->isStructTy()) {
-    llvm::Value *x = b.CreateExtractValue(call, {x86::kXmmIdx0}, "xmm0");
+    unsigned f0 = wci.fpRets[0];
+    llvm::Value *x = b.CreateExtractValue(call, {f0}, arch.valueName(f0));
     x = b.CreateTrunc(x, b.getIntNTy(sig.returnsFP));
     b.CreateRet(b.CreateBitCast(x, ret));
   } else {
@@ -1245,13 +1287,19 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
                                 x86::Convention conv, llvm::StringRef import,
                                 llvm::Value *indirectTarget = nullptr,
                                 llvm::StringRef overloadName = "") {
-  using namespace x86;
+  using x86::Convention;
   bool win = conv == Convention::Win64;
   llvm::LLVMContext &ctx = c->getContext();
   llvm::Module &m = *c->getModule();
   llvm::Type *i64 = llvm::Type::getInt64Ty(ctx), *i128 = llvm::Type::getInt128Ty(ctx);
   llvm::Type *ptr = llvm::PointerType::get(ctx, 0);
-  ConventionInfo ci = conventionInfo(conv);
+  ConventionInfo ci = convInfo(conv);
+  const common::ArchInfo &archI = *ci.arch;
+  const unsigned kNumStateValues = archI.numValues, kMemIdx = archI.memIdx,
+                 kSp = archI.spIdx, kRet = ci.intRets[0],
+                 kFpRet = ci.fpRets[0];
+  const int64_t kFirstArgSlot = int64_t(archI.callPushBytes) + ci.homeSpace;
+  (void)kNumStateValues;
   std::vector<unsigned> intRegs, fpRegs;
   argRegs(conv, intRegs, fpRegs);
   auto state = [&](unsigned i) { return c->getArgOperand(1 + i); };
@@ -1289,6 +1337,8 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
            : proto.ret.size > 8)) {
     if (!win && proto.ret.size <= 16)
       return nullptr; // rax:rdx pair
+    if (conv == Convention::AAPCS64)
+      return nullptr; // result address in x8 (not modelled yet)
     hidden = true;
     params.push_back(CType{"void *", CType::Int, 8, true});
   }
@@ -1298,7 +1348,7 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   llvm::IRBuilder<> b(c);
   std::vector<llvm::Value *> args;
   std::vector<llvm::Type *> types;
-  int64_t firstSlot = win ? 40 : 8;
+  int64_t firstSlot = kFirstArgSlot;
   unsigned pos = 0, ints = 0, fps = 0, slot = 0;
   auto fromReg = [&](llvm::Value *v, llvm::Type *ty) -> llvm::Value * {
     if (ty->isPointerTy())
@@ -1311,7 +1361,7 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
     return bits < v->getType()->getIntegerBitWidth() ? b.CreateTrunc(v, ty) : v;
   };
   auto fromStack = [&](llvm::Type *ty) -> llvm::Value * {
-    llvm::Value *at = b.CreateAdd(state(unsigned(Reg::RSP)),
+    llvm::Value *at = b.CreateAdd(state(kSp),
                                   b.getInt64(firstSlot + 8 * slot++));
     return b.CreateLoad(ty, b.CreateIntToPtr(at, ptr));
   };
@@ -1385,11 +1435,11 @@ llvm::CallInst *typedImportCall(llvm::CallInst *c, const Prototype &proto,
   for (llvm::ExtractValueInst *ev : uses) {
     unsigned i = ev->getIndices()[0];
     llvm::Value *r;
-    if (i == unsigned(Reg::RAX) && rax)
+    if (i == kRet && rax)
       r = rax;
-    else if (i == kXmmIdx0 && xmm0)
+    else if (i == kFpRet && xmm0)
       r = xmm0;
-    else if (ci.calleeSaved.test(i) || i == unsigned(Reg::RSP) || i == kMemIdx)
+    else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
       r = state(i);
     else
       r = llvm::PoisonValue::get(ev->getType());
@@ -1761,13 +1811,14 @@ unsigned rewriteImportTailJumps(llvm::Module &m, x86::Convention conv,
                                 const BinaryImage &image) {
   if (conv == x86::Convention::None)
     return 0;
+  const unsigned kNumStateValues = convInfo(conv).arch->numValues;
   std::vector<llvm::CallInst *> jumps;
   for (llvm::Function &f : m)
     for (llvm::Instruction &i : llvm::instructions(f))
       if (auto *c = llvm::dyn_cast<llvm::CallInst>(&i))
         if (llvm::Function *callee = c->getCalledFunction())
           if (callee->getName() == "__kraftwerk_jump_indirect" &&
-              c->arg_size() == x86::kNumStateValues + 1 &&
+              c->arg_size() == kNumStateValues + 1 &&
               llvm::isa_and_nonnull<llvm::UnreachableInst>(c->getNextNode()))
             jumps.push_back(c);
   unsigned n = 0;
@@ -1823,11 +1874,16 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
                            const BinaryImage &image,
                            const SummaryLookup &callees,
                            const std::function<std::string(uint64_t)> &nameOf) {
-  using namespace x86;
-  ConventionInfo ci = conventionInfo(conv);
+  using x86::Convention;
+  ConventionInfo ci = convInfo(conv);
+  const common::ArchInfo &archI = *ci.arch;
+  const unsigned kNumStateValues = archI.numValues, kMemIdx = archI.memIdx,
+                 kSp = archI.spIdx, kRet = ci.intRets[0],
+                 kFpRet = ci.fpRets[0];
+  const int64_t kFirstArgSlot = int64_t(archI.callPushBytes) + ci.homeSpace;
   std::vector<unsigned> intArgs, fpArgs;
   argRegs(conv, intArgs, fpArgs);
-  int64_t firstArgSlot = conv == Convention::Win64 ? 40 : 8;
+  int64_t firstArgSlot = kFirstArgSlot;
   auto sanitize = [](std::string n) {
     size_t bang = n.find('!');
     if (bang != std::string::npos)
@@ -1937,7 +1993,7 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
         add(state(fpArgs[j]));
       // Stack arguments: the callee's entry rsp is the call's rsp.
       for (unsigned j = 0; j < s->stackArgs; ++j) {
-        llvm::Value *at = b.CreateAdd(state(unsigned(Reg::RSP)),
+        llvm::Value *at = b.CreateAdd(state(kSp),
                                       b.getInt64(firstArgSlot + 8 * j));
         add(b.CreateLoad(i64, b.CreateIntToPtr(at, b.getPtrTy()),
                          "stack_arg" + std::to_string(j + 1)));
@@ -1979,12 +2035,11 @@ unsigned rewriteStateCalls(llvm::Module &m, x86::Convention conv,
     for (llvm::ExtractValueInst *ev : uses) {
       unsigned i = ev->getIndices()[0];
       llvm::Value *r;
-      if (i == unsigned(Reg::RAX) && returns)
+      if (i == kRet && returns)
         r = nc;
-      else if (i == kXmmIdx0 && xmm0)
+      else if (i == kFpRet && xmm0)
         r = xmm0;
-      else if (ci.calleeSaved.test(i) || i == unsigned(Reg::RSP) ||
-               i == kMemIdx)
+      else if (ci.calleeSaved.test(i) || i == kSp || i == kMemIdx)
         r = state(i);
       else
         r = llvm::PoisonValue::get(ev->getType());
@@ -2134,7 +2189,16 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
                      const std::string &diagText) {
   x86::LiftOptions opts;
   opts.stubUntranslatable = true;
-  if (req.resolve) {
+  if (image.arch() == BinaryImage::Arch::AArch64) {
+    if (req.resolve)
+      res.diagnostics.push_back(
+          {0, "note", "control-flow resolution is x86-64 only so far; "
+                      "lifted without it"});
+    if (failed(a64::liftFunction(module, image, req.addr, name, opts))) {
+      res.error = diagText.empty() ? "lifting failed" : diagText;
+      return false;
+    }
+  } else if (req.resolve) {
     x86::ResolveOptions ro;
     ro.maxIterations = req.resolveIterations;
     ro.cancel = req.cancel;
@@ -2256,9 +2320,16 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
 
   std::optional<x86::Convention> conv;
   if (!req.abi.empty()) {
-    conv = x86::parseConvention(req.abi);
+    conv = common::parseConvention(req.abi);
     if (!conv) {
       res.error = "unknown calling convention '" + req.abi + "'";
+      return finish();
+    }
+    bool a64 = image.arch() == BinaryImage::Arch::AArch64;
+    if (auto ca = common::conventionArch(*conv);
+        ca && (*ca == common::Arch::AArch64) != a64) {
+      res.error = "calling convention '" + req.abi + "' does not belong to " +
+                  (a64 ? "AArch64" : "x86-64") + " code";
       return finish();
     }
   }
@@ -2341,7 +2412,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
                                                    : "void ") +
                           name + "(";
       for (unsigned j = 0; j < csig->params.size(); ++j)
-        proto += (j ? ", " : "") + stateValueName(csig->params[j]);
+        proto += (j ? ", " : "") +
+                 csig->arch->valueName(csig->params[j]);
       res.diagnostics.push_back({0, "note", "C signature: " + proto + ")"});
       if (!csig->prototype.empty())
         res.diagnostics.push_back(
@@ -2537,10 +2609,11 @@ std::string CallSummary::prototype(x86::Convention conv) const {
     p += (first ? "" : ", ") + a;
     first = false;
   };
+  common::Arch arch = convInfo(conv).arch->arch;
   for (unsigned j = 0; j < intArgs && j < intRegs.size(); ++j)
-    add(stateValueName(intRegs[j]));
+    add(stateValueName(intRegs[j], arch));
   for (unsigned j = 0; j < fpArgs && j < fpRegs.size(); ++j)
-    add(stateValueName(fpRegs[j]));
+    add(stateValueName(fpRegs[j], arch));
   if (stackArgs)
     add("stack+" + std::to_string(stackArgs));
   return p + ")";
@@ -2549,10 +2622,11 @@ std::string CallSummary::prototype(x86::Convention conv) const {
 CallSummary service::summaryFromPrototype(const Prototype &p,
                                           x86::Convention conv) {
   bool win = conv == x86::Convention::Win64;
+  bool a64 = conv == x86::Convention::AAPCS64;
   CallSummary s;
   s.complete = true;
   s.source = "import: " + p.source;
-  unsigned maxInt = win ? 4 : 6, maxFp = win ? 4 : 8;
+  unsigned maxInt = win ? 4 : a64 ? 8 : 6, maxFp = win ? 4 : 8;
   auto inRegs = [&](const CType &t) {
     // By-value records: Win64 passes 1/2/4/8 bytes in a register and
     // anything else by reference (still one register); SysV passes up to
@@ -2571,7 +2645,8 @@ CallSummary service::summaryFromPrototype(const Prototype &p,
                           p.ret.size == 4 || p.ret.size == 8)
                       : p.ret.size > 16));
   std::vector<CType> params;
-  if (hidden && !p.hiddenReturn)
+  // (AAPCS64 passes the hidden result address in x8, not as an argument.)
+  if (hidden && !p.hiddenReturn && !a64)
     params.push_back(CType{"void *", CType::Int, 8});
   for (auto &[n, t] : p.params)
     params.push_back(t);

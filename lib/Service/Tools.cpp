@@ -150,7 +150,7 @@ const char *kAddrDesc = "address as \"0x...\" or a function name";
 std::string defaultAbi(ToolContext &ctx, const json::Object &a) {
   std::string abi = argStr(a, "abi", ctx.defaultAbi);
   if (abi.empty())
-    abi = ctx.session.isPE() ? "win64" : "sysv";
+    abi = ctx.session.defaultAbi();
   if (abi == "none")
     abi = "";
   return abi;
@@ -233,7 +233,7 @@ LiftResult liftFor(ToolContext &ctx, const json::Object &a, bool wantText) {
   req.wantLLVM = wantText && view == "llvm";
   req.wantLLVMOpt = wantText && (view == "llvm_o2" || view == "" || view == "c");
   req.wantAsm = wantText && view == "asm";
-  auto conv = x86::parseConvention(req.abi);
+  auto conv = common::parseConvention(req.abi);
   if (req.returnRax && conv && *conv != x86::Convention::None &&
       argBool(a, "callee_arity", true)) {
     // Summaries of the callees (two levels) give calls their real
@@ -283,8 +283,7 @@ std::vector<Tool> makeTools() {
                  llvm::raw_string_ostream os(out);
                  int64_t seen = 0, shown = 0;
                  auto fs = ctx.session.functions();
-                 x86::Convention conv = ctx.session.isPE() ? x86::Convention::Win64
-                                                           : x86::Convention::SysV;
+                 x86::Convention conv = ctx.session.defaultConvention();
                  auto sums = ctx.session.summaries(conv);
                  for (const FunctionInfo &f : fs) {
                    if (!filter.empty() &&
@@ -313,12 +312,12 @@ std::vector<Tool> makeTools() {
                "callers cannot rely on it (and why).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv"}}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64"}}}}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
                  std::string abi = defaultAbi(ctx, a);
-                 auto conv = x86::parseConvention(abi.empty() ? "win64" : abi);
+                 auto conv = common::parseConvention(abi.empty() ? "win64" : abi);
                  if (!conv || *conv == x86::Convention::None)
                    throw ToolError{"needs a calling convention"};
                  if (!ctx.session.summary(*conv, addr)) {
@@ -345,10 +344,10 @@ std::vector<Tool> makeTools() {
                "and lifts use exact call arguments. Can take a while on big "
                "binaries.",
                schema({{"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv"}}}}}),
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64"}}}}}),
                [](ToolContext &ctx, const json::Object &a) {
                  std::string abi = defaultAbi(ctx, a);
-                 auto conv = x86::parseConvention(abi.empty() ? "win64" : abi);
+                 auto conv = common::parseConvention(abi.empty() ? "win64" : abi);
                  if (!conv || *conv == x86::Convention::None)
                    throw ToolError{"needs a calling convention"};
                  AnalysisOptions ao;
@@ -507,8 +506,7 @@ std::vector<Tool> makeTools() {
                  llvm::raw_string_ostream os(out);
                  unsigned n = 0;
                  const PrototypeDB &db = PrototypeDB::forConvention(
-                     ctx.session.isPE() ? x86::Convention::Win64
-                                        : x86::Convention::SysV);
+                     ctx.session.defaultConvention());
                  for (auto &[slot, name] : ctx.session.image()->importSlots()) {
                    if (!filter.empty() &&
                        llvm::StringRef(name).lower().find(filter) == std::string::npos)
@@ -532,8 +530,7 @@ std::vector<Tool> makeTools() {
                schema({{"name", prop("string", "function name")}}, {"name"}),
                [](ToolContext &ctx, const json::Object &a) {
                  const PrototypeDB &db = PrototypeDB::forConvention(
-                     ctx.session.isPE() ? x86::Convention::Win64
-                                        : x86::Convention::SysV);
+                     ctx.session.defaultConvention());
                  std::string name = argStr(a, "name");
                  if (llvm::StringRef(name).ends_with("*")) {
                    std::string out;
@@ -563,8 +560,7 @@ std::vector<Tool> makeTools() {
                schema({{"name", prop("string", "type name")}}, {"name"}),
                [](ToolContext &ctx, const json::Object &a) {
                  const PrototypeDB &db = PrototypeDB::forConvention(
-                     ctx.session.isPE() ? x86::Convention::Win64
-                                        : x86::Convention::SysV);
+                     ctx.session.defaultConvention());
                  std::string name = argStr(a, "name");
                  std::string out;
                  if (auto t = db.typedefOf(name))
@@ -677,13 +673,13 @@ std::vector<Tool> makeTools() {
                "readable), llvm (unoptimized LLVM IR), mach (Kraftwerk's MLIR "
                "dialect), asm (the lifted code recompiled to x86-64). "
                "Resolution of indirect jumps is on by default; abi defaults "
-               "to the binary's convention (\"none\" disables it).",
+               "to the binary's convention (\"none\" disables it; aapcs64 for AArch64).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"view", json::Object{{"type", "string"},
                                              {"enum", json::Array{"llvm_o2", "llvm", "mach", "asm", "c"}},
                                              {"description", "c: pseudo C of the C view (needs an abi)"}}},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "none"}}}},
                        {"resolve", prop("boolean", "resolve jump tables and computed jumps (default true)")},
                        {"mba", prop("boolean", "simplify mixed boolean-arithmetic expressions")},
                        {"callee_arity", prop("boolean", "lift callees (2 levels) to give calls their real argument count (default true)")},
@@ -709,7 +705,7 @@ std::vector<Tool> makeTools() {
                "lifted), jumps to imports, errors, resolution statistics.",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"abi", json::Object{{"type", "string"},
-                                            {"enum", json::Array{"win64", "sysv", "none"}}}},
+                                            {"enum", json::Array{"win64", "sysv", "aapcs64", "none"}}}},
                        {"resolve", prop("boolean", "default true")}},
                       {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
@@ -996,7 +992,7 @@ How to work:
 Reading lifted code: by default `lift` gives a C-like function: parameters are the calling convention's argument registers (named rcx, rdx, r8, r9 or rdi, rsi, ...; extra inputs such as rsp or gs_base appear when the code reads them) and it returns rax as i64, or void if no path sets rax. With returns=state, a lifted function takes and returns the whole machine state. In LLVM IR it is `ptr` arguments/fields or a struct of registers (rax, rbx, ..., flags, xmm). Memory accesses go through the state's memory pointer; with an ABI applied, stack slots are promoted to SSA values and only the convention's argument and return registers stay live. `mach.jump_indirect` (in mach) or a call/branch to an address value marks control flow that was not resolved. In the mach dialect, values named after registers come from `mach.get`/`mach.set`-style ops on the state; `mach.load`/`mach.store` are memory accesses; `cf.switch` over addresses are resolved jump tables.
 )";
   s += formatv("\nThe binary: {0} ({1}), entry {2:x}, {3} known functions{4}.\n",
-               session.path(), session.isPE() ? "PE, win64" : "ELF, sysv",
+               session.path(), session.isPE() ? "PE, win64" : session.isAArch64() ? "ELF, aapcs64" : "ELF, sysv",
                img->entryPoint(), img->functions().size(),
                session.loaderRun() ? ", loader emulation applied" : "")
            .str();
