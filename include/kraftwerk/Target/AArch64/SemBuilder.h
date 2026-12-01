@@ -171,6 +171,59 @@ public:
   /// fmov #imm: VFPExpandImm of the 8-bit immediate i at width `w`.
   Value fpimm(unsigned i, unsigned w);
 
+  //===--- Advanced SIMD -----------------------------------------------===//
+  /// Width-neutral lane helpers: an i1 as an all-ones/zero mask of `like`'s
+  /// width, the low half of a value, saturation to `like`'s width.
+  Value mask(Value like, Value c) { return sext(widthOf(like), c); }
+  Value halve(Value v) { return trunc(widthOf(v) / 2, v); }
+  Value ssatl(Value like, Value v) { return ssat(widthOf(like), v); }
+  Value usatl(Value like, Value v) { return usat(widthOf(like), v); }
+  /// Unsigned saturating narrow to half the width.
+  Value uqhalve(Value v) {
+    unsigned h = widthOf(v) / 2;
+    Value max = zext(widthOf(v), cst(-1, h));
+    return trunc(h, select(ugt(v, max), max, v));
+  }
+  /// FP compare of bit patterns with an arith predicate name (oeq, oge, ogt,
+  /// ole, olt, une, uno, ...).
+  Value fcmp(llvm::StringRef pred, Value a, Value b2);
+  /// Lane `imm i2` of register operand i, `lw` bits wide.
+  Value lane(unsigned i, unsigned lw, unsigned i2);
+  /// Modified immediates: each bit of imm i is a byte of 0xff (64 bits);
+  /// imm i << imm i+1 at `w` bits; imm i << s | ones(s) with the MSL amount
+  /// s in imm i+1 (at `w` bits).
+  Value bytemask(unsigned i);
+  Value shimm(unsigned i, unsigned w);
+  Value mslimm(unsigned i, unsigned w);
+  /// Structure loads/stores of `n` registers with `ew`-bit elements: `v`
+  /// holds memory (lowest address in the low bits); deint gives the
+  /// registers concatenated (the first lowest), inter the inverse.
+  Value deint(unsigned n, unsigned ew, Value v);
+  Value inter(unsigned n, unsigned ew, Value v);
+  /// Post-increment of a structure load/store: register operand i, or
+  /// `bytes` if that is xzr (the immediate form).
+  Value postoff(unsigned i, unsigned bytes);
+  /// ushl/sshl: each lane of `a` shifted by the signed low byte of the same
+  /// lane of `cnt` (negative: right, arithmetic for signed).
+  Value vshl(unsigned lw, Value a, Value cnt, unsigned isSigned);
+  /// tbl/tbx: bytes of `idx` select bytes of `table` (registers
+  /// concatenated); out-of-range indices give 0 (tbl) or keep `old` (tbx,
+  /// when `old` is given).
+  Value tbl(Value table, Value idx, Value old);
+  Value tbx(Value table, Value idx, Value old) { return tbl(table, idx, old); }
+  Value tbl0(Value table, Value idx) { return tbl(table, idx, Value()); }
+  /// Pairwise: lane i of the result combines lanes 2i, 2i+1 of `a` then of
+  /// `b` (kinds add, umax, umin, smax, smin, fadd, fmax, fmin, fmaxnm,
+  /// fminnm); reductions over all lanes (pairwise tree for FP).
+  Value pairwise(llvm::StringRef kind, unsigned lw, Value a, Value b2);
+  Value reduce(llvm::StringRef kind, unsigned lw, Value a);
+  /// zip1/zip2/uzp1/uzp2/trn1/trn2 of the `lw`-bit lanes of a and b.
+  Value perm(llvm::StringRef kind, unsigned lw, Value a, Value b2);
+  /// ext: bytes imm i+2 .. of (op i+1 : op i).
+  Value ext(unsigned i);
+  /// The `lw`-bit lanes reversed within each `cont`-bit container.
+  Value revin(unsigned cont, unsigned lw, Value a);
+
   //===--- Control -----------------------------------------------------===//
   Value nextPc();
   void jump(Value target);
@@ -182,6 +235,10 @@ public:
   /// svc: the Linux/Android system call ABI (immediate i must be 0):
   /// x0 = syscall(x8; x0-x5), memory may change, other registers kept.
   void svc(unsigned i);
+  /// sys (dc/ic): dc zva zeroes its 64-byte block; user-level cache
+  /// maintenance is a no-op; anything else is refused. Operands i..i+3 are
+  /// op1, CRn, CRm, op2, i+4 the register.
+  void sys(unsigned i);
 
 private:
   const llvm::MCOperand &mcop(unsigned i);

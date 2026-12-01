@@ -1,7 +1,7 @@
 # AArch64 support: plan and handoff
 
 Status (session 8, 2026-12-01): decisions settled, A0 done for the pieces
-A1-A3 need, A1, A2 and A4 done, A3 mostly done, see "Progress" below. Branch
+A1-A3 need, A1, A2, A4 and A5 done, A3 mostly done, see "Progress" below. Branch
 `aarch64` (from `main`, which now includes the DEX work).
 Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
 design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
@@ -147,7 +147,48 @@ A4 (done except DC ZVA/SYS and FPSR):
   (was 2027 of 2384); what is left is NEON (movi, orr, dup, ins, umov,
   add, addp, ld1/ld2/st2, cmeq, xtn...) and `sys` (dc zva).
 
-Next: A5 (NEON), A6 (jump tables: Resolve.cpp is still x86-only), DC ZVA.
+A4 leftovers (done): `sys` (dc zva zeroes its 64-byte block; user-level
+cache maintenance is a no-op; anything else is refused), CASP (register
+pairs `X0_X1`/`W30_WZR` as one double-width value, the first register low),
+LDXP/LDAXP/STXP/STLXP.
+
+A5 (done, `lib/Target/AArch64/AArch64NEON.td`): arrangements as records
+(`Arr`: MC suffix, lane width, count), families as loops over the
+arrangements they exist in (`kraftwerk-lift --list-mc-opcodes` lists every
+MC name; `--list-semantics` warns about unknown ones, a lit test checks).
+Integer lanes (add/sub/mul/min/max/abd/halving/saturating, compares with
+registers and zero, bitwise, bsl/bit/bif, register shifts with signed
+counts, shifts by immediates incl. accumulating, widening shll/ushll/sshll,
+narrowing xtn/shrn/saturating, long and wide arithmetic, mla/mls, by-element
+mul/mla), moves and immediates (movi/mvni/msl, orr/bic immediate, fmov
+vector, dup, ins, umov/smov), permutations (zip/uzp/trn, ext, rev16/32/64,
+tbl/tbx with 1-4 registers), reductions and pairwise ops (addv, u/s
+max/min, u/s addlv, addp, faddp/fmaxp/..., uaddlp/uadalp), FP vectors
+(arithmetic, fused and by element, compares incl. with zero and absolute,
+rounding, conversions incl. fixed point, fcvtl/fcvtn, reductions), scalar
+forms in SIMD registers, structure loads/stores (ld1-ld4/st1-st4, ld1r,
+single lanes, post-index). Helpers in SemBuilder: modified immediates,
+lanes by index, (de)interleaving, tables, pairwise/reduce/permute, register
+tuples (`Q0_Q1`, wrapping at 31) as one wide value.
+- Found on the way: the shared `SemCore::usat` was wrong for 64-bit targets
+  (the maximum went through int64; x86 only uses it below 64 bits, its
+  output is unchanged); fmin/fmax now return quieted NaNs as Arm does (an
+  unquieted sNaN made fmaxnmv reductions wrong, checked with qemu-aarch64).
+- Forms: 3276 encodings of 1663 opcodes, 0 failures (NaN results compare
+  lane-wise as NaN; store-exclusive pairs are left out like stxr). Function
+  test `test/Lift/aarch64-neon.test` (16 functions: -O3 loops and
+  intrinsics; `%clang-neon` builds freestanding); -mach-vectorize plus LLVM
+  -O2 give vector code again (`llvm.umax.v8i8`).
+- Survey of 49 arm64 libraries on this machine (APK libs, glibc-based libs
+  from the Steam runtime, NDK and Gecko libs): 79,179 of 79,714 functions
+  without gaps (99.3%; 89.4% before A5). Left: rounding shifts (srshl,
+  rshrn, ...), sqdmulh, smlal by element, GCS instructions, MTE stg.
+- Open: the Pseudo C printer shows vector intrinsics as UNSUPPORTED(...)
+  (also for x86 SSE code); some lane code stays scalar after
+  -mach-vectorize (saxpy's fma); half-precision vectors.
+
+Next: A6 (jump tables and deobfuscation: Resolve.cpp is still x86-only),
+A7 (APK native libraries from the DEX view, JNI entry points).
 
 ## Goal
 

@@ -93,25 +93,28 @@ std::string hex16(const uint8_t *p) {
   return s;
 }
 
-/// Both values are NaN at the same float width in their low bits and the
-/// bits above agree: NaN payloads are not modelled (the host's rules apply
-/// where Arm's differ).
+/// Equal lane by lane at one float width (16, 32 or 64 bits), or NaN on
+/// both sides: NaN payloads are not modelled (the host's rules apply where
+/// Arm's differ).
 bool sameUpToNaN(const uint8_t *a, const uint8_t *b) {
-  auto bits = [](const uint8_t *p, unsigned bytes) {
-    uint64_t v = 0;
-    std::memcpy(&v, p, bytes);
-    return v;
-  };
+  // Lane by lane at each FP width: equal, or NaN on both sides.
   for (unsigned w : {2u, 4u, 8u}) {
-    if (std::memcmp(a + w, b + w, 16 - w))
-      continue;
-    uint64_t x = bits(a, w), y = bits(b, w);
     unsigned ew = w == 2 ? 5 : w == 4 ? 8 : 11, fw = 8 * w - ew - 1;
     auto isNaN = [&](uint64_t v) {
       uint64_t e = (v >> fw) & ((1ull << ew) - 1);
       return e == (1ull << ew) - 1 && (v & ((1ull << fw) - 1));
     };
-    if (isNaN(x) && isNaN(y))
+    bool ok = true, anyNaN = false;
+    for (unsigned off = 0; off < 16 && ok; off += w) {
+      uint64_t x = 0, y = 0;
+      std::memcpy(&x, a + off, w);
+      std::memcpy(&y, b + off, w);
+      if (x == y)
+        continue;
+      ok = isNaN(x) && isNaN(y);
+      anyNaN = true;
+    }
+    if (ok && anyNaN)
       return true;
   }
   return false;
@@ -384,11 +387,14 @@ public:
       if (k == "d" || k == "s") {
         if (vi >= 8)
           continue;
-        static const double fedges[] = {0.0, -0.0, 0.5, -2.5, INFINITY, NAN,
-                                        2147483648.0, 1e20, -1e-40};
+        // NaN only with `nan` (NaN results stored to memory are compared
+        // exactly, and their payloads are not modelled).
+        static const double fedges[] = {0.0, -0.0, 0.5, -2.5, INFINITY,
+                                        2147483648.0, 1e20, -1e-40, NAN};
+        size_t nEdges = std::size(fedges) - (nanTolerant ? 0 : 1);
         double d = rng() % 5 ? (double(int64_t(rng() % 2000000)) - 1e6) /
                                    1000.0
-                             : fedges[rng() % std::size(fedges)];
+                             : fedges[rng() % nEdges];
         std::memset(in.v[vi], 0, 16);
         if (k == "d") {
           std::memcpy(in.v[vi], &d, 8);
@@ -786,7 +792,9 @@ int kraftwerk::runA64Forms(mlir::MLIRContext &ctx, const A64Options &o) {
     // hardware (no exclusive monitor); the semantics model the compiled
     // ldxr/stxr loop, where it succeeds. Tested in function mode instead.
     if (StringRef(name).starts_with("STXR") ||
-        StringRef(name).starts_with("STLXR"))
+        StringRef(name).starts_with("STLXR") ||
+        StringRef(name).starts_with("STXP") ||
+        StringRef(name).starts_with("STLXP"))
       return;
     // Unicorn (QEMU 5) computes narrow (w/h/b) LDSMAX/LDSMIN wrongly;
     // qemu-aarch64 agrees with the semantics (test/Lift/aarch64-qemu.test).

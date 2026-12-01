@@ -64,6 +64,44 @@ static RegRef classify(StringRef name) {
   }
   unsigned n;
   char c = name.empty() ? 0 : name.front();
+  // Vector register tuples (ld1-ld4, st1-st4, tbl): "Q0_Q1", "D30_D31_D0".
+  if ((c == 'Q' || c == 'D') && name.contains('_')) {
+    llvm::SmallVector<StringRef, 4> parts;
+    name.split(parts, '_');
+    unsigned first = 0, prev = 0;
+    for (unsigned k = 0; k < parts.size(); ++k) {
+      RegRef p = classify(parts[k]);
+      if (p.kind != RegRef::V || p.width != (c == 'Q' ? 128u : 64u))
+        return r;
+      if (k == 0)
+        first = p.idx;
+      else if (p.idx != (prev + 1) % 32)
+        return r;
+      prev = p.idx;
+    }
+    r.kind = RegRef::VTuple;
+    r.idx = first;
+    r.count = unsigned(parts.size());
+    r.width = r.count * (c == 'Q' ? 128 : 64);
+    return r;
+  }
+  // Consecutive pairs for casp: "X0_X1", "X28_FP", "FP_LR", "W30_WZR".
+  if (name.contains('_')) {
+    auto [a, b2] = name.split('_');
+    RegRef lo = classify(a), hi = classify(b2);
+    bool x = lo.kind == RegRef::X && (hi.kind == RegRef::X || hi.kind == RegRef::ZR) &&
+             hi.width == 64;
+    bool w = lo.kind == RegRef::W && (hi.kind == RegRef::W || hi.kind == RegRef::ZR) &&
+             hi.width == 32;
+    bool zr = hi.kind == RegRef::ZR;
+    if ((x || w) && ((zr && lo.idx == 30) || (!zr && hi.idx == lo.idx + 1))) {
+      r.kind = x ? RegRef::XPair : RegRef::WPair;
+      r.idx = lo.idx;
+      r.width = x ? 128 : 64;
+      r.zrHigh = zr;
+    }
+    return r;
+  }
   if ((c == 'X' || c == 'W') && num(name.drop_front(), n) && n <= 30) {
     r.kind = c == 'X' ? RegRef::X : RegRef::W;
     r.idx = n;

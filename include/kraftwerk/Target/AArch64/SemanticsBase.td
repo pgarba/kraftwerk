@@ -83,3 +83,27 @@ def itofpfixed : SemOp<"itofpFixed">;  // (itofpfixed FW, SIGNED, V, N)
 def fpimm    : SemOp<"fpimm">;     // (fpimm N, W): fmov #imm
 def fcmpnzcv : StmtOp<"fcmpNZCV">; // (fcmpnzcv A, B)
 def fccmp    : StmtOp<"fccmp">;    // (fccmp COND, A, B, N)
+def sys     : StmtOp<"sys">;      // (sys N): dc/ic, operands N..N+4
+
+// Advanced SIMD helpers (see SemBuilder.h).
+def lane     : SemOp<"lane">;      // (lane N, LW, M): lane imm M of op N
+def bytemask : SemOp<"bytemask">;  // (bytemask N): movi byte mask, i64
+def shimm    : SemOp<"shimm">;     // (shimm N, W): imm N << imm N+1
+def mslimm   : SemOp<"mslimm">;    // (mslimm N, W): msl form
+def deint    : SemOp<"deint">;     // (deint N, EW, V): ldN
+def inter    : SemOp<"inter">;     // (inter N, EW, V): stN
+def postoff  : SemOp<"postoff">;   // (postoff N, BYTES)
+def vshl     : SemOp<"vshl">;      // (vshl LW, A, CNT, SIGNED)
+def tbl0     : SemOp<"tbl0">;      // (tbl0 TABLE, IDX)
+def tbx      : SemOp<"tbx">;       // (tbx TABLE, IDX, OLD)
+def pairwise : SemOp<"pairwise">;  // (pairwise "KIND", LW, A, B)
+def reduce   : SemOp<"reduce">;    // (reduce "KIND", LW, A)
+def perm     : SemOp<"perm">;      // (perm "KIND", LW, A, B)
+def ext      : SemOp<"ext">;       // (ext N): Vd, Vn, Vm, imm
+def revin    : SemOp<"revin">;     // (revin CONT, LW, V)
+def mask     : SemOp<"mask">;      // (mask LIKE, C): i1 C sign-extended to LIKE's width
+def halve    : SemOp<"halve">;     // (halve V): low half of V
+def ssatl    : SemOp<"ssatl">;     // (ssatl LIKE, V): signed saturate to LIKE's width
+def usatl    : SemOp<"usatl">;     // (usatl LIKE, V): unsigned saturate
+def uqhalve  : SemOp<"uqhalve">;   // (uqhalve V): unsigned saturating narrow
+def fcmp     : SemOp<"fcmp">;      // (fcmp "PRED", A, B): i1 (oeq, oge, ...)

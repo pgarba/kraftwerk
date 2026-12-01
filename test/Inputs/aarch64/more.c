@@ -172,3 +172,13 @@ int cas_hit(uint64_t *p, uint64_t desired) {
 uint16_t umin16(uint16_t *p, uint16_t v) {
   return __atomic_fetch_min(p, v, __ATOMIC_RELAXED);
 }
+
+// 128-bit compare-and-swap that succeeds (casp with LSE) and dc zva.
+int cas128_hit(unsigned __int128 *p, uint64_t lo) {
+  p = (unsigned __int128 *)((unsigned long)p & ~15ul);
+  unsigned __int128 e = *p;
+  unsigned __int128 d = ((unsigned __int128)~lo << 64) | lo;
+  return __atomic_compare_exchange_n(p, &e, d, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE);
+}
+void zero_block(char *p) { __asm__ volatile("dc zva, %0" ::"r"(p) : "memory"); }

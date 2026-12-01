@@ -1,0 +1,29 @@
+# AArch64 Advanced SIMD: auto-vectorized loops (-O3) and arm_neon.h
+# intrinsics (permutes, lanes, tables, structure loads/stores, compares,
+# FP vectors) against Unicorn ARM64, raw and under AAPCS64.
+# REQUIRES: aarch64-cross
+# RUN: %clang-neon %S/../Inputs/aarch64/neon.c -o %t
+# RUN: kraftwerk-lift --survey %t | FileCheck %s --check-prefix=SURVEY
+# SURVEY: functions: 16 (0 found through calls), lifted without gaps: 16
+# RUN: kraftwerk-difftest %t --trials=100 \
+# RUN:   --func=sum_i32:ptr,small --func=saxpy:ptr,ptr,s,small --func=dot_i16:ptr,ptr,small \
+# RUN:   --func=max_u8:ptr,small --func=count_eq:ptr,small,small --func=widen_u8:ptr,ptr,small \
+# RUN:   --func=narrow_sat:ptr,ptr,small --func=sum_f64:ptr,small,nan --func=perms:ptr \
+# RUN:   --func=table:ptr,ptr --func=deinterleave:ptr,ptr,small,nan --func=interleave:ptr,ptr,ptr \
+# RUN:   --func=lanes:any --func=shifts --func=movis \
+# RUN:   --func=fpvec:nan \
+# RUN:   | FileCheck %s
+# RUN: kraftwerk-difftest %t --trials=100 --abi=aapcs64 \
+# RUN:   --func=sum_i32:ptr,small --func=saxpy:ptr,ptr,s,small --func=dot_i16:ptr,ptr,small \
+# RUN:   --func=max_u8:ptr,small --func=count_eq:ptr,small,small --func=widen_u8:ptr,ptr,small \
+# RUN:   --func=narrow_sat:ptr,ptr,small --func=sum_f64:ptr,small,nan --func=perms:ptr \
+# RUN:   --func=table:ptr,ptr --func=deinterleave:ptr,ptr,small,nan --func=interleave:ptr,ptr,ptr \
+# RUN:   --func=lanes:any --func=shifts --func=movis \
+# RUN:   --func=fpvec:nan \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-16: PASS
+
+# Lane code becomes LLVM vector code again (-mach-vectorize, LLVM -O2).
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"max_u8","view":"llvm_o2"}' | FileCheck %s --check-prefix=VEC
+# VEC: @llvm.umax.v8i8

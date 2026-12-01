@@ -33,9 +33,17 @@ struct RegRef {
     SP,   // sp (64) / wsp (32)
     ZR,   // xzr (64) / wzr (32)
     V,    // b/h/s/d/q (idx): low `width` bits of v
+    XPair, // xN_xN+1 (casp): 128 bits, xN in the low half
+    WPair, // wN_wN+1: 64 bits, wN in the low half
+    VTuple, // dN_.. / qN_.. (2-4 consecutive, wrapping at 31): count *
+            // width bits, the first register lowest
     Unsupported
   } kind = Unsupported;
   unsigned idx = 0, width = 0;
+  /// Pairs: the second register is xzr/wzr (reads 0, writes dropped).
+  bool zrHigh = false;
+  /// VTuple: the number of registers (`width` is the whole tuple).
+  unsigned count = 1;
 };
 
 class Decoder {

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 include "kraftwerk/Target/AArch64/SemanticsBase.td"
+include "AArch64NEON.td"
 
 //===--- Add / subtract --------------------------------------------------===//
 
@@ -439,3 +440,36 @@ def : Sem<["FMOVDXHighr"], [(set (op 0), (slice (op 1), 64, 64))]>;
 def : Sem<["FMOVXDHighr"], [(set (op 0), (concat (op 1), (slice (op 0), 0, 64)))]>;
 def : Sem<["FMOVWHr", "FMOVXHr"], [(set (op 0), (trunc 16, (op 1)))]>;
 def : Sem<["FMOVHWr", "FMOVHXr"], [(set (op 0), (zextto 0, (op 1)))]>;
+
+// dc zva and user-level cache maintenance.
+def : Sem<["SYSxt"], [(sys 0)]>;
+
+// Compare and swap of a register pair: Rs pair (old value out), Rs pair
+// (expected), Rt pair (new), Rn; the first register is the low half, at the
+// lower address.
+multiclass CASPWidth<string w, int nb> {
+  foreach o = ["", "A", "L", "AL"] in
+    def : Sem<["CASP"#o#w], [(bind $old, (load nb, (op 3))),
+                             (bind $hit, (eq $old, (op 1))),
+                             (store (op 3), (select $hit, (op 2), $old)),
+                             (set (op 0), $old)]>;
+}
+defm : CASPWidth<"X", 128>;
+defm : CASPWidth<"W", 64>;
+
+// Exclusive pairs (ldxp/stxp loops): single-threaded like ldxr/stxr.
+multiclass ExclusivePair<string w, int nb> {
+  def : Sem<["LDXP"#w, "LDAXP"#w], [(bind $v, (load !mul(nb, 2), (op 2))),
+                                    (set (op 0), (zextto 0, (slice $v, 0, nb))),
+                                    (set (op 1), (zextto 1, (slice $v, nb, nb)))]>;
+  def : Sem<["STXP"#w, "STLXP"#w], [(store (op 3), (concat (op 2), (op 1))),
+                                    (set (op 0), (cst 0, 32))]>;
+}
+defm : ExclusivePair<"X", 64>;
+defm : ExclusivePair<"W", 32>;
+
+// More hints with absent PAC keys / features: identity. chkfeat x16 leaves
+// x16 unchanged when no checked feature (GCS) is enabled.
+def : Sem<["PACM", "AUTIA1716", "AUTIB1716", "PACIA1716", "PACIB1716",
+           "CHKFEAT"], []>;
+def : Sem<["XPACI", "XPACD"], [(set (op 0), (op 1))]>;

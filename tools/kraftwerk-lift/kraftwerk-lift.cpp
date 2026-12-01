@@ -8,6 +8,7 @@
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Support/BinaryImage.h"
+#include "kraftwerk/Target/AArch64/Decoder.h"
 #include "kraftwerk/Target/AArch64/Lifter.h"
 #include "kraftwerk/Target/AArch64/SemBuilder.h"
 #include "kraftwerk/Target/X86/Lifter.h"
@@ -60,6 +61,10 @@ static cl::opt<std::string> archName(
     "arch", cl::desc("architecture of --hex code and --list-semantics: "
                      "x86-64 (default) or aarch64"),
     cl::init("x86-64"));
+static cl::opt<bool> listMCOpcodes(
+    "list-mc-opcodes",
+    cl::desc("with --arch=aarch64: print every LLVM MC opcode name (for "
+             "writing semantics)"));
 static cl::opt<uint64_t> hexBase("base", cl::init(0x1000),
                                  cl::desc("load address for --hex"));
 static cl::opt<bool> optimize("O", cl::desc("canonicalize + CSE"));
@@ -453,6 +458,12 @@ int main(int argc, char **argv) {
   if (!arch) {
     errs() << "unknown --arch '" << archName << "'\n";
     return 1;
+  }
+  if (listMCOpcodes) {
+    kraftwerk::a64::Decoder &dec = kraftwerk::a64::Decoder::get();
+    for (unsigned o = 0; o < dec.numOpcodes(); ++o)
+      outs() << dec.opcodeName(o) << "\n";
+    return 0;
   }
   if (listSemantics && *arch == kraftwerk::common::Arch::AArch64) {
     for (const char *const *m = kraftwerk::a64::kSupportedOpcodes; *m; ++m)

@@ -83,6 +83,18 @@ Value SemBuilder::readReg(const RegRef &r) {
     return cst(0, r.width);
   case RegRef::V:
     return slice(state.v[r.idx], 0, r.width);
+  case RegRef::VTuple: {
+    unsigned w = r.width / r.count;
+    SmallVector<Value> parts;
+    for (unsigned k = 0; k < r.count; ++k)
+      parts.push_back(slice(state.v[(r.idx + k) % 32], 0, w));
+    return concatParts(parts);
+  }
+  case RegRef::XPair:
+    return concat(r.zrHigh ? cst(0, 64) : state.x[r.idx + 1], state.x[r.idx]);
+  case RegRef::WPair:
+    return concat(r.zrHigh ? cst(0, 32) : slice(state.x[r.idx + 1], 0, 32),
+                  slice(state.x[r.idx], 0, 32));
   case RegRef::Unsupported:
     break;
   }
@@ -129,6 +141,20 @@ void SemBuilder::setOp(unsigned i, Value v) {
   case RegRef::V:
     next.v[r.idx] = zext(128, v);
     return;
+  case RegRef::VTuple: {
+    unsigned w = r.width / r.count;
+    for (unsigned k = 0; k < r.count; ++k)
+      next.v[(r.idx + k) % 32] = zext(128, slice(v, k * w, w));
+    return;
+  }
+  case RegRef::XPair:
+  case RegRef::WPair: {
+    unsigned h = r.width / 2;
+    next.x[r.idx] = zext(64, slice(v, 0, h));
+    if (!r.zrHigh)
+      next.x[r.idx + 1] = zext(64, slice(v, h, h));
+    return;
+  }
   case RegRef::Unsupported:
     return;
   }
@@ -555,15 +581,30 @@ bool isFloatWidth(unsigned w) { return w == 16 || w == 32 || w == 64; }
   Value x = arith::BitcastOp::create(b, loc, ft, a);                           \
   Value y = arith::BitcastOp::create(b, loc, ft, b2);
 
+/// Arm returns NaNs quieted (a signalling NaN operand comes back with the
+/// quiet bit set); the host's minimum/maximum may pass it through as is,
+/// which matters when the result feeds fminnm/fmaxnm (reductions).
+static Value quietNaN(SemBuilder &sb, OpBuilder &b, Location loc, Value bits,
+                      Value f) {
+  unsigned w = cast<IntegerType>(bits.getType()).getWidth();
+  unsigned frac = w == 64 ? 52 : w == 32 ? 23 : 10;
+  Value nan = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, f, f);
+  Value quieted =
+      sb.or_(bits, sb.cst(llvm::APInt::getOneBitSet(w, frac - 1)));
+  return sb.select(nan, quieted, bits);
+}
+
 Value SemBuilder::fminA(Value a, Value b2) {
   KW_FLOAT_OPERANDS(a, b2)
-  return arith::BitcastOp::create(b, loc, a.getType(),
-                                  arith::MinimumFOp::create(b, loc, x, y));
+  Value r = arith::MinimumFOp::create(b, loc, x, y);
+  return quietNaN(*this, b, loc, arith::BitcastOp::create(b, loc, a.getType(), r),
+                  r);
 }
 Value SemBuilder::fmaxA(Value a, Value b2) {
   KW_FLOAT_OPERANDS(a, b2)
-  return arith::BitcastOp::create(b, loc, a.getType(),
-                                  arith::MaximumFOp::create(b, loc, x, y));
+  Value r = arith::MaximumFOp::create(b, loc, x, y);
+  return quietNaN(*this, b, loc, arith::BitcastOp::create(b, loc, a.getType(), r),
+                  r);
 }
 
 /// A quiet NaN: exponent all ones and the top fraction bit set.
@@ -721,4 +762,221 @@ Value SemBuilder::fpimm(unsigned i, unsigned w) {
   uint64_t frac = (imm8 & 15) << (f - 4);
   uint64_t bits = (sign << (w - 1)) | (exp << f) | frac;
   return cst(llvm::APInt(w, bits));
+}
+
+void SemBuilder::sys(unsigned i) {
+  unsigned op1 = unsigned(rawImm(i)), crn = unsigned(rawImm(i + 1)),
+           crm = unsigned(rawImm(i + 2)), op2 = unsigned(rawImm(i + 3));
+  if (op1 == 3 && crn == 7 && crm == 4 && op2 == 1) {
+    // dc zva: zero the 64-byte block (dczid_el0 = 4) containing Xt.
+    Value base = and_(op(i + 4), cst(~int64_t(63), 64));
+    for (unsigned k = 0; k < 8; ++k)
+      store(add(base, cst(8 * k, 64)), cst(0, 64));
+    return;
+  }
+  // Cache maintenance to the point of coherency/unification and persistence
+  // (dc cvac/cvau/civac/cvap/cvadp, ic ivau): no effect on the data.
+  if (op1 == 3 && crn == 7 &&
+      ((crm == 10 || crm == 11 || crm == 12 || crm == 13 || crm == 14) &&
+           op2 == 1 ||
+       (crm == 5 && op2 == 1)))
+    return;
+  fail("system instruction not modelled");
+}
+
+//===----------------------------------------------------------------------===//
+// Advanced SIMD
+//===----------------------------------------------------------------------===//
+
+Value SemBuilder::lane(unsigned i, unsigned lw, unsigned i2) {
+  Value v = op(i);
+  unsigned idx = unsigned(rawImm(i2));
+  if (lw * (idx + 1) > widthOf(v)) {
+    fail("lane index out of range");
+    return cst(0, lw);
+  }
+  return slice(v, lw * idx, lw);
+}
+
+Value SemBuilder::bytemask(unsigned i) {
+  uint64_t imm = uint64_t(rawImm(i)), r = 0;
+  for (unsigned k = 0; k < 8; ++k)
+    if ((imm >> k) & 1)
+      r |= 0xffull << (8 * k);
+  return cst(int64_t(r), 64);
+}
+
+Value SemBuilder::shimm(unsigned i, unsigned w) {
+  uint64_t v = uint64_t(rawImm(i) & 0xff) << (rawImm(i + 1) & 0x3f);
+  return cst(llvm::APInt(w, v, false, /*implicitTrunc=*/true));
+}
+
+Value SemBuilder::mslimm(unsigned i, unsigned w) {
+  unsigned sh = unsigned(rawImm(i + 1)) & 0x3f;
+  uint64_t v = (uint64_t(rawImm(i) & 0xff) << sh) | ((1ull << sh) - 1);
+  return cst(llvm::APInt(w, v, false, /*implicitTrunc=*/true));
+}
+
+Value SemBuilder::deint(unsigned n, unsigned ew, Value v) {
+  unsigned total = widthOf(v), perReg = total / n, count = perReg / ew;
+  SmallVector<Value> parts;
+  for (unsigned r = 0; r < n; ++r)
+    for (unsigned j = 0; j < count; ++j)
+      parts.push_back(slice(v, (j * n + r) * ew, ew));
+  return concatParts(parts);
+}
+
+Value SemBuilder::inter(unsigned n, unsigned ew, Value v) {
+  unsigned total = widthOf(v), perReg = total / n, count = perReg / ew;
+  SmallVector<Value> parts;
+  for (unsigned j = 0; j < count; ++j)
+    for (unsigned r = 0; r < n; ++r)
+      parts.push_back(slice(v, r * perReg + j * ew, ew));
+  return concatParts(parts);
+}
+
+Value SemBuilder::postoff(unsigned i, unsigned bytes) {
+  const llvm::MCOperand &o = mcop(i);
+  if (o.isReg() && dec.reg(o.getReg()).kind == RegRef::ZR)
+    return cst(bytes, 64);
+  return op(i);
+}
+
+Value SemBuilder::vshl(unsigned lw, Value a, Value cnt, unsigned isSigned) {
+  return lanes(lw, a, cnt, [&](Value x, Value c) -> Value {
+    Value n = sext(lw, trunc(8, c)); // the signed shift amount
+    Value isNeg = slt(n, cst(0, lw));
+    Value left = shl(x, n); // >= lw gives 0
+    Value amt = select(isNeg, neg(n), cst(0, lw));
+    Value right = isSigned ? ashr(x, amt) : lshr(x, amt);
+    return select(isNeg, right, left);
+  });
+}
+
+Value SemBuilder::tbl(Value table, Value idx, Value old) {
+  unsigned tw = widthOf(table), n = widthOf(idx) / 8;
+  Type wide = b.getIntegerType(tw);
+  SmallVector<Value> parts;
+  for (unsigned k = 0; k < n; ++k) {
+    Value ix = slice(idx, 8 * k, 8);
+    Value inRange = ult(zext(16, ix), cst(tw / 8, 16));
+    Value sh = arith::ShLIOp::create(
+        b, loc, arith::ExtUIOp::create(b, loc, wide, ix), cst(3, tw));
+    // Out-of-range shift amounts are poison for LLVM: clamp them.
+    sh = select(inRange, sh, cst(0, tw));
+    Value byte = trunc(8, arith::ShRUIOp::create(b, loc, table, sh));
+    Value other = old ? slice(old, 8 * k, 8) : cst(0, 8);
+    parts.push_back(select(inRange, byte, other));
+  }
+  return concatParts(parts);
+}
+
+static Value combine(SemBuilder &sb, llvm::StringRef kind, Value x, Value y,
+                     std::string &err) {
+  if (kind == "add") return sb.add(x, y);
+  if (kind == "umax") return sb.umax(x, y);
+  if (kind == "umin") return sb.umin(x, y);
+  if (kind == "smax") return sb.smax(x, y);
+  if (kind == "smin") return sb.smin(x, y);
+  if (kind == "fadd") return sb.fadd(x, y);
+  if (kind == "fmax") return sb.fmaxA(x, y);
+  if (kind == "fmin") return sb.fminA(x, y);
+  if (kind == "fmaxnm") return sb.fmaxnm(x, y);
+  if (kind == "fminnm") return sb.fminnm(x, y);
+  err = ("unknown combining operation " + kind).str();
+  return x;
+}
+
+Value SemBuilder::pairwise(llvm::StringRef kind, unsigned lw, Value a,
+                           Value b2) {
+  SmallVector<Value> parts;
+  std::string e;
+  for (Value src : {a, b2})
+    for (unsigned off = 0; off + 2 * lw <= widthOf(src); off += 2 * lw)
+      parts.push_back(combine(*this, kind, slice(src, off, lw),
+                              slice(src, off + lw, lw), e));
+  if (!e.empty())
+    fail(e);
+  return concatParts(parts);
+}
+
+Value SemBuilder::reduce(llvm::StringRef kind, unsigned lw, Value a) {
+  std::string e;
+  SmallVector<Value> vals;
+  for (unsigned off = 0; off < widthOf(a); off += lw)
+    vals.push_back(slice(a, off, lw));
+  // A pairwise tree (Arm's order for the FP reductions; the same result
+  // for the integer ones).
+  while (vals.size() > 1) {
+    SmallVector<Value> nextVals;
+    for (size_t k = 0; k + 1 < vals.size(); k += 2)
+      nextVals.push_back(combine(*this, kind, vals[k], vals[k + 1], e));
+    vals = std::move(nextVals);
+  }
+  if (!e.empty())
+    fail(e);
+  return vals.front();
+}
+
+Value SemBuilder::perm(llvm::StringRef kind, unsigned lw, Value a, Value b2) {
+  unsigned n = widthOf(a) / lw;
+  auto L = [&](Value v, unsigned k) { return slice(v, k * lw, lw); };
+  SmallVector<Value> parts;
+  for (unsigned k = 0; k < n; ++k) {
+    unsigned half = k / 2;
+    if (kind == "zip1")
+      parts.push_back(L(k % 2 ? b2 : a, half));
+    else if (kind == "zip2")
+      parts.push_back(L(k % 2 ? b2 : a, n / 2 + half));
+    else if (kind == "uzp1")
+      parts.push_back(k < n / 2 ? L(a, 2 * k) : L(b2, 2 * (k - n / 2)));
+    else if (kind == "uzp2")
+      parts.push_back(k < n / 2 ? L(a, 2 * k + 1) : L(b2, 2 * (k - n / 2) + 1));
+    else if (kind == "trn1")
+      parts.push_back(k % 2 ? L(b2, k - 1) : L(a, k));
+    else if (kind == "trn2")
+      parts.push_back(k % 2 ? L(b2, k) : L(a, k + 1));
+    else {
+      fail("unknown permutation");
+      return a;
+    }
+  }
+  return concatParts(parts);
+}
+
+Value SemBuilder::ext(unsigned i) {
+  Value lo = op(i), hi = op(i + 1);
+  unsigned w = widthOf(lo), pos = unsigned(rawImm(i + 2));
+  if (pos * 8 >= w) {
+    fail("ext index out of range");
+    return lo;
+  }
+  if (pos == 0)
+    return lo;
+  return slice(concat(hi, lo), pos * 8, w);
+}
+
+Value SemBuilder::revin(unsigned cont, unsigned lw, Value a) {
+  SmallVector<Value> parts;
+  for (unsigned c = 0; c < widthOf(a); c += cont)
+    for (unsigned k = cont / lw; k-- > 0;)
+      parts.push_back(slice(a, c + k * lw, lw));
+  return concatParts(parts);
+}
+
+Value SemBuilder::fcmp(llvm::StringRef pred, Value a, Value b2) {
+  unsigned w = widthOf(a);
+  if (!isFloatWidth(w) || widthOf(b2) != w) {
+    fail("float operands must be 16, 32 or 64 bits");
+    return cst(0, 1);
+  }
+  auto p = arith::symbolizeCmpFPredicate(pred);
+  if (!p) {
+    fail(llvm::Twine("unknown FP predicate ") + pred);
+    return cst(0, 1);
+  }
+  Type ft = common::floatTypeOf(b.getContext(), w);
+  Value x = arith::BitcastOp::create(b, loc, ft, a);
+  Value y = arith::BitcastOp::create(b, loc, ft, b2);
+  return arith::CmpFOp::create(b, loc, *p, x, y);
 }

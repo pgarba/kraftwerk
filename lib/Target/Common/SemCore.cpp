@@ -358,7 +358,7 @@ Value SemCore::ssat(unsigned w, Value a) {
 }
 Value SemCore::usat(unsigned w, Value a) {
   unsigned aw = widthOf(a);
-  Value hi = cst(int64_t(APInt::getMaxValue(w).getZExtValue()), aw);
+  Value hi = cst(APInt::getMaxValue(w).zext(aw)); // also for w = 64
   return trunc(w, smin(smax(a, cst(0, aw)), hi));
 }
 
