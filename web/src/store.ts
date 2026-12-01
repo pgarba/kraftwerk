@@ -6,7 +6,7 @@ import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
 } from './api';
-import { loadDexSession } from './components/DexPanes';
+import { loadDexSession, refreshDexAnnotations } from './components/DexPanes';
 
 export type ThemeName =
   | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'ida';
@@ -404,8 +404,6 @@ export function argText(s: Summary | undefined): string {
 }
 
 let namingTimer: number | undefined;
-/** Set by the DEX panes: reloads class/method names (DEX naming job). */
-export const namingHooks: { dex?: () => Promise<void> } = {};
 let lastRenamed = -1;
 
 /** Polls the agent's naming job; refreshes names as they arrive. */
@@ -416,7 +414,7 @@ export function pollNaming() {
     if ((n.renamed ?? 0) !== lastRenamed) {
       lastRenamed = n.renamed ?? 0;
       if (getState().session?.kind === 'dex') {
-        await namingHooks.dex?.();
+        await refreshDexAnnotations();
       } else {
         await refreshAnnotations();
         await refreshFunctions();

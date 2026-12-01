@@ -8,7 +8,6 @@ import { AgentPane } from './AgentPane';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
-import { namingHooks } from '../store';
 
 //===--- API ----------------------------------------------------------------===//
 
@@ -80,9 +79,6 @@ export async function refreshDexAnnotations() {
 }
 
 /** "Cls.method" with user names where there are any. */
-// The agent's naming job reloads names through this hook.
-namingHooks.dex = () => refreshDexAnnotations();
-
 export function symLabel(sym: string) {
   const [cls, member = ''] = sym.split('->');
   const c = ds.names[cls] ?? className(cls);
