@@ -9,6 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <mutex>
 #include "kraftwerk/MBA/MBA.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -269,8 +270,13 @@ struct SimplifyMBAPass
 
   void runOnOperation() override {
     opts.requireProof = requireProof;
-    SimplifyStats local;
-    SimplifyStats &st = stats ? *stats : local;
+    // Counted per run and merged at the end: the pass may run on several
+    // functions in parallel, all reporting into the caller's stats.
+    SimplifyStats st;
+    if (stats) {
+      std::lock_guard<std::mutex> g(statsMutex());
+      st.maxExamples = stats->maxExamples;
+    }
     // Every tree op is a candidate, in program order, so inner slices are
     // simplified before the slices that contain them.
     SmallVector<Operation *> roots;
@@ -372,6 +378,20 @@ struct SimplifyMBAPass
         st.examples.push_back(at + ": " + e.str() + " -> " + r.expr.str());
       }
     }
+    if (stats) {
+      std::lock_guard<std::mutex> g(statsMutex());
+      stats->candidates += st.candidates;
+      stats->simplified += st.simplified;
+      stats->rejected += st.rejected;
+      for (std::string &x : st.examples)
+        if (stats->examples.size() < stats->maxExamples)
+          stats->examples.push_back(std::move(x));
+    }
+  }
+
+  static std::mutex &statsMutex() {
+    static std::mutex m;
+    return m;
   }
 
   SimplifyOptions opts;

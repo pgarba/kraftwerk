@@ -1,0 +1,37 @@
+# Deobfuscation of a protector-style sample (test/Inputs/dex/Obf.java, the
+# obfuscated form of Plain.java): encrypted strings, flattened control
+# flow, MBA, opaque predicates and reflection come back as the original.
+# REQUIRES: dex-tools, simba
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Obf.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-dex --emit=java --deobfuscate --class='LObf;' %t/classes.dex 2>%t/stats | FileCheck %s
+# RUN: FileCheck %s --check-prefix=STATS < %t/stats
+# STATS: deobfuscation: 9 strings decrypted, {{[1-9][0-9]*}} jumps threaded, 1 opaque predicates, {{.*}} 2 reflective calls resolved
+# CHECK-LABEL: public static boolean checkLicense(String p0) {
+# CHECK-NOT: switch
+# CHECK: p0.startsWith("KW-")
+# CHECK: return i1 * 7 % 100 == 91;
+# CHECK-LABEL: public static String classify(int p0) {
+# CHECK-NOT: switch
+# CHECK: str0 = "many";
+# CHECK: str0 = "neg";
+# CHECK: str0 = "two";
+# CHECK: str0 = "one";
+# CHECK-LABEL: public static int compute(int p0, int p1) {
+# CHECK-NEXT: return p0 * 2 + (p0 & p1) * 2;
+# CHECK-LABEL: public static String greet(String p0) {
+# CHECK: append("Hello, ").append(p0).append("!")
+# CHECK-LABEL: public static String reflect(String p0) {
+# CHECK-NEXT: StringBuilder stringBuilder0 = new StringBuilder(p0);
+# CHECK-NEXT: return stringBuilder0.reverse().toString();
+
+# The deobfuscated code still behaves like the obfuscated original on the
+# JVM (reflect differs only in that exceptions are no longer wrapped in
+# InvocationTargetException, so it is left out).
+# RUN: %if jvm %{ not %python %jvm-difftest --classes %t/cls --dex %t/classes.dex --kraftwerk-dex kraftwerk-dex --trials 300 --filter 'LObf;->' -- --deobfuscate 2>/dev/null | FileCheck %s --check-prefix=DIFF %}
+# DIFF: PASS 300  LObf;->checkLicense(Ljava/lang/String;)Z
+# DIFF: PASS 300  LObf;->classify(I)Ljava/lang/String;
+# DIFF: PASS 300  LObf;->compute(II)I
+# DIFF: PASS 300  LObf;->greet(Ljava/lang/String;)Ljava/lang/String;
+# DIFF: FAIL args [null]: original throws java.lang.reflect.InvocationTargetException {{.*}} lifted throws java.lang.NullPointerException

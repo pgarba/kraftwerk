@@ -49,10 +49,6 @@ unsigned proveConstantConditions(llvm::Module &m,
 /// LLVM still treats it as captured. Returns the number of rewrites.
 unsigned fixStackProvenance(llvm::Module &m);
 
-/// SiMBA is not reentrant: every caller (the mach pass, the LLVM-level
-/// route, the simplify_mba tool) holds this lock.
-std::mutex &simbaMutex();
-
 } // namespace kraftwerk::service
 
 #endif

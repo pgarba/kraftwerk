@@ -1,5 +1,11 @@
 //===- kraftwerk-tblgen.cpp - Kraftwerk TableGen backends --------------------------===//
 //
+// -gen-dex-opcodes: turns the `Dex_Insn` records of include/kraftwerk/Dialect/
+// Dex/DexOps.td into an X-macro list, one line per opcode in opcode order:
+//   KRAFTWERK_DEX_OPCODE(OPC, "dex-name", "op_name", FORMAT, INDEX, FLAGS)
+// FORMAT is `F12x` etc., INDEX `None`, `String`, ..., FLAGS an or of
+// `Throw`, `Return`, `Goto`, `If`, `Switch`, `Invoke`, `Payload` (or 0).
+//
 // -gen-x86-semantics: turns `Sem` records (include/kraftwerk/Target/X86/
 // SemanticsBase.td) into C++ that drives kraftwerk::x86::SemBuilder.
 //
@@ -35,12 +41,14 @@ using namespace llvm;
 
 namespace {
 
-enum class Action { GenX86Semantics };
+enum class Action { GenX86Semantics, GenDexOpcodes };
 
 cl::opt<Action> action(
     cl::desc("Action to perform:"),
     cl::values(clEnumValN(Action::GenX86Semantics, "gen-x86-semantics",
-                          "Generate x86 semantic functions")));
+                          "Generate x86 semantic functions"),
+               clEnumValN(Action::GenDexOpcodes, "gen-dex-opcodes",
+                          "Generate the Dalvik opcode table")));
 
 class SemEmitter {
 public:
@@ -307,8 +315,44 @@ bool emitX86Semantics(raw_ostream &os, const RecordKeeper &records) {
   return false;
 }
 
+bool emitDexOpcodes(raw_ostream &os, const RecordKeeper &records) {
+  emitSourceFileHeader("Dalvik opcode table", os);
+  std::map<int64_t, const Record *> byOpcode;
+  for (const Record *r : records.getAllDerivedDefinitions("Dex_Insn")) {
+    int64_t opc = r->getValueAsInt("Opcode");
+    if (opc < 0 || opc > 0xff || !byOpcode.emplace(opc, r).second)
+      PrintFatalError(r->getLoc(), "bad or duplicate opcode");
+  }
+  auto camel = [](StringRef s) {
+    std::string out;
+    bool up = true;
+    for (char c : s) {
+      if (c == '_') {
+        up = true;
+        continue;
+      }
+      out += up ? toUpper(c) : c;
+      up = false;
+    }
+    return out;
+  };
+  for (auto [opc, r] : byOpcode) {
+    SmallVector<std::string> flags;
+    for (StringRef f : r->getValueAsListOfStrings("Flags"))
+      flags.push_back(camel(f));
+    std::string flagExpr = flags.empty() ? "0" : join(flags, " | ");
+    os << formatv("KRAFTWERK_DEX_OPCODE(0x{0:x-2}, \"{1}\", \"{2}\", F{3}, {4}, {5})\n",
+                  opc, r->getValueAsString("DexName"),
+                  r->getValueAsString("opName"), r->getValueAsString("Format"),
+                  camel(r->getValueAsString("Index")), flagExpr);
+  }
+  return false;
+}
+
 bool dispatch(raw_ostream &os, const RecordKeeper &records) {
   switch (action) {
+  case Action::GenDexOpcodes:
+    return emitDexOpcodes(os, records);
   case Action::GenX86Semantics:
     return emitX86Semantics(os, records);
   }

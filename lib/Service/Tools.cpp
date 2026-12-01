@@ -1120,7 +1120,6 @@ std::string printExpr(const simba::Expr &e, const std::vector<std::string> &name
 
 std::string service::simplifyMBAText(const std::string &expr, unsigned bits) {
 #ifdef KRAFTWERK_HAVE_SIMBA
-  std::lock_guard<std::mutex> g(simbaMutex()); // SiMBA is not reentrant
   if (bits == 0 || bits > 64)
     throw ToolError{"bits must be 1..64"};
   simba::ExprBuilder b(bits);

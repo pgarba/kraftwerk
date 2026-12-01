@@ -216,3 +216,26 @@ build/bin/kraftwerk-server --web=web/dist [--port=8765] [BINARY]
 
 Then open `http://127.0.0.1:8765`. For frontend development, `npm run dev`
 in `web/` serves on port 5173 and proxies `/api` to the server.
+
+## DEX/APK
+
+Opening a `.dex` file or an APK/zip with `classes.dex` loads a `DexSession`
+(`lib/Service/DexSession.cpp`) instead of a native `Session`; the UI switches
+to its own layout (`web/src/components/DexPanes.tsx`, saved as
+`kw.layout.dex.v1`):
+
+| Pane | Content |
+|---|---|
+| Classes | Classes (dotted names) with their methods; the filter matches classes and method names; methods without code are dimmed. |
+| Strings | `const-string` literals with the method using them (encrypted strings show up decrypted in the views when *deobfuscate* is on). |
+| Method | Tabs Java (structured pseudocode), Smali, jir, JNI C, dex; the *deobfuscate* switch runs string decryption, unflattening, opaque predicates, MBA and reflection resolution (Java, jir, JNI C); the footer shows the time and what deobfuscation did. |
+| Xrefs | Callers (method and pc) and callees of the current method; click to open. Esc goes back. |
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/dex/classes` | `[{d, a, s, src, m: [[name, proto, access, hasCode]], f: [[name, type]]}]` |
+| `GET /api/dex/view?sym&view=java\|smali\|jir\|jni\|dex&deobf=0\|1` | `{text, error, stats, seconds}` (cached per method, view and switch) |
+| `GET /api/dex/xrefs?ref` | `{refs: [{method, pc, kind}], callees: [sym]}` |
+| `GET /api/dex/strings` | `[[text, method, pc]]` |
+
+`/api/state` and `/api/open` return `{kind: "dex", path, name, format: "DEX"|"APK", dexFiles, classes, methods}` for these sessions. The agent tools and the project database do not cover DEX sessions yet.

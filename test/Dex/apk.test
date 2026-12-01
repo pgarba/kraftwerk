@@ -1,0 +1,16 @@
+# APK input: a zip with deflated multidex entries; the reader loads
+# classes.dex then classes2.dex.
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls %t/a %t/b
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Ops.java %S/../Inputs/dex/Plain.java
+# RUN: %d8 --min-api 26 --output %t/a %t/cls/Ops*.class
+# RUN: %d8 --min-api 26 --output %t/b %t/cls/Plain.class
+# RUN: %python -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED); z.write(sys.argv[2],'classes.dex'); z.write(sys.argv[3],'classes2.dex'); z.writestr('AndroidManifest.xml', b'x')" %t/app.apk %t/a/classes.dex %t/b/classes.dex
+# RUN: kraftwerk-dex %t/app.apk | FileCheck %s
+# RUN: kraftwerk-dex --dexdump %t/app.apk | FileCheck %s --check-prefix=DUMP
+# CHECK: LOps;
+# CHECK:   intOps(II)I
+# CHECK: LPlain;
+# CHECK:   checkLicense(Ljava/lang/String;)Z
+# DUMP: Opened '{{.*}}app.apk:classes.dex', DEX version '038'
+# DUMP: Opened '{{.*}}app.apk:classes2.dex', DEX version '038'

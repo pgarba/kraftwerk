@@ -1,0 +1,10 @@
+# The DEX reader and instruction decoder against AOSP dexdump: the listing
+# must be identical byte for byte (classes, fields with static values,
+# every instruction with raw bytes, catches, positions, locals).
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac -g --release 11 -d %t/cls %S/../Inputs/dex/Ops.java %S/../Inputs/dex/Obf.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: %dexdump -d %t/classes.dex > %t/ref.txt
+# RUN: kraftwerk-dex --dexdump %t/classes.dex > %t/mine.txt
+# RUN: diff %t/ref.txt %t/mine.txt

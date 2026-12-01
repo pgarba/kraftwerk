@@ -299,9 +299,10 @@ struct Survey {
     if (auto c = kraftwerk::x86::parseConvention(surveyPromote))
       ro.stack.convention = *c;
 #ifdef KRAFTWERK_HAVE_SIMBA
-    if (mbaSimplify)
+    if (mbaSimplify) {
       ro.proveCondition = kraftwerk::mba::proveConstantCondition;
       ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
+    }
 #endif
     return ro;
   }
@@ -574,9 +575,10 @@ int main(int argc, char **argv) {
       kraftwerk::x86::ResolveOptions ro;
       ro.maxIterations = resolveIterations;
 #ifdef KRAFTWERK_HAVE_SIMBA
-      if (mbaSimplify)
+      if (mbaSimplify) {
         ro.proveCondition = kraftwerk::mba::proveConstantCondition;
-      ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
+        ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
+      }
 #endif
       std::string conv = !abi.empty() ? abi.getValue() : promoteStack.getValue();
       if (auto c = kraftwerk::x86::parseConvention(conv))

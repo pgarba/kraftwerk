@@ -11,6 +11,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include <Zydis/Zydis.h>
 #include <cstring>
 
 #include <algorithm>
@@ -301,7 +302,119 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
     }
   }
   img.addImportThunks();
+  if (isa<ELFObjectFileBase>(obj))
+    img.addEntryStubFunctions();
   return img;
+}
+
+bool BinaryImage::addFunctionStart(uint64_t a, StringRef name) {
+  if (!isExecutable(a))
+    return false;
+  bool added = false;
+  if (!std::binary_search(funcs.begin(), funcs.end(), a)) {
+    funcs.insert(std::upper_bound(funcs.begin(), funcs.end(), a), a);
+    added = true;
+  }
+  if (!name.empty() && !symbolAt(a) && !symbols.count(name)) {
+    symbols[name] = a;
+    auto pos = std::lower_bound(byAddr.begin(), byAddr.end(), std::make_pair(a, std::string()));
+    byAddr.insert(pos, {a, name.str()});
+  }
+  return added;
+}
+
+unsigned BinaryImage::addEntryStubFunctions() {
+  if (archKind != Arch::X86_64 || !entry || !isExecutable(entry))
+    return 0;
+  unsigned added = addFunctionStart(entry, "_start") ? 1 : 0;
+
+  ZydisDecoder dec;
+  ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+  // Known constants in the argument registers (by their 64-bit register).
+  std::map<ZydisRegister, uint64_t> known;
+  auto widen = [](ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r); };
+  uint64_t pc = entry;
+  for (unsigned n = 0; n < 32; ++n) {
+    ArrayRef<uint8_t> b = bytesAt(pc);
+    ZydisDecodedInstruction in;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (b.empty() || ZYAN_FAILED(ZydisDecoderDecodeFull(&dec, b.data(), b.size(), &in, ops)))
+      return added;
+    uint64_t next = pc + in.length;
+    auto setReg = [&](const ZydisDecodedOperand &dst, std::optional<uint64_t> v) {
+      if (dst.type != ZYDIS_OPERAND_TYPE_REGISTER)
+        return;
+      ZydisRegister r = widen(dst.reg.value);
+      if (v)
+        known[r] = *v;
+      else
+        known.erase(r);
+    };
+    switch (in.mnemonic) {
+    case ZYDIS_MNEMONIC_MOV:
+      if (ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        uint64_t v = ops[1].imm.value.u;
+        if (ops[0].size == 32)
+          v &= 0xffffffffu; // a 32-bit write zero-extends
+        setReg(ops[0], v);
+      } else {
+        setReg(ops[0], std::nullopt);
+      }
+      break;
+    case ZYDIS_MNEMONIC_LEA:
+      if (ops[1].mem.base == ZYDIS_REGISTER_RIP && ops[1].mem.index == ZYDIS_REGISTER_NONE)
+        setReg(ops[0], next + uint64_t(ops[1].mem.disp.value));
+      else
+        setReg(ops[0], std::nullopt);
+      break;
+    case ZYDIS_MNEMONIC_XOR:
+      if (ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+          widen(ops[0].reg.value) == widen(ops[1].reg.value))
+        setReg(ops[0], 0);
+      else
+        setReg(ops[0], std::nullopt);
+      break;
+    case ZYDIS_MNEMONIC_CALL: {
+      // The target: a direct call, or an indirect one through a GOT slot.
+      std::string target;
+      if (ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        uint64_t t = next + ops[0].imm.value.u;
+        if (auto s = symbolAt(t))
+          target = *s;
+        else if (auto it = thunks.find(t); it != thunks.end())
+          target = it->second;
+      } else if (ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base == ZYDIS_REGISTER_RIP) {
+        uint64_t slot = next + uint64_t(ops[0].mem.disp.value);
+        if (auto it = imports.find(slot); it != imports.end())
+          target = it->second;
+      }
+      StringRef t = StringRef(target).split('@').first; // "__libc_start_main@GLIBC_2.34"
+      ArrayRef<uint8_t> after = bytesAt(next);
+      bool hltAfter = !after.empty() && after[0] == 0xF4;
+      if (t != "__libc_start_main" && !(target.empty() && hltAfter))
+        return added;
+      auto arg = [&](ZydisRegister r, StringRef name) {
+        auto it = known.find(r);
+        if (it != known.end() && it->second && addFunctionStart(it->second, name))
+          ++added;
+      };
+      arg(ZYDIS_REGISTER_RDI, "main");
+      arg(ZYDIS_REGISTER_RCX, "__libc_csu_init");
+      arg(ZYDIS_REGISTER_R8, "__libc_csu_fini");
+      return added;
+    }
+    case ZYDIS_MNEMONIC_JMP: case ZYDIS_MNEMONIC_RET: case ZYDIS_MNEMONIC_HLT:
+      return added;
+    default:
+      // Anything else written to an argument register makes it unknown.
+      for (unsigned i = 0; i < in.operand_count_visible; ++i)
+        if (ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)
+          setReg(ops[i], std::nullopt);
+      break;
+    }
+    pc = next;
+  }
+  return added;
 }
 
 unsigned BinaryImage::addImportThunks() {

@@ -1,0 +1,13 @@
+# JNI C from jir against the original bytecode on the host JVM (same
+# random arguments, edge values first): results, exception classes,
+# receiver and static fields and array arguments afterwards.
+# REQUIRES: dex-tools, jvm
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Ops.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: %python %jvm-difftest --classes %t/cls --dex %t/classes.dex --kraftwerk-dex kraftwerk-dex --trials 100 2>/dev/null | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: PASS 100  LOps;->arrayData()I
+# CHECK: PASS 100  LOps;->nestedTry(Ljava/lang/String;I)Ljava/lang/String;
+# CHECK: PASS 100  LOps;->stringSwitch(Ljava/lang/String;)I
+# CHECK: passed 39, failed 0

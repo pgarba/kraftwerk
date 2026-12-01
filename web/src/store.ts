@@ -6,6 +6,7 @@ import {
   api, big, hex, type FunctionExtent, type FunctionRow, type LiftOptions,
   type LiftResult, type SessionInfo, type AgentConfig, type Summary, type AnalysisStatus, type NamingStatus,
 } from './api';
+import { loadDexSession } from './components/DexPanes';
 
 export type ThemeName =
   | 'dark' | 'light' | 'solarized-dark' | 'solarized-light' | 'nord' | 'monokai' | 'ida';
@@ -157,7 +158,14 @@ export async function loadSession(session: SessionInfo | null) {
     lift: null, chat: [], agentItems: [], xrefsFor: null, importNames: new Map(),
   });
   if (!session) return;
-  if (!state.liftOptions.abi) setLiftOptions({ abi: session.abi });
+  if (session.kind === 'dex') {
+    await loadDexSession(session.name);
+    setStatus(`${session.name}: ${session.classes} classes, ${session.methods} methods in ${session.dexFiles} DEX file(s)`);
+    return;
+  }
+  // The binary decides the calling convention: win64 for PE, sysv for ELF
+  // (the toolbar can still change it for this session).
+  if (state.liftOptions.abi !== session.abi) setLiftOptions({ abi: session.abi });
   setStatus(`Loading ${session.name}…`);
   const [functions] = await Promise.all([api.functions(), refreshAnnotations(), refreshSummaries()]);
   setState({ functions });
@@ -211,6 +219,47 @@ export async function navigate(addr: bigint, record = true) {
       if (state.cursor === addr) setState({ func });
     } catch { /* ignore */ }
   }
+}
+
+/** Set by the app: brings a pane to the front (re-adding it if closed). */
+let paneFocus: (id: string) => void = () => {};
+export function setPaneFocus(f: (id: string) => void) { paneFocus = f; }
+
+/** The mapped segment that contains `a`, if any. */
+export function segmentOf(a: bigint) {
+  for (const sg of state.session?.segments ?? []) {
+    const start = big(sg.addr);
+    if (a >= start && a < start + BigInt(sg.size)) return sg;
+  }
+  return undefined;
+}
+
+/** A known name for exactly `a` (user name or function symbol), else null. */
+export function knownName(a: bigint): string | null {
+  const n = state.names.get(a);
+  if (n) return n;
+  const h = hex(a);
+  return state.functions.find((f) => f.addr === h)?.name ?? null;
+}
+
+/** Follows an address operand: moves the cursor and shows the IDA view for
+ *  code (an executable section) or the hex view for data. */
+export function followAddress(a: bigint) {
+  const sg = segmentOf(a);
+  navigate(a);
+  paneFocus(sg && !sg.exec ? 'hex' : 'disasm');
+}
+
+/** Navigates to a function and shows its lift (cached result, or a new lift
+ *  with the toolbar options, superseding one still running for another
+ *  function). Used by the function list. */
+export async function openFunction(addr: bigint) {
+  await navigate(addr);
+  if (state.cursor !== addr) return; // the user moved on meanwhile
+  const f = state.func;
+  const target = f ? big(f.addr) : addr;
+  if (state.lift && state.lift.addr === target && (state.lift.running || state.lift.result)) return;
+  liftCurrent();
 }
 
 export function setCursorLen(n: number) { if (n !== state.cursorLen) setState({ cursorLen: n }); }

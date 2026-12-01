@@ -1,4 +1,5 @@
 add_subdirectory(Dialect)
+add_subdirectory(Dex)
 add_subdirectory(Conversion)
 add_subdirectory(Support)
 add_subdirectory(Emu)

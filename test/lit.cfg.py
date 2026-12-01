@@ -16,7 +16,31 @@ llvm_config.use_default_substitutions()
 
 tool_dirs = [os.path.join(config.kraftwerk_obj_root, "bin"), config.llvm_tools_dir]
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
-llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server"], tool_dirs)
+llvm_config.add_tool_substitutions(["kraftwerk-opt", "kraftwerk-flagcheck", "kraftwerk-lift", "kraftwerk-difftest", "kraftwerk-server", "kraftwerk-dex"], tool_dirs)
+
+# Android/JVM tools for the DEX tests: javac, d8 and dexdump from the SDK
+# build tools ($ANDROID_HOME or ~/Android/Sdk), java and the JNI headers.
+import glob, shutil
+def find_build_tool(name):
+    roots = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"),
+             os.path.join(os.environ.get("HOME", ""), "Android", "Sdk")]
+    for r in roots:
+        if not r:
+            continue
+        hits = sorted(glob.glob(os.path.join(r, "build-tools", "*", name)))
+        if hits:
+            return hits[-1]
+    return shutil.which(name)
+d8 = find_build_tool("d8")
+dexdump = find_build_tool("dexdump")
+if d8 and dexdump and shutil.which("javac"):
+    config.available_features.add("dex-tools")
+    config.substitutions.append(("%d8", d8))
+    config.substitutions.append(("%dexdump", dexdump))
+if shutil.which("java") and shutil.which("javac") and shutil.which("clang"):
+    config.available_features.add("jvm")
+config.substitutions.append(("%jvm-difftest", os.path.join(os.path.dirname(__file__), "..", "utils", "kraftwerk-jvm-difftest")))
+llvm_config.with_system_environment(["ANDROID_HOME", "ANDROID_SDK_ROOT"])
 
 if getattr(config, "kraftwerk_have_simba", False):
     config.available_features.add("simba")

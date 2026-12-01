@@ -15,6 +15,7 @@ find_package(ZLIB REQUIRED)
 
 add_mlir_library(KraftwerkService
   Analysis.cpp
+  DexSession.cpp
   Disassembler.cpp
   FunctionEmulator.cpp
   LiftPipeline.cpp
@@ -28,6 +29,8 @@ add_mlir_library(KraftwerkService
 
   LINK_LIBS PUBLIC
   KraftwerkX86
+  KraftwerkDalvik
+  KraftwerkJIRToC
   KraftwerkEmu
   KraftwerkMachToLLVM
   KraftwerkSupport

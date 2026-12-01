@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { DockviewReact, type DockviewApi, type DockviewReadyEvent, type IDockviewPanelProps } from 'dockview';
 import { api, big, hex } from './api';
 import {
-  applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setState, useStore, displayName, pollAnalysis,
+  applyTheme, getState, goBack, goForward, liftCurrent, loadSession, setPaneFocus, setState, useStore, displayName, pollAnalysis,
 } from './store';
 import { Toolbar } from './components/Toolbar';
 import { FunctionsPane } from './components/FunctionsPane';
@@ -15,6 +15,7 @@ import { Dialogs } from './components/Dialogs';
 import { PatchPane } from './components/PatchPane';
 import { GraphPane } from './components/GraphPane';
 import { ImportsPane, ExportsPane } from './components/ImportsPane';
+import { DexDock } from './components/DexPanes';
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
   functions: () => <FunctionsPane />,
@@ -47,6 +48,7 @@ export const PANES: { id: string; title: string; place: () => any }[] = [
 ];
 
 let dockApi: DockviewApi | null = null;
+setPaneFocus((id) => showPane(id));
 
 /** Shows a pane, re-adding it next to its usual neighbour if it was closed. */
 export function showPane(id: string) {
@@ -155,8 +157,10 @@ export function App() {
     <div className="app">
       <Toolbar />
       <div className="dock">
-        <DockviewReact components={components} onReady={onReady}
-                       theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+        {session?.kind === 'dex' ? <DexDock key={session.path} /> : (
+          <DockviewReact components={components} onReady={onReady}
+                         theme={{ name: 'kw', className: 'dockview-theme-kw' }} />
+        )}
       </div>
       <div className="statusbar">
         <span className="grow">{status}</span>

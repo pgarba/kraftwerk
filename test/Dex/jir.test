@@ -1,0 +1,19 @@
+# Lifting to jir: registers become SSA values, wide pairs one i64/f64,
+# float registers float-typed after cleanup, exceptions in try ranges
+# explicit through jir.dispatch, Java division semantics as jir.div.
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Ops.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-dex --emit=jir --class='LOps;' %t/classes.dex | FileCheck %s
+# The raw lift parses back (methods without negative switch cases: MLIR
+# 23.1.6 prints cf.switch case values unsigned but parses them signed).
+# RUN: kraftwerk-dex --emit=jir-raw --class='LOps;' --method=nestedTry --method=packed --method=arrays --method=fields %t/classes.dex | kraftwerk-opt > /dev/null
+# CHECK-LABEL: func.func @"LOps;->divide(II)I"(%arg0: i32, %arg1: i32) -> i32
+# CHECK-NEXT: %[[Q:.*]] = jir.div %arg0, %arg1 : i32 -> i32
+# CHECK-NEXT: jir.return %[[Q]] : i32
+# CHECK-LABEL: @"LOps;->longOps(JJI)J"(%arg0: i64, %arg1: i64, %arg2: i32) -> i64
+# CHECK: arith.andi %arg2, %c63_i32
+# CHECK-LABEL: @"LOps;->tryCatch(II)I"
+# CHECK: %[[R:.*]]:2 = jir.div %arg0, %arg1 {in_try} : i32 -> i32, !jir.ref
+# CHECK-NEXT: jir.dispatch %[[R]]#1 : !jir.ref, ^bb{{[0-9]+}}, ["Ljava/lang/ArithmeticException;" ^bb{{[0-9]+}}, "" ^bb{{[0-9]+}}]

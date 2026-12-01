@@ -1,0 +1,10 @@
+# ELF entry stub: _start's __libc_start_main call names main (rdi), also in
+# stripped binaries (the hlt after the call for a static binary, the GOT
+# slot's name for PIE).
+# RUN: printf 'int helper(int x){return x*3;}\nint main(int c,char**v){return helper(c);}\n' > %t.c
+# RUN: clang -O1 -static -no-pie %t.c -o %t.static && llvm-strip %t.static
+# RUN: kraftwerk-lift %t.static --list-functions | FileCheck %s
+# RUN: clang -O1 -fPIE -pie %t.c -o %t.pie && llvm-strip %t.pie
+# RUN: kraftwerk-lift %t.pie --list-functions | FileCheck %s
+# CHECK-DAG: _start
+# CHECK-DAG: main

@@ -34,6 +34,11 @@ unsigned widthOf(Value v) {
 bool supported(Operation *op) {
   if (!op || op->getNumResults() != 1 || !widthOf(op->getResult(0)))
     return false;
+  // Division by a constant other than 0 and -1 (no undefined behaviour).
+  if (isa<arith::DivSIOp, arith::RemSIOp>(op)) {
+    APInt k;
+    return matchPattern(op->getOperand(1), m_ConstantInt(&k)) && !k.isZero() && !k.isAllOnes();
+  }
   return isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
              arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
              arith::ShRSIOp, arith::ExtUIOp, arith::ExtSIOp, arith::TruncIOp,
@@ -108,6 +113,8 @@ std::optional<APInt> evaluate(const Cone &c, Value root,
     if (isa<arith::AddIOp>(op)) r = *a + *b;
     else if (isa<arith::SubIOp>(op)) r = *a - *b;
     else if (isa<arith::MulIOp>(op)) r = *a * *b;
+    else if (isa<arith::DivSIOp>(op)) r = a->sdiv(*b);
+    else if (isa<arith::RemSIOp>(op)) r = a->srem(*b);
     else if (isa<arith::AndIOp>(op)) r = *a & *b;
     else if (isa<arith::OrIOp>(op)) r = *a | *b;
     else if (isa<arith::XOrIOp>(op)) r = *a ^ *b;
@@ -198,6 +205,8 @@ encodeRoots(z3::context &z, const Cone &c, llvm::ArrayRef<Value> roots,
     if (isa<arith::AddIOp>(op)) r = *a + *b;
     else if (isa<arith::SubIOp>(op)) r = *a - *b;
     else if (isa<arith::MulIOp>(op)) r = *a * *b;
+    else if (isa<arith::DivSIOp>(op)) r = *a / *b;
+    else if (isa<arith::RemSIOp>(op)) r = z3::srem(*a, *b);
     else if (isa<arith::AndIOp>(op)) r = *a & *b;
     else if (isa<arith::OrIOp>(op)) r = *a | *b;
     else if (isa<arith::XOrIOp>(op)) r = *a ^ *b;

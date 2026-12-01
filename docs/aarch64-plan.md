@@ -1,0 +1,249 @@
+# AArch64 support: plan and handoff
+
+Status: plan, written 2026-12-01 at the end of session 7. Nothing implemented.
+Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
+design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
+settle" section lists what to confirm with the user before A1.
+
+## Goal
+
+Lift user-mode AArch64 (A64) code to the `mach` dialect with the same guarantees
+as x86-64: exact semantics checked against an emulator, the same cleanup
+pipeline (state pruning, stack promotion, image constants, vectorization), LLVM
+IR / Pseudo C output, control-flow resolution and MBA/opaque-predicate removal.
+Inputs: ELF (Linux, Android `.so` from APKs), later Mach-O (iOS/macOS) and PE
+(Windows on ARM). Out of scope for now: SVE/SME, AArch32/Thumb, EL1+ code.
+
+## What exists and what is x86-specific
+
+Arch-neutral already:
+
+- `mach` dialect (`include/kraftwerk/Dialect/Mach/MachOps.td`): slices, memory
+  token, `mach.flag` with lazy flags, `concat`/`bitcast` lanes, `opaque`,
+  `call`, `jump_indirect`. Export to LLVM (`lib/Conversion/MachToLLVM`),
+  `-mach-vectorize`, the token-order check.
+- MBA stack (`lib/MBA`, `lib/Service/LLVMMBA.cpp`), Z3 provers, the store
+  forwarding canonicalization, LLVM-level cleanups, the Pseudo C printer
+  (works on LLVM IR; register names in prototypes are x86 though).
+- `BinaryImage` already has `Arch::AArch64`, reads ELF/COFF/Mach-O through
+  LLVM's object library; LLVM is built with the AArch64 target, so the MC
+  disassembler and assembler are available (`libLLVMAArch64Disassembler.a`).
+
+x86-specific (to split or duplicate):
+
+| Piece | Where | What is x86 about it |
+| --- | --- | --- |
+| Decoder | `lib/Target/X86/Lifter.cpp`, `lib/Service/Disassembler.cpp` | Zydis everywhere |
+| Machine state | `include/kraftwerk/Target/X86/MachineState.h` | fixed arrays: 16 GPRs, 6 flags, xmm/ymmh, fs/gs; `kMemIdx` layout |
+| Semantics DSL | `include/kraftwerk/Target/X86/SemanticsBase.td`, `lib/Target/X86/SemBuilder.cpp`, `utils/kraftwerk-tblgen` (`-gen-x86-semantics`) | operand patterns (`r`, `m`, `x`, `y`...), sub-register writes, legacy/VEX modes; the expression core (`bind`, `set`, `lanes`, arith ops) is generic |
+| Lifter driver | `lib/Target/X86/Lifter.cpp` | block discovery, calls/returns via rsp and the stack slot, `int 0x29`, rep loops |
+| Conventions | `include/kraftwerk/Target/X86/Passes.h` (`Convention`), `PruneState.cpp`, `PromoteStack.cpp` | SysV/Win64 register sets, return address on the stack, rsp tracking |
+| Resolution | `lib/Target/X86/Resolve.cpp` | mostly generic (range analysis, edge/path provers); table shapes and the stub lifting are x86 |
+| Difftest/flagcheck | `tools/kraftwerk-difftest`, `tools/kraftwerk-flagcheck` | Unicorn x86, the host-CPU reference (inline asm), Zydis encoder for forms |
+| Studio | `lib/Service/{LiftPipeline,Disassembler,Patcher,FunctionEmulator}.cpp`, server | Zydis listing, x86 conventions in the UI, the patcher re-encodes x86 |
+| Entry stubs/imports | `BinaryImage::addImportThunks`, `addEntryStubFunctions` | `jmp [rip+x]` thunks, `_start` register tracking |
+
+Tools available on this machine (checked 2026-12-01): `clang --target=aarch64-linux-gnu`
+builds objects and `-nostdlib -static -fuse-ld=lld` executables (no AArch64
+sysroot, so no libc programs); Android NDK r30 (`~/Android/Sdk/ndk/30.0.16248370`,
+arm64 sysroot, API 21-37) builds real `.so`/executables; Unicorn 2.1.4 has
+`UC_ARCH_ARM64`; `qemu-aarch64` (user mode) is installed. Capstone 5 has
+`arm64.h` (alternative decoder).
+
+## Decisions to settle with the user (recommendations first)
+
+1. **Decoder**: LLVM's AArch64 MC disassembler (recommended: already linked,
+   complete for A64 incl. NEON/LSE/PAC/BTI, gives an opcode enum and typed
+   operands; the same library assembles forms for the difftest). Alternatives:
+   Capstone 5 (installed, friendlier operand API, but another decoder to trust)
+   or our own decoder generated from Arm's machine-readable spec (exact, a lot
+   of work).
+2. **Semantics source**: hand-written TableGen `Sem` records keyed by MC opcode
+   groups, checked against Unicorn and `qemu-aarch64`, with Arm's ASL
+   pseudocode (Arm ARM / the machine-readable spec) as the reference
+   (recommended, same as x86). Generating from ASL or Sail ARM is the open
+   question already in `docs/design.md`.
+3. **Flags**: reuse `mach.flag` (recommended). N = `sf`, Z = `zf`, V = `of`;
+   C = `cf` for additions and `!cf` for subtractions (Arm's carry is "no
+   borrow"). The existing canonicalizations then turn `cmp; b.ge` into
+   `cmpi sge` without new patterns (`!cf(sub)` folds to `uge`). Alternative:
+   new `FlagKind`s `n, z, c, v` with their own folders and checks.
+4. **Refactoring shape**: split `Target/X86` into an arch-neutral core
+   (`Target/Common`: state descriptor, SemBuilder core, lifter driver,
+   prune/promote/resolve on a convention descriptor) plus `Target/X86` and
+   `Target/AArch64` (recommended), versus copying the x86 code (faster start,
+   two copies of resolution and stack promotion to maintain).
+5. **Priorities**: Linux/Android ELF first (recommended; ties in with the DEX
+   front end: `lib/arm64-v8a/*.so` in APKs), then Mach-O, then PE ARM64.
+6. **Obfuscated AArch64 samples**: which ones (OLLVM-style builds, commercial
+   protectors under NDA in `corpus-private/`)? Without samples, we build our
+   own (as `test/Inputs/dex/Obf.java` for DEX).
+
+## Phases
+
+Each phase ends with lit tests and, where it applies, the difftest.
+
+### A0: arch-neutral core (refactor, no new features)
+
+- `ArchState` descriptor: the list of state values (name, type, role: GPR,
+  flag, vector, special), the stack pointer, the return mechanism (stack slot
+  vs link register), the memory token index. `x86::MachineState` becomes its
+  x86 instance; block arguments and `--state-wrapper` follow the descriptor.
+- `SemBuilder` split: expression core (bind/set/lanes/arith/flags/memory) and
+  an operand model per architecture; `kraftwerk-tblgen` gets a shared
+  expression emitter and per-arch operand matchers.
+- `Convention` becomes a descriptor (argument, return, callee-saved registers,
+  stack argument area, red zone, return address location); PruneState,
+  PromoteStack and Resolve take it instead of the x86 enum.
+- `Disassembler` (service) becomes an interface (`Zydis`, later `LLVM-MC`).
+- Done when: all 52 existing tests pass unchanged and `--survey` numbers on
+  the LLVM tools are identical.
+
+### A1: decoder, state, integer core
+
+- `lib/Target/AArch64`: LLVM MC decoding (`MCDisassembler` + `MCInstrInfo` +
+  `MCInstPrinter` for the listing), the AArch64 `ArchState`: X0-X30, SP, NZCV
+  (4 flags as above), V0-V31 (128-bit), TPIDR_EL0 (thread pointer, like the
+  fs base), FPCR/FPSR (FPCR read as default round-to-nearest like MXCSR).
+  W registers are 32-bit views that zero the upper half on write; XZR/WZR
+  read zero and drop writes; SP vs XZR depends on the encoding (MC tells).
+- Semantics (`lib/Target/AArch64/AArch64Semantics.td`): MOVZ/MOVN/MOVK, ADD/SUB
+  (immediate, shifted and extended register, flag-setting forms), logical
+  (immediate bitmasks decoded by MC), bitfield (UBFM/SBFM/BFM and aliases),
+  EXTR, shifts/rotates by register, MADD/MSUB/SMULL/UMULL/SMULH/UMULH, SDIV/
+  UDIV (division by zero is 0, no trap), CLZ/CLS/RBIT/REV*, CSEL/CSINC/CSINV/
+  CSNEG, CCMP/CCMN, ADR/ADRP, loads/stores (unsigned offset, unscaled, pre/post
+  index with writeback, register offset with extend, LDP/STP, sign-extending
+  loads, LDR literal), B/BL/BR/BLR/RET, B.cond, CBZ/CBNZ, TBZ/TBNZ, NOP/HINT
+  (BTI, PAC hints as no-ops; PACIASP/AUTIASP modelled as identity, noted).
+- Studio listing for AArch64 ELF through the LLVM-MC disassembler.
+- Done when: `test/Inputs/basic.c`/`more.c`-style functions built with
+  `clang --target=aarch64-linux-gnu -O2 -nostdlib -static` lift without gaps
+  and pass a Unicorn ARM64 difftest (registers, NZCV, stack, scratch memory).
+
+### A2: flags, conditions, flagcheck
+
+- Condition codes (EQ..LE, AL/NV) from N/Z/C/V; CCMP/CCMN as selects of the
+  immediate NZCV; ADC/SBC/ADCS/SBCS; NGC/NEG aliases.
+- `kraftwerk-flagcheck --arch=aarch64`: every flag-producing form at 32 and 64
+  bits against Unicorn (as the 177k x86 checks).
+- Difftest `--forms` for AArch64: forms assembled with the LLVM MC assembler
+  from operand templates, random registers/immediates, compared with Unicorn.
+- Done when: forms and flagcheck have 0 failures.
+
+### A3: conventions, calls, cleanup pipeline
+
+- AAPCS64 descriptor: args X0-X7/V0-V7, result X0(/X1)/V0, callee-saved
+  X19-X28, X29 (FP), the low 64 bits of V8-V15, X30 return address (link
+  register: no stack slot), SP 16-byte aligned, no red zone on Linux (Apple
+  has 128 bytes; Windows ARM64 has its own variant: separate descriptors).
+- Calls: BL with LR, tail calls (B to a function), `ret` through X30, PLT
+  stubs (`adrp x16, page; ldr x17, [x16, off]; add x16, ...; br x17`) as import
+  thunks with names; `_start` detection (`bl __libc_start_main` with X0 =
+  main) in `BinaryImage::addEntryStubFunctions`.
+- PruneState/PromoteStack/FoldImageLoads with the descriptor (stack frames are
+  `stp x29, x30, [sp, -N]!` + `mov x29, sp`); literal pools and ADRP+ADD/LDR
+  pairs folded as image constants.
+- `--abi=aapcs64` in `kraftwerk-lift`, the server and the toolbar (chosen from
+  the binary: see `web/src/store.ts` `loadSession`); Pseudo C with AArch64
+  register names in prototypes.
+- Done when: the A1 corpus under `--abi=aapcs64` passes the difftest with
+  promoted stacks, and Pseudo C of the test functions reads like the source.
+
+### A4: coverage on real code
+
+- Atomics: LDXR/STXR/LDAXR/STLXR (single-threaded semantics: the store
+  succeeds, status 0), LSE (CAS, SWP, LDADD...), barriers as no-ops; system:
+  MRS TPIDR_EL0, MRS of ID/FPCR/FPSR (opaque or modelled), DC ZVA (zeroes the
+  block), SVC (stub, like `int` on x86).
+- Scalar FP: FADD/FSUB/FMUL/FDIV/FSQRT/FMADD..., FCVT* (Arm's saturating
+  conversions differ from x86: NaN -> 0, saturation), FCMP/FCCMP to NZCV,
+  FCSEL, FMOV, SCVTF/UCVTF.
+- Survey (`--survey`) on: NDK-built test programs, `.so` files from APKs on
+  this machine (`lib/arm64-v8a`), Android system images if present
+  (`~/Android/Sdk/system-images`), qemu-run static binaries.
+- Done when: >= 99.9% of functions in that corpus lift without gaps (the x86
+  bar), unsupported mnemonics ranked.
+
+### A5: NEON
+
+- Integer NEON through the `lanes` DSL (ADD/SUB/MUL/MLA, saturating forms,
+  shifts incl. narrowing/widening, compares, TBL/TBX, ZIP/UZP/TRN/EXT, DUP/INS/
+  UMOV, ADDV/UMAXV reductions, CNT, structure loads LD1-LD4/ST1-ST4), then FP
+  vectors. `-mach-vectorize` should apply unchanged (lanes are `mach.concat`).
+- Difftest: Unicorn ARM64 (QEMU 5) for NEON; cross-check odd results with
+  `qemu-aarch64` (newer QEMU) as the x86 work did with the host CPU.
+- Done when: auto-vectorized loops (`-O3`) and intrinsics tests pass.
+
+### A6: resolution and deobfuscation on AArch64
+
+- Jump tables: `adr x, table; ldrb/ldrh w, [x, w, uxtw]; add x, base, w, sxtb #2;
+  br x` (compiler shapes for byte/half/word tables), computed `br` from
+  constants, constant branches; the generic resolver with AArch64 table
+  matchers and stub lifting.
+- MBA/opaque predicates: arch-neutral already; check the cones look the same
+  after AArch64 lifting (CSEL-heavy code produces `arith.select`, which the
+  prover supports).
+- Obfuscated sample(s): our own (control-flow flattening, MBA, opaque
+  predicates, encrypted strings in C, built with the NDK) plus whatever the
+  user provides; an emulated difftest of the deobfuscated lift.
+- Done when: the sample lifts without unresolved jumps and passes the difftest.
+
+### A7: Studio and the DEX link
+
+- Studio: AArch64 listing, graph view (branch kinds from MC), lift options,
+  emulator pane through Unicorn ARM64. The patcher stays x86-only at first.
+- APK: list `lib/<abi>/*.so` in the DEX session and open one as a native
+  session (or side by side); JNI entry points (`Java_*` exports,
+  `JNI_OnLoad`/`RegisterNatives` tables) named and typed (`JNIEnv*`,
+  `jobject`...), so native methods link to their Java declarations.
+- Done when: an APK's arm64 `.so` opens from the DEX view and its JNI
+  functions lift to readable Pseudo C.
+
+## Test strategy
+
+- Inputs: C sources in `test/Inputs/aarch64/` built in the tests with
+  `clang --target=aarch64-linux-gnu -O2 -nostdlib -static -fuse-ld=lld` (no
+  libc needed; feature `aarch64-cross` in `lit.cfg.py`), the NDK for anything
+  needing libc (feature `ndk`).
+- References: Unicorn ARM64 for functions and forms (same harness design as
+  x86: map image, stack and scratch at the same addresses, random state,
+  compare registers/NZCV/memory); `qemu-aarch64` for whole programs and as a
+  second opinion where QEMU 5 inside Unicorn is suspect.
+- Keep every x86 test green after each phase (A0 especially).
+
+## Code layout (proposed)
+
+```
+include/kraftwerk/Target/Common/   ArchState, Convention descriptor, SemBuilder core
+lib/Target/Common/                 lifter driver, PruneState, PromoteStack, Resolve core
+include/kraftwerk/Target/AArch64/  AArch64 state, decoder wrapper, semantics base .td
+lib/Target/AArch64/                Lifter, AArch64Semantics.td, conventions, table matchers
+utils/kraftwerk-tblgen             -gen-aarch64-semantics (shared expression emitter)
+tools/kraftwerk-difftest           --arch=aarch64 (Unicorn ARM64)
+tools/kraftwerk-flagcheck          --arch=aarch64
+test/Lift/aarch64-*.test, test/Inputs/aarch64/
+```
+
+## Risks
+
+- A0 touches the most tested code (resolution, stack promotion): do it in
+  small steps with the full suite and the `--survey`/Saturn baselines.
+- Unicorn 2.1.4 is QEMU 5: newer extensions (LSE2, some PAC/BTI behaviour,
+  FEAT_FlagM) may be missing or wrong; plan for `qemu-aarch64` cross-checks.
+- Pointer authentication: modelling PAC* as identity is exact only when keys
+  are absent (user-mode Linux without PAC enabled, or emulators); note it in
+  diagnostics when PAC instructions appear.
+- LLVM MC opcode enums change between LLVM versions; key semantics on
+  opcode names through TableGen, not numeric values (LLVM is pinned at 23.1.6
+  anyway).
+
+## Starting the fresh session
+
+1. Build as in `docs/HANDOVER.md` ("Starting a new session"); run
+   `ninja -C build check-kraftwerk` (52 tests at the end of session 7).
+2. Settle the six decisions above with the user.
+3. Start A0 with the `ArchState` descriptor and the `Convention` descriptor
+   (the two pieces everything else depends on), keeping x86 behaviour
+   byte-identical (compare `kraftwerk-lift --emit=mach` output on the test
+   inputs before and after).

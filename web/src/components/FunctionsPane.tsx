@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { big } from '../api';
-import { argText, navigate, setState, useStore } from '../store';
+import { argText, openFunction, setState, useStore } from '../store';
 import { VirtualList } from './VirtualList';
 
 type Sort = 'addr' | 'name' | 'size' | 'args';
@@ -57,7 +57,7 @@ export function FunctionsPane() {
                 '\nDouble-click or right-click to rename';
               return (
                 <div key={f.addr} style={style} className={'vrow frow' + (current ? ' cursor current' : '')}
-                     onClick={() => navigate(big(f.addr))}
+                     onClick={() => openFunction(big(f.addr))}
                      onDoubleClick={() => rename(f.addr)}
                      onContextMenu={(e) => { e.preventDefault(); rename(f.addr); }}
                      title={tip}>

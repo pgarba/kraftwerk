@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""JVM difftest for kraftwerk-dex: the original bytecode on the host JVM
+against the lifted JNI C loaded into the same JVM.
+
+  kraftwerk-jvm-difftest --classes DIR --dex FILE [--trials N] [--filter S]
+                         [--kraftwerk-dex PATH] [-- extra kraftwerk-dex args]
+
+DIR holds the original .class files (what javac produced); FILE is the DEX
+built from them (d8). Exits 1 if any method disagrees.
+"""
+import argparse, os, shutil, subprocess, sys, tempfile
+
+def jdk_include():
+    javac = os.path.realpath(shutil.which("javac") or "")
+    home = os.path.dirname(os.path.dirname(javac))
+    inc = os.path.join(home, "include")
+    if not os.path.isdir(inc):
+        inc = "/usr/lib/jvm/default/include"
+    return [inc, os.path.join(inc, "linux")]
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--classes", required=True)
+    p.add_argument("--dex", required=True)
+    p.add_argument("--trials", default="200")
+    p.add_argument("--filter", default=None)
+    p.add_argument("--kraftwerk-dex", default="kraftwerk-dex")
+    p.add_argument("--keep", help="directory to keep the generated files in")
+    p.add_argument("rest", nargs="*")
+    a = p.parse_args()
+    here = os.path.dirname(os.path.abspath(__file__))
+    work = a.keep or tempfile.mkdtemp(prefix="kwdiff")
+    os.makedirs(work, exist_ok=True)
+    c = os.path.join(work, "kw.c")
+    with open(c, "w") as f:
+        r = subprocess.run([a.kraftwerk_dex, "--emit=jni", "--difftest-dispatch", a.dex] + a.rest, stdout=f)
+    if r.returncode != 0:
+        print("kraftwerk-dex failed (some methods may be missing)", file=sys.stderr)
+    so = os.path.join(work, "libkw.so")
+    cc = ["clang", "-shared", "-fPIC", "-O1", "-ffp-contract=off", "-w"]
+    for i in jdk_include():
+        cc += ["-I", i]
+    subprocess.check_call(cc + [c, "-o", so])
+    subprocess.check_call(["javac", "-d", work, os.path.join(here, "jvm", "KwDiff.java")])
+    cmd = ["java", "-Xcheck:jni", "-cp", a.classes + os.pathsep + work, "KwDiff", so, a.trials]
+    if a.filter:
+        cmd.append(a.filter)
+    sys.exit(subprocess.call(cmd))
+
+if __name__ == "__main__":
+    main()

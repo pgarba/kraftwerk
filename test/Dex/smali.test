@@ -1,0 +1,24 @@
+# The dex dialect and its smali printer: switch payloads folded into the
+# switch op, try ranges, string escapes, fill-array-data.
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Ops.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# RUN: kraftwerk-dex --emit=dex --class='LOps;' --method=sparse --method=tryCatch %t/classes.dex | FileCheck %s --check-prefix=DEX
+# RUN: kraftwerk-dex --emit=dex --class='LOps;' %t/classes.dex | kraftwerk-opt | kraftwerk-opt > /dev/null
+# RUN: kraftwerk-dex --emit=smali --class='LOps;' %t/classes.dex | FileCheck %s
+# DEX: dex.method "sparse" "(I)I"
+# DEX: dex.sparse_switch v{{[0-9]+}}, [-1000000, -5, 17, 4096, 2147483647][^bb{{[0-9]+}}, ^bb{{[0-9]+}}, ^bb{{[0-9]+}}, ^bb{{[0-9]+}}, ^bb{{[0-9]+}}], ^bb{{[0-9]+}}
+# DEX: dex.method "tryCatch" "(II)I" attributes {{.*}}tries = [{catch_all = {{[0-9]+}} : i32, end = {{[0-9]+}} : i32, handlers = {{\[\["Ljava/lang/ArithmeticException;"}}
+# DEX: dex.div_int
+# CHECK: .class public LOps;
+# CHECK: .method static arrayData()I
+# CHECK: fill-array-data v{{[0-9]+}}, :array_
+# CHECK: .array-data 4
+# CHECK-NEXT: 0x1
+# CHECK: .method static sparse(I)I
+# CHECK: sparse-switch v0, :sswitch_data_0
+# CHECK: .sparse-switch
+# CHECK-NEXT: -0xf4240 -> :sswitch_
+# CHECK: .method static tryCatch(II)I
+# CHECK: .catch Ljava/lang/ArithmeticException; {:try_start_0 .. :try_end_0} :catch_

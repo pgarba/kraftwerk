@@ -3,7 +3,7 @@
 
 import { big, hex, type LiftOptions } from '../api';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
-import { cancelLift, liftCurrent, navigate, setState, useStore, displayName, type State } from '../store';
+import { cancelLift, liftCurrent, navigate, setLiftOptions, setState, useStore, displayName, type State } from '../store';
 import { CodeView } from './CodeView';
 
 const TABS: { id: State['outputTab']; label: string }[] = [
@@ -23,6 +23,32 @@ function optionsText(o: LiftOptions) {
   if (o.mba) parts.push('MBA');
   parts.push(o.optimize ? `-O${o.optLevel}` : 'unoptimized');
   return parts.join(' · ');
+}
+
+/** Why the Pseudo C view is empty, with a one-click fix: it is printed from
+ *  the optimized C view, which needs an ABI, the C signature (returns rax)
+ *  and LLVM -O. */
+function PseudoCMissing() {
+  const lift = useStore((s) => s.lift);
+  const session = useStore((s) => s.session);
+  const o = lift?.options;
+  const missing: string[] = [];
+  if (!o?.abi) missing.push('an ABI');
+  if (o?.returns !== 'rax') missing.push('returns: rax (the C signature)');
+  if (!o?.optimize) missing.push('-O (LLVM optimization)');
+  const abi = o?.abi || session?.abi || 'sysv';
+  const fix = () => {
+    setLiftOptions({ abi, returns: 'rax', optimize: true });
+    liftCurrent(true);
+  };
+  return (
+    <div className="empty">
+      {missing.length
+        ? <>Pseudo C is printed from the optimized C view, which needs {missing.join(', ')}.{' '}</>
+        : <>No Pseudo C for this lift (the C function was not produced).{' '}</>}
+      {missing.length > 0 && <button className="btn small" onClick={fix}>Lift with {abi} · C signature · -O</button>}
+    </div>
+  );
 }
 
 export function OutputPane() {
@@ -65,6 +91,16 @@ export function OutputPane() {
             {r.stats.tables} tables, {r.stats.constantTargets} constant targets, {r.stats.foldedBranches} constant branches
             ({r.stats.revoked} revoked)
           </div>
+          {r.mba && (
+            <div className="stats">
+              MBA: {r.mba.ran
+                ? <>{r.mba.simplified + r.mba.llvmSimplified} simplified ({r.mba.simplified} of {r.mba.candidates} MLIR slices,{' '}
+                    {r.mba.rejected} rejected; {r.mba.llvmSimplified} at the LLVM level) · opaque predicates proven:{' '}
+                    {(r.stats.provenBranches ?? 0) + r.mba.llvmOpaque} ({r.stats.provenBranches ?? 0} in resolution, {r.mba.llvmOpaque} at the LLVM level)</>
+                : <>off (enable MBA in the toolbar)</>}
+              {r.mba.small > 0 && <> · {r.mba.small} small expressions (≤16 input bits) simplified by the cleanup</>}
+            </div>
+          )}
           {r.diagnostics.length === 0 ? <div className="empty">Nothing left: no unresolved jumps or stubs.</div> : (
             <table>
               <tbody>
@@ -84,7 +120,7 @@ export function OutputPane() {
       const v = tab === 'c' ? (r.pseudoC ?? { text: '', addrs: [] }) : tab === 'mach' ? r.mach : tab === 'llvm' ? r.llvm : tab === 'llvmOpt' ? r.llvmOpt : r.asm;
       const lang = tab === 'c' ? cLanguage : tab === 'mach' ? mlirLanguage : tab === 'asm' ? asmLanguage : llvmLanguage;
       body = tab === 'c' && !v.text ? (
-        <div className="empty">Pseudo C needs an ABI (win64 or sysv) in the toolbar: it is printed from the C view.</div>
+        <PseudoCMissing />
       ) : (
         <CodeView text={v.text} addrs={v.addrs} language={lang}
                   highlight={cursor !== null ? hex(cursor) : null}

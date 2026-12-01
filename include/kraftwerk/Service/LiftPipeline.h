@@ -58,6 +58,17 @@ struct LiftDiagnostic {
   std::string message;
 };
 
+/// What MBA simplification did in one lift.
+struct MBAStats {
+  bool ran = false;          ///< --mba was on and SiMBA is built in
+  unsigned candidates = 0;   ///< MLIR slices handed to SiMBA
+  unsigned simplified = 0;   ///< MLIR slices replaced
+  unsigned rejected = 0;     ///< not smaller, or not proven
+  unsigned llvmSimplified = 0; ///< LLVM-level cones fitted and proven
+  unsigned llvmOpaque = 0;     ///< LLVM-level conditions proven constant
+  unsigned small = 0;          ///< readability: cones over <= 16 input bits (always on)
+};
+
 struct LiftResult {
   bool ok = false;
   std::string error;
@@ -66,6 +77,7 @@ struct LiftResult {
   TextView pseudoC;
   std::vector<LiftDiagnostic> diagnostics;
   x86::ResolveStats stats;
+  MBAStats mba;
   unsigned instructions = 0;   // lifted instructions (distinct addresses)
   unsigned ops = 0;            // ops in the final mach function
   double seconds = 0;

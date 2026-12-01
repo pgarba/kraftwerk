@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Analysis.h"
+#include "kraftwerk/Service/DexSession.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Patcher.h"
@@ -227,6 +228,7 @@ struct AgentConfig {
 struct State {
   std::mutex mu;
   std::shared_ptr<Session> session;
+  std::shared_ptr<DexSession> dex; // a DEX/APK instead of a native binary
   std::map<std::string, std::shared_ptr<Job>> jobs;
   std::deque<std::string> jobOrder;
   unsigned nextJob = 1;
@@ -241,6 +243,10 @@ struct State {
   std::shared_ptr<Session> current() {
     std::lock_guard<std::mutex> g(mu);
     return session;
+  }
+  std::shared_ptr<DexSession> currentDex() {
+    std::lock_guard<std::mutex> g(mu);
+    return dex;
   }
 };
 
@@ -315,7 +321,16 @@ json::Array loadRecent() {
   return {};
 }
 
-void addRecent(Session &s) {
+void addRecentPath(const std::string &path, const std::string &format);
+void addRecent(Session &s) { addRecentPath(s.path(), s.isPE() ? "PE" : "ELF"); }
+
+struct RecentSessionPath {
+  std::string p;
+  const std::string &path() const { return p; }
+};
+
+void addRecentPath(const std::string &path, const std::string &format) {
+  RecentSessionPath s{path};
   std::string f = recentFile();
   if (f.empty())
     return;
@@ -324,7 +339,7 @@ void addRecent(Session &s) {
   out.push_back(json::Object{
       {"path", s.path()},
       {"name", llvm::sys::path::filename(s.path()).str()},
-      {"format", s.isPE() ? "PE" : "ELF"},
+      {"format", format},
       {"opened", int64_t(std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
                              .count())}});
@@ -343,7 +358,41 @@ void addRecent(Session &s) {
     os << llvm::formatv("{0:2}", json::Value(std::move(out)));
 }
 
+std::string u8(const std::string &s) { return json::isUTF8(s) ? s : json::fixUTF8(s); }
+
+json::Value dexSessionJson(DexSession &d) {
+  return json::Object{{"kind", "dex"},
+                      {"path", u8(d.path())},
+                      {"name", u8(llvm::sys::path::filename(d.path()).str())},
+                      {"format", d.format()},
+                      {"dexFiles", int64_t(d.dexFiles())},
+                      {"classes", int64_t(d.classes().size())},
+                      {"methods", int64_t(d.methodCount())}};
+}
+
+json::Value currentSessionJson() {
+  if (auto d = state.currentDex())
+    return dexSessionJson(*d);
+  if (auto s = state.current())
+    return sessionJson(*s);
+  return nullptr;
+}
+
 bool openSession(const std::string &path, std::string &err) {
+  if (DexSession::looksLikeDex(path)) {
+    auto d = DexSession::open(path);
+    if (!d) {
+      err = llvm::toString(d.takeError());
+      return false;
+    }
+    std::shared_ptr<DexSession> dp = std::move(*d);
+    addRecentPath(path, dp->format());
+    std::lock_guard<std::mutex> g(state.mu);
+    state.dex = dp;
+    state.session = nullptr;
+    state.results = {};
+    return true;
+  }
   auto s = Session::open(path);
   if (!s) {
     err = llvm::toString(s.takeError());
@@ -354,6 +403,7 @@ bool openSession(const std::string &path, std::string &err) {
   {
     std::lock_guard<std::mutex> g(state.mu);
     state.session = sp;
+    state.dex = nullptr;
     state.results = {};
   }
   // Build the indexes in the background so the first requests are fast.
@@ -1339,8 +1389,7 @@ void handleCfg(const httplib::Request &req, httplib::Response &res) {
 
 void addRoutes(httplib::Server &svr) {
   svr.Get("/api/state", [](const httplib::Request &, httplib::Response &res) {
-    auto s = state.current();
-    sendJson(res, json::Object{{"session", s ? sessionJson(*s) : nullptr},
+    sendJson(res, json::Object{{"session", currentSessionJson()},
                                {"agent", agentConfigJson()}});
   });
 
@@ -1366,7 +1415,7 @@ void addRoutes(httplib::Server &svr) {
     std::string err;
     if (!openSession(path, err))
       return sendError(res, path + ": " + err);
-    sendJson(res, sessionJson(*state.current()));
+    sendJson(res, currentSessionJson());
   });
 
   svr.Post("/api/upload", [](const httplib::Request &req, httplib::Response &res) {
@@ -1397,7 +1446,64 @@ void addRoutes(httplib::Server &svr) {
     std::string err;
     if (!openSession(path.str().str(), err))
       return sendError(res, name + ": " + err);
-    sendJson(res, sessionJson(*state.current()));
+    sendJson(res, currentSessionJson());
+  });
+
+  //===--- DEX/APK (DexSession) -------------------------------------------===//
+  // Names and strings from a DEX are MUTF-8 and may hold sequences that are
+  // not valid UTF-8 (unpaired surrogates, junk from obfuscators); llvm::json
+  // asserts on those, so every DEX string goes through fixUTF8.
+  svr.Get("/api/dex/classes", [](const httplib::Request &, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    json::Array out;
+    for (const DexSession::ClassInfo &c : d->classes()) {
+      json::Array ms, fs;
+      for (const auto &m : c.methods)
+        ms.push_back(json::Array{u8(m.name), u8(m.proto), int64_t(m.access), m.hasCode});
+      for (const auto &f : c.fields)
+        fs.push_back(json::Array{u8(f.first), u8(f.second)});
+      out.push_back(json::Object{{"d", u8(c.descriptor)}, {"a", int64_t(c.access)}, {"s", u8(c.super)},
+                                 {"src", u8(c.source)}, {"m", std::move(ms)}, {"f", std::move(fs)}});
+    }
+    sendJson(res, std::move(out));
+  });
+
+  svr.Get("/api/dex/view", [](const httplib::Request &req, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    std::string sym = req.get_param_value("sym");
+    std::string kind = req.has_param("view") ? req.get_param_value("view") : "java";
+    bool deobf = req.get_param_value("deobf") == "1";
+    auto t0 = std::chrono::steady_clock::now();
+    DexSession::View v = d->view(sym, kind, deobf);
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    sendJson(res, json::Object{{"text", u8(v.text)}, {"error", u8(v.error)}, {"stats", v.stats}, {"seconds", secs}});
+  });
+
+  svr.Get("/api/dex/xrefs", [](const httplib::Request &req, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    std::string ref = req.get_param_value("ref");
+    json::Array to, from;
+    for (const auto &r : d->xrefs(ref))
+      to.push_back(json::Object{{"method", u8(r.method)}, {"pc", r.pc}, {"kind", r.kind}});
+    for (const std::string &c : d->callees(ref))
+      from.push_back(u8(c));
+    sendJson(res, json::Object{{"refs", std::move(to)}, {"callees", std::move(from)}});
+  });
+
+  svr.Get("/api/dex/strings", [](const httplib::Request &, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    json::Array out;
+    for (const auto &r : d->strings())
+      out.push_back(json::Array{u8(r.text), u8(r.method), r.pc});
+    sendJson(res, std::move(out));
   });
 
   svr.Post("/api/loader", [](const httplib::Request &req, httplib::Response &res) {
@@ -1749,6 +1855,13 @@ void addRoutes(httplib::Server &svr) {
                                              {"provenBranches", r.stats.provenBranches},
                                              {"unresolved", r.stats.unresolved},
                                              {"revoked", r.stats.revoked}}},
+                      {"mba", json::Object{{"ran", r.mba.ran},
+                                           {"candidates", r.mba.candidates},
+                                           {"simplified", r.mba.simplified},
+                                           {"rejected", r.mba.rejected},
+                                           {"llvmSimplified", r.mba.llvmSimplified},
+                                           {"llvmOpaque", r.mba.llvmOpaque},
+                                           {"small", r.mba.small}}},
                       // Only when resolution ran (otherwise every indirect
                       // jump would look unresolved).
                       {"resolution", r.stats.iterations

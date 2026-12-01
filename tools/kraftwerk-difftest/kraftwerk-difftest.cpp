@@ -973,9 +973,10 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
   opts.emitStateWrapper = true;
   ResolveOptions ro;
 #ifdef KRAFTWERK_HAVE_SIMBA
-  if (mbaSimplify)
+  if (mbaSimplify) {
     ro.proveCondition = kraftwerk::mba::proveConstantCondition;
     ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
+  }
 #endif
   if (auto c = parseConvention(!abi.empty() ? abi.getValue()
                                             : promoteStack.getValue()))

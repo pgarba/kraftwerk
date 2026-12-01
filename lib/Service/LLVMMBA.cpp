@@ -940,7 +940,6 @@ llvm::Value *simbaReplace(llvm::Instruction *root, unsigned &ops,
   unsigned w = laneWidth(ty);
   if (w < 2 || w > 64)
     return nullptr;
-  std::lock_guard<std::mutex> lock(service::simbaMutex());
   simba::ExprBuilder b(w);
   SimbaCone sc;
   llvm::DenseMap<llvm::Value *, unsigned> vars;
@@ -1644,11 +1643,6 @@ unsigned kraftwerk::service::proveConstantConditions(llvm::Module &,
 }
 
 #endif
-
-std::mutex &kraftwerk::service::simbaMutex() {
-  static std::mutex m;
-  return m;
-}
 
 //===----------------------------------------------------------------------===//
 // Stack provenance

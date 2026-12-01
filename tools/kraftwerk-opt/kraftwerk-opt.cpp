@@ -1,6 +1,8 @@
 //===- kraftwerk-opt.cpp - Kraftwerk pass driver ----------------------------------===//
 
 #include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Dialect/Dex/DexDialect.h"
+#include "kraftwerk/Dialect/JIR/JIRDialect.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #ifdef KRAFTWERK_HAVE_SIMBA
@@ -26,7 +28,7 @@ int main(int argc, char **argv) {
 #endif
 
   mlir::DialectRegistry registry;
-  registry.insert<kraftwerk::mach::MachDialect, mlir::arith::ArithDialect, mlir::math::MathDialect,
+  registry.insert<kraftwerk::mach::MachDialect, kraftwerk::dex::DexDialect, kraftwerk::jir::JIRDialect, mlir::arith::ArithDialect, mlir::math::MathDialect,
                   mlir::cf::ControlFlowDialect, mlir::func::FuncDialect,
                   mlir::LLVM::LLVMDialect, mlir::vector::VectorDialect>();
   return mlir::asMainReturnCode(

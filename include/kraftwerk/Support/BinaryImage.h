@@ -73,6 +73,14 @@ public:
   /// then follow from the symbol. Done at load and again after a loader run
   /// adds slots; returns the number of new thunks.
   unsigned addImportThunks();
+  /// ELF entry stub: the entry point becomes a function (`_start` if it has
+  /// no symbol), and the arguments its `__libc_start_main` call passes
+  /// become functions: main (rdi), the init (rcx) and fini (r8) routines
+  /// of older glibc. The call is recognized by its target's name (symbol or
+  /// GOT slot) or, when stripped, by the `hlt` glibc's _start puts after it.
+  /// Names are only given to addresses without a symbol. Returns the number
+  /// of new function starts.
+  unsigned addEntryStubFunctions();
   /// Thunk address -> import ("dll!name").
   const std::map<uint64_t, std::string> &importThunks() const {
     return thunks;
@@ -113,6 +121,8 @@ private:
   uint64_t entry = 0;
 
   const Segment *segmentFor(uint64_t addr) const;
+  /// Adds a function start (and a name if the address has no symbol).
+  bool addFunctionStart(uint64_t addr, llvm::StringRef name);
   static void addPEFunctions(BinaryImage &img,
                              const llvm::object::COFFObjectFile &coff);
 };

@@ -2141,9 +2141,10 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     if (conv)
       ro.stack.convention = *conv;
 #ifdef KRAFTWERK_HAVE_SIMBA
-    if (req.mba)
+    if (req.mba) {
       ro.proveCondition = mba::proveConstantCondition;
       ro.proveConditionUnder = mba::proveConditionUnderCode;
+    }
 #endif
     if (failed(x86::liftFunctionResolved(module, image, req.addr, name, opts,
                                          ro, &res.stats))) {
@@ -2168,6 +2169,9 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     res.instructions = addrs.size();
   }
 
+#ifdef KRAFTWERK_HAVE_SIMBA
+  mba::SimplifyStats mbaPassStats;
+#endif
   PassManager pm(module.getContext());
   bool cleanup = req.optimize || conv || req.mba;
   if (conv && *conv != x86::Convention::None) {
@@ -2184,7 +2188,8 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
 #ifdef KRAFTWERK_HAVE_SIMBA
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
-    pm.addNestedPass<func::FuncOp>(mba::createSimplifyMBAPass());
+    res.mba.ran = true;
+    pm.addNestedPass<func::FuncOp>(mba::createSimplifyMBAPass({}, &mbaPassStats));
 #else
     res.diagnostics.push_back(
         {0, "note", "MBA simplification needs a build with SiMBA"});
@@ -2198,14 +2203,16 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
     pm.addPass(createCSEPass());
   }
   {
-    std::unique_lock<std::mutex> lock(simbaMutex(), std::defer_lock);
-    if (req.mba)
-      lock.lock(); // SiMBA is not reentrant
     if (failed(pm.run(module))) {
       res.error = diagText.empty() ? "the pass pipeline failed" : diagText;
       return false;
     }
   }
+#ifdef KRAFTWERK_HAVE_SIMBA
+  res.mba.candidates = mbaPassStats.candidates;
+  res.mba.simplified = mbaPassStats.simplified;
+  res.mba.rejected = mbaPassStats.rejected;
+#endif
 
   return true;
 }
@@ -2368,7 +2375,9 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
     if (csig && req.llvmOptLevel > 0)
       for (int round = 0; round < 3; ++round) {
         unsigned n = readableCleanups(*optMod);
-        n += simplifyLLVMMBA(*optMod, nullptr, /*smallOnly=*/true);
+        unsigned small = simplifyLLVMMBA(*optMod, nullptr, /*smallOnly=*/true);
+        res.mba.small += small;
+        n += small;
         n += simplifySmallConditions(*optMod);
         if (!n)
           break;
@@ -2390,6 +2399,8 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
         opaque += k;
         optimizeModule(*optMod, *tm, req.llvmOptLevel);
       }
+      res.mba.llvmSimplified += total;
+      res.mba.llvmOpaque += opaque;
       if (opaque)
         res.diagnostics.push_back(
             {0, "note",

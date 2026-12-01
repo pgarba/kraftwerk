@@ -5,7 +5,10 @@ export type Hex = string;
 
 export interface Segment { addr: Hex; name: string; size: number; exec: boolean; write: boolean }
 export interface SessionInfo {
-  path: string; name: string; format: 'PE' | 'ELF'; abi: string;
+  /** 'dex' for a DEX/APK (then only path, name, format, dexFiles, classes, methods). */
+  kind?: 'dex';
+  dexFiles?: number; classes?: number; methods?: number;
+  path: string; name: string; format: 'PE' | 'ELF' | 'DEX' | 'APK'; abi: string;
   entry: Hex; base: Hex; functions: number; imports: number;
   segments: Segment[];
   loader: null | { stopReason: string; stoppedAt: Hex; apiCalls: number; slots: number };
@@ -31,6 +34,8 @@ export interface LiftResult {
   diagnostics: Diagnostic[];
   stats: { iterations: number; tables: number; constantTargets: number; foldedBranches: number; revoked: number; provenBranches?: number; unresolved?: number };
   resolution?: Resolution | null;
+  /** MBA simplification in this lift (see LiftPipeline.h, MBAStats). */
+  mba?: { ran: boolean; candidates: number; simplified: number; rejected: number; llvmSimplified: number; llvmOpaque: number; small: number };
   instructions: number; ops: number; seconds: number;
 }
 export interface ImportInfo { slot: Hex; dll: string; name: string; refs: number; demangled?: string; prototype?: string; source?: string }

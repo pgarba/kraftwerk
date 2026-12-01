@@ -4,7 +4,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, big, hex, type Insn } from '../api';
-import { getState, navigate, setCursorLen, setState, useStore, displayName } from '../store';
+import { followAddress, getState, knownName, navigate, segmentOf, setCursorLen, setState, useStore, displayName } from '../store';
 import { VirtualList, type VirtualListHandle } from './VirtualList';
 
 type Row =
@@ -15,6 +15,22 @@ type Row =
 
 const TOKEN = /(\[|\]|\+|-|\*|,|:|\s+|0x[0-9a-fA-F]+|\b(?:byte|word|dword|qword|tbyte|xmmword|ymmword|zmmword|ptr|far|near)\b|\b[a-z][a-z0-9]*\b|[^\s[\]+\-*,:]+)/gi;
 const REGS = /^(?:[re]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)|[abcd][lh]|(?:si|di|sp|bp)l|r(?:[89]|1[0-5])[dwb]?|[xyz]mm\d+|k[0-7]|[c-gs]s|cr\d|dr\d|st\d?|mm\d)$/i;
+
+/** A number operand: a link if it points into a mapped section (code opens
+ *  in the IDA view, data in the hex view), else a plain number. */
+function NumberOperand({ tok }: { tok: string }) {
+  let a: bigint;
+  try { a = big(tok); } catch { return <span className="d-num">{tok}</span>; }
+  const sg = a >= 0x1000n ? segmentOf(a) : undefined;
+  if (!sg) return <span className="d-num">{tok}</span>;
+  const name = knownName(a);
+  return (
+    <a className="d-link" onClick={(e) => { e.stopPropagation(); followAddress(a); }}
+       title={`${tok}${name ? ' ' + name : ''} in ${sg.name || 'segment'} (${sg.exec ? 'code: IDA view' : 'data: hex view'})`}>
+      {name ?? tok}
+    </a>
+  );
+}
 
 function DataOperands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) => void }) {
   const ops = insn.text.slice(insn.text.indexOf(' ') + 1);
@@ -29,7 +45,7 @@ function DataOperands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint) =>
   for (const m of ops.matchAll(/("(?:[^"\\]|\\.)*")|(;.*$)|(0x[0-9a-f]+|\b\d+\b)|([^"0-9;]+|.)/gi)) {
     if (m[1]) parts.push(<span key={k++} className="d-str">{m[1]}</span>);
     else if (m[2]) parts.push(<span key={k++} className="d-cmt">{m[2]}</span>);
-    else if (m[3]) parts.push(<span key={k++} className="d-num">{m[3]}</span>);
+    else if (m[3]) parts.push(m[3].startsWith('0x') ? <NumberOperand key={k++} tok={m[3]} /> : <span key={k++} className="d-num">{m[3]}</span>);
     else parts.push(<span key={k++} className="d-punct">{m[0]}</span>);
   }
   return <>{parts}</>;
@@ -53,7 +69,7 @@ export function Operands({ insn, onFollow }: { insn: Insn; onFollow: (a: bigint)
         const shown = name ?? (insn.kind === 'call' ? 'sub_' : 'loc_') + a.toString(16);
         parts.push(<a key={k++} className="d-link" onClick={(e) => { e.stopPropagation(); onFollow(a); }} title={tok}>{shown}</a>);
       } else {
-        parts.push(<span key={k++} className="d-num">{tok}</span>);
+        parts.push(<NumberOperand key={k++} tok={tok} />);
       }
     } else if (REGS.test(tok)) {
       parts.push(<span key={k++} className="d-reg">{tok}</span>);
@@ -192,7 +208,7 @@ export function DisasmPane() {
     }
   }, [cursorHex, rowOf, index, insns]);
 
-  const follow = (a: bigint) => navigate(a);
+  const follow = (a: bigint) => followAddress(a);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (cursor === null) return;
