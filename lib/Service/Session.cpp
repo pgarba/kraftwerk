@@ -1,6 +1,9 @@
 //===- Session.cpp - A loaded binary for the UI and the agent -------------===//
 
 #include "kraftwerk/Service/Session.h"
+#include "kraftwerk/Service/JNI.h"
+#include "kraftwerk/Service/DexSession.h"
+#include "llvm/Support/FileSystem.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
@@ -31,6 +34,19 @@ Session::open(const std::string &path) {
                                              /*RequiresNullTerminator=*/false))
     s->pe = (*buf)->getBufferSize() > 2 && (*buf)->getBuffer().starts_with("MZ");
   s->original = std::move(*img);
+  // Android native libraries: functions registered with RegisterNatives
+  // get names and JNI prototypes; a library extracted from an APK
+  // (APK.kraftwerk-libs/lib/<abi>/x.so) also gets its Java_* exports typed
+  // from the app's native method declarations.
+  service::addJNIEntryPoints(s->original);
+  if (size_t at = path.find(".kraftwerk-libs/"); at != std::string::npos) {
+    std::string apk = path.substr(0, at);
+    if (llvm::sys::fs::exists(apk))
+      if (auto d = DexSession::open(apk))
+        service::registerDexNatives(**d);
+      else
+        llvm::consumeError(d.takeError());
+  }
   s->current = std::make_shared<const BinaryImage>(s->original);
   s->openDatabase();
   return s;
@@ -159,6 +175,42 @@ void Session::setName(uint64_t addr, const std::string &name) {
   sqlite3_finalize(st);
 }
 
+void Session::setDataType(uint64_t addr, unsigned size) {
+  if (size != 0 && size != 1 && size != 2 && size != 4 && size != 8)
+    return;
+  {
+    std::lock_guard<std::mutex> g(mu);
+    if (!size)
+      userDataTypes.erase(addr);
+    else
+      userDataTypes[addr] = size;
+  }
+  std::lock_guard<std::mutex> g(dbMu);
+  if (!db)
+    return;
+  sqlite3_stmt *st = nullptr;
+  if (!size) {
+    sqlite3_prepare_v2(db, "DELETE FROM data_types WHERE addr=?", -1, &st,
+                       nullptr);
+    sqlite3_bind_int64(st, 1, int64_t(addr));
+  } else {
+    sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO data_types VALUES(?,?)",
+                       -1, &st, nullptr);
+    sqlite3_bind_int64(st, 1, int64_t(addr));
+    sqlite3_bind_int64(st, 2, int64_t(size));
+  }
+  sqlite3_step(st);
+  sqlite3_finalize(st);
+}
+
+std::optional<unsigned> Session::dataTypeAt(uint64_t addr) const {
+  std::lock_guard<std::mutex> g(mu);
+  auto it = userDataTypes.find(addr);
+  if (it == userDataTypes.end())
+    return std::nullopt;
+  return it->second;
+}
+
 void Session::setComment(uint64_t addr, const std::string &text) {
   {
     std::lock_guard<std::mutex> g(mu);
@@ -252,6 +304,7 @@ void Session::openDatabase() {
          "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);"
          "CREATE TABLE IF NOT EXISTS names(addr INTEGER PRIMARY KEY, name TEXT);"
          "CREATE TABLE IF NOT EXISTS comments(addr INTEGER PRIMARY KEY, text TEXT);"
+         "CREATE TABLE IF NOT EXISTS data_types(addr INTEGER PRIMARY KEY, size INTEGER);"
          "CREATE TABLE IF NOT EXISTS extra(key TEXT PRIMARY KEY, json TEXT);"
          "CREATE TABLE IF NOT EXISTS summaries(conv INTEGER, state INTEGER,"
          " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
@@ -297,6 +350,11 @@ void Session::openDatabase() {
   sqlite3_prepare_v2(db, "SELECT addr, text FROM comments", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
     userComments[uint64_t(sqlite3_column_int64(st, 0))] = text(st, 1);
+  sqlite3_finalize(st);
+  sqlite3_prepare_v2(db, "SELECT addr, size FROM data_types", -1, &st, nullptr);
+  while (sqlite3_step(st) == SQLITE_ROW)
+    userDataTypes[uint64_t(sqlite3_column_int64(st, 0))] =
+        unsigned(sqlite3_column_int64(st, 1));
   sqlite3_finalize(st);
   sqlite3_prepare_v2(db, "SELECT key, json FROM extra", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW)
@@ -612,11 +670,21 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
         return &s;
     return nullptr;
   };
-  // Next string start at or after `a` (to stop folding runs before it).
+  // Next string start or user-defined data item at or after `a` (to stop
+  // folding runs before it).
   auto nextString = [&](uint64_t a) -> uint64_t {
-    std::lock_guard<std::mutex> g(indexMu);
-    auto it = strIndex.lower_bound(a);
-    return it == strIndex.end() ? ~0ull : it->first;
+    uint64_t next = ~0ull;
+    {
+      std::lock_guard<std::mutex> g(indexMu);
+      auto it = strIndex.lower_bound(a);
+      if (it != strIndex.end())
+        next = it->first;
+    }
+    std::lock_guard<std::mutex> g(mu);
+    auto it = userDataTypes.lower_bound(a);
+    if (it != userDataTypes.end())
+      next = std::min(next, it->first);
+    return next;
   };
   uint64_t a = addr;
   while (out.size() < count) {
@@ -628,6 +696,28 @@ std::vector<Insn> Session::listing(uint64_t addr, unsigned count) {
     const uint8_t *p = seg->bytes.data() + (a - seg->addr);
     uint64_t avail = segEnd - a;
 
+    // A data item the user defined (d cycles db/dw/dd/dq, u undefines).
+    if (auto size = dataTypeAt(a); size && !seg->executable && *size <= avail) {
+      Insn d;
+      d.addr = a;
+      d.kind = Insn::Kind::Data;
+      d.length = *size;
+      uint64_t v = 0;
+      for (unsigned j = 0; j < *size; ++j)
+        v |= uint64_t(p[j]) << (8 * j);
+      static const char *const kNames[] = {"", "db", "dw", "", "dd",
+                                           "", "",   "", "dq"};
+      d.mnemonic = kNames[*size];
+      d.text = llvm::formatv("{0} {1:x}", d.mnemonic, v).str();
+      if (*size == 8 && v && segFor(v))
+        d.memRef = v;
+      else if (*size == 1 && p[0] >= 0x20 && p[0] < 0x7f)
+        d.text += std::string("    ; '") + char(p[0]) + "'";
+      d.bytes.assign(p, p + *size);
+      out.push_back(std::move(d));
+      a += *size;
+      continue;
+    }
     // A detected string (in code only where referenced or asked for).
     if (auto str = stringAt(a);
         str && (!seg->executable || a == addr || hasDataRef(a))) {

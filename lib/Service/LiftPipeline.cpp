@@ -1013,12 +1013,27 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
       // Saving the incoming value of a callee-saved register (push rbx in
       // a prologue) is not a use: under the convention that value means
       // nothing to the function except that it is restored.
+      // AAPCS64 also saves the link register (stp x29, x30) and the low
+      // halves of v8-v15 (stp d8, d9): those are saves, not inputs either.
       if (auto st = dyn_cast<mach::StoreOp>(d)) {
-        auto arg = dyn_cast<BlockArgument>(st.getValue());
-        if (arg && arg.getOwner() == &entry &&
-            ci.calleeSaved.test(arg.getArgNumber()) &&
-            arg.getArgNumber() != kSp &&
-            arg.getArgNumber() != kMemIdx) {
+        Value saved = st.getValue();
+        bool lowHalf = false;
+        if (auto sl = saved.getDefiningOp<mach::SliceOp>();
+            sl && sl.getOffset() == 0 && arch->arch == common::Arch::AArch64 &&
+            sl.getType().getIntOrFloatBitWidth() == 64) {
+          saved = sl.getInput();
+          lowHalf = true;
+        }
+        auto arg = dyn_cast<BlockArgument>(saved);
+        unsigned n = arg ? arg.getArgNumber() : ~0u;
+        bool v8to15 = arch->arch == common::Arch::AArch64 && n >= 36 + 8 &&
+                      n <= 36 + 15; // v8-v15 (MachineState: v0 at 36)
+        bool isSave = arg && arg.getOwner() == &entry &&
+                      ((!lowHalf && ci.calleeSaved.test(n) && n != kSp &&
+                        n != kMemIdx) ||
+                       (!lowHalf && arch->linkReg && n == *arch->linkReg) ||
+                       (lowHalf && v8to15));
+        if (isSave) {
           push(st.getMem());
           push(st.getAddr());
           continue;
@@ -1131,6 +1146,8 @@ std::optional<CSignature> computeCSignature(func::FuncOp fn,
         sig.retType = own->ret;
       else if (ps.returnsRax && own->ret.cls == CType::Record)
         sig.retType = CType{own->ret.spelling + " *", CType::Int, 8, true}; // hidden pointer
+      else if (!ps.returnsRax && ps.returnsFP && own->ret.cls == CType::FP)
+        sig.retType = own->ret; // the declared spelling (jfloat, FLOAT, ...)
     }
   return sig;
 }
@@ -2533,7 +2550,10 @@ LiftResult service::runLift(const BinaryImage &image, const LiftRequest &req) {
             firsts.push_back(first);
           }
         PseudoC pc = printPseudoC(*cf, base, ptypes,
-                                  csig->returnsRax ? csig->retType.spelling : "", firsts);
+                                  csig->returnsRax || csig->returnsFP
+                                      ? csig->retType.spelling
+                                      : "",
+                                  firsts);
         res.pseudoC = {std::move(pc.text), std::move(pc.lineAddrs)};
       }
     res.llvmOpt = printLLVM(*optMod, base);

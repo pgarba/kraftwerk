@@ -1,0 +1,23 @@
+# JNI entry points of an Android native library: functions in a
+# RegisterNatives table (JNINativeMethod) are named jni_<method> and typed
+# from their signature; Java_* exports of a library extracted from an APK
+# (APK.kraftwerk-libs/lib/<abi>/x.so, as Studio's "Native libs" pane does)
+# are typed from the app's native method declarations (static: jclass).
+# REQUIRES: aarch64-cross, dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls %t/app.apk.kraftwerk-libs/lib/arm64-v8a
+# RUN: clang --target=aarch64-linux-gnu -O2 -fPIC -shared -nostdlib -fuse-ld=lld %S/../Inputs/jni/native.c -o %t/libnative.so
+# Stripped like shipped libraries (a symbol of its own would win over jni_).
+# RUN: llvm-strip %t/libnative.so
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/jni/Native.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/kw/jni/Native.class
+# RUN: python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.write(sys.argv[2],'classes.dex'); z.write(sys.argv[3],'lib/arm64-v8a/libnative.so'); z.close()" %t/app.apk %t/classes.dex %t/libnative.so
+# RUN: cp %t/libnative.so %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so
+# RUN: kraftwerk-server %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so --tool=list_functions --tool-args='{"filter":"jni_"}' | FileCheck %s --check-prefix=NAMES
+# NAMES-DAG: jni_greet
+# NAMES-DAG: jni_scale
+# RUN: kraftwerk-server %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so --tool=lift --tool-args='{"addr":"jni_greet","view":"c"}' | FileCheck %s --check-prefix=GREET
+# GREET: jstring jni_greet(JNIEnv *env, jobject thiz, jstring p0, jlong p1) {
+# RUN: kraftwerk-server %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so --tool=lift --tool-args='{"addr":"jni_scale","view":"c"}' | FileCheck %s --check-prefix=SCALE
+# SCALE: jfloat jni_scale(JNIEnv *env, jobject thiz, jfloat p0, jdouble p1) {
+# RUN: kraftwerk-server %t/app.apk.kraftwerk-libs/lib/arm64-v8a/libnative.so --tool=lift --tool-args='{"addr":"Java_kw_jni_Native_checksum","view":"c"}' | FileCheck %s --check-prefix=EXPORT
+# EXPORT: jint Java_kw_jni_Native_checksum(JNIEnv *env, jclass clazz, jbyteArray p0, jint p1) {

@@ -99,6 +99,8 @@ export const api = {
   cancelAnalysis: () => req<{ ok: boolean }>('DELETE', '/api/analyze'),
   recent: () => req<RecentFile[]>('GET', '/api/recent'),
   open: (path: string) => req<SessionInfo>('POST', '/api/open', { path }),
+  /** IDA's d/u on data: 1, 2, 4, 8 bytes (db/dw/dd/dq), 0 undefines. */
+  setDataType: (addr: Hex, size: number) => req<{ ok: boolean }>('POST', '/api/data-type', { addr, size }),
   upload: async (file: File) => {
     const fd = new FormData();
     fd.append('file', file);

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Service/Prototypes.h"
+#include "kraftwerk/Service/JNI.h"
 
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Demangle/MicrosoftDemangle.h"
@@ -203,6 +204,9 @@ const PrototypeDB &PrototypeDB::forConvention(x86::Convention conv) {
 
 std::optional<Prototype> PrototypeDB::function(llvm::StringRef name) const {
   llvm::StringRef plain = plainName(name);
+  // JNI entry points found in the binary or declared in the app's DEX.
+  if (auto p = extraPrototype(plain))
+    return p;
   if (plain.starts_with("?") || plain.starts_with("_Z"))
     return prototypeFromMangledName(plain);
   auto it = functions.find(plain);

@@ -279,6 +279,44 @@ Expected<BinaryImage> BinaryImage::load(StringRef path) {
                               type == ELF::R_AARCH64_GLOB_DAT
                         : type == ELF::R_X86_64_JUMP_SLOT ||
                               type == ELF::R_X86_64_GLOB_DAT;
+        // Relocations the dynamic linker applies to data with the image at
+        // its link address (base 0): RELATIVE slots hold their addend,
+        // absolute 64-bit slots against a defined symbol S + A. Without
+        // them pointer tables in shared objects and PIEs read as zeros.
+        bool relative = img.archKind == Arch::AArch64
+                            ? type == ELF::R_AARCH64_RELATIVE
+                            : type == ELF::R_X86_64_RELATIVE;
+        bool abs64 = img.archKind == Arch::AArch64
+                         ? type == ELF::R_AARCH64_ABS64
+                         : type == ELF::R_X86_64_64;
+        if (relative || abs64) {
+          auto addend = ELFRelocationRef(r).getAddend();
+          if (!addend) {
+            consumeError(addend.takeError());
+            continue;
+          }
+          uint64_t value = uint64_t(*addend);
+          if (abs64) {
+            auto sym = r.getSymbol();
+            if (sym == obj->symbol_end())
+              continue;
+            Expected<uint64_t> sv = sym->getAddress();
+            Expected<uint32_t> fl = sym->getFlags();
+            if (!sv || !fl || (*fl & SymbolRef::SF_Undefined) || !*sv) {
+              if (!sv)
+                consumeError(sv.takeError());
+              if (!fl)
+                consumeError(fl.takeError());
+              continue;
+            }
+            value += *sv;
+          }
+          uint8_t bytes[8];
+          for (unsigned k = 0; k < 8; ++k)
+            bytes[k] = uint8_t(value >> (8 * k));
+          img.writeBytes(r.getOffset(), bytes);
+          continue;
+        }
         if (!slot)
           continue;
         auto sym = r.getSymbol();

@@ -1,7 +1,7 @@
 # AArch64 support: plan and handoff
 
 Status (session 8, 2026-12-01): decisions settled, A0 done for the pieces
-A1-A3 need, A1, A2, A4, A5 and A6 done, A3 mostly done, see "Progress" below. Branch
+A1-A3 need, A1-A7 done (A3 mostly), see "Progress" below. Branch
 `aarch64` (from `main`, which now includes the DEX work).
 Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
 design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
@@ -206,7 +206,17 @@ A6 (done for tables, constant targets, opaque predicates and MBA):
   a jump_indirect even when the table covers the whole proven index range
   (both architectures; proving it dead would make `unresolved` 0 there).
 
-Next: A7 (APK native libraries from the DEX view, JNI entry points).
+A7 (done, see docs/webui.md "Android native libraries and JNI"): native
+libraries of an APK open from the DEX view; RegisterNatives tables and
+Java_* exports get names and JNI prototypes; ELF RELATIVE/ABS64 relocations
+are applied at load (pointer tables in shared objects used to read as 0).
+Also fixed on the way: SiMBA's Z3 prover aborted the process on
+expressions with bit-index variables (x0[31], from its shift handling):
+`getZ3ExprFromString` now throws z3::exception (callers abstain) instead of
+report_fatal_error/exit (simba-core `ShuttingYard.cpp`, uncommitted there).
+
+Open after A7: Mach-O and PE ARM64, the Pseudo C printer for vector
+intrinsics, switch defaults of complete tables, half-precision vectors.
 
 ## Goal
 

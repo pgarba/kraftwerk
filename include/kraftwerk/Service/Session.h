@@ -99,6 +99,10 @@ public:
   std::optional<uint64_t> addressOf(const std::string &nameOrHex) const;
   void setName(uint64_t addr, const std::string &name);
   void setComment(uint64_t addr, const std::string &text);
+  /// A data item the user defined (IDA's d / u): 1, 2, 4 or 8 bytes shown
+  /// as db/dw/dd/dq at `addr` in non-executable sections; 0 removes it.
+  void setDataType(uint64_t addr, unsigned size);
+  std::optional<unsigned> dataTypeAt(uint64_t addr) const;
   std::map<uint64_t, std::string> names() const;
   std::map<uint64_t, std::string> comments() const;
   /// Agent conversations and UI state, stored as raw JSON text.
@@ -142,6 +146,7 @@ private:
 
   mutable std::mutex mu;
   std::map<uint64_t, std::string> userNames, userComments;
+  std::map<uint64_t, unsigned> userDataTypes;
   std::map<std::string, std::string> extras;
   /// Summaries by (convention, image state: 0 as loaded, 1 after the loader
   /// emulation) -> address.

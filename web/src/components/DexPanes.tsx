@@ -8,6 +8,9 @@ import { AgentPane } from './AgentPane';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
+// Only used inside event handlers: store.ts imports this module, so nothing
+// from the store may run while this module is being evaluated.
+import { loadSession } from '../store';
 
 //===--- API ----------------------------------------------------------------===//
 
@@ -312,6 +315,56 @@ function StringsPane() {
   );
 }
 
+//===--- Native libraries ---------------------------------------------------===//
+
+interface NativeLib { entry: string; abi: string; size: number }
+
+function NativeLibsPane() {
+  const [libs, setLibs] = useState<NativeLib[] | null>(null);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState('');
+  useEffect(() => {
+    get<NativeLib[]>('/api/dex/native-libs').then(setLibs).catch((e) => setErr(String(e.message ?? e)));
+  }, []);
+  const open = async (l: NativeLib) => {
+    setBusy(l.entry);
+    setErr('');
+    try {
+      const r = await fetch('/api/dex/open-native', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entry: l.entry }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data?.error ?? r.statusText);
+      await loadSession(data);
+    } catch (e: any) {
+      setErr(String(e.message ?? e));
+    } finally {
+      setBusy('');
+    }
+  };
+  return (
+    <div className="pane">
+      <div className="pane-body mono">
+        {err && <div className="error-box">{err}</div>}
+        {!libs ? <div className="empty">…</div>
+          : libs.length === 0 ? <div className="empty">No native libraries (lib/&lt;abi&gt;/*.so) in this file</div>
+          : libs.map((l) => (
+            <div key={l.entry} className="xrow link" title={`Open ${l.entry} as a native session (Java_* exports get JNI prototypes from this app's native methods)`}
+                 onClick={() => !busy && open(l)}>
+              <span className="faddr">{l.abi}</span>
+              <span className="fname">{l.entry.split('/').pop()}</span>
+              <span style={{ color: 'var(--fg-dim)' }}> {(l.size / 1024).toFixed(0)} KB{busy === l.entry ? ' · opening…' : ''}</span>
+            </div>
+          ))}
+      </div>
+      <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
+        Click a library to lift it (the APK stays in Recent).
+      </div>
+    </div>
+  );
+}
+
 //===--- Layout -------------------------------------------------------------===//
 
 const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> = {
@@ -320,14 +373,16 @@ const components: Record<string, React.FunctionComponent<IDockviewPanelProps>> =
   code: () => <CodePane />,
   dexxrefs: () => <XrefsPane />,
   agent: () => <AgentPane />,
+  nativelibs: () => <NativeLibsPane />,
 };
-const LAYOUT_KEY = 'kw.layout.dex.v2';
+const LAYOUT_KEY = 'kw.layout.dex.v3';
 
 function defaultLayout(a: DockviewApi) {
   a.clear();
   a.addPanel({ id: 'code', component: 'code', title: 'Method' });
   a.addPanel({ id: 'classes', component: 'classes', title: 'Classes', position: { referencePanel: 'code', direction: 'left' } });
   a.addPanel({ id: 'dexstrings', component: 'dexstrings', title: 'Strings', position: { referencePanel: 'classes', direction: 'within' } });
+  a.addPanel({ id: 'nativelibs', component: 'nativelibs', title: 'Native libs', position: { referencePanel: 'classes', direction: 'within' } });
   a.addPanel({ id: 'dexxrefs', component: 'dexxrefs', title: 'Xrefs', position: { referencePanel: 'code', direction: 'right' } });
   a.addPanel({ id: 'agent', component: 'agent', title: 'Agent', position: { referencePanel: 'dexxrefs', direction: 'within' } });
   a.getPanel('dexxrefs')?.api.setActive();

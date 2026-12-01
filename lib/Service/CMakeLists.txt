@@ -22,6 +22,7 @@ add_mlir_library(KraftwerkService
   LiftPipeline.cpp
   LLVMMBA.cpp
   Patcher.cpp
+  JNI.cpp
   Prototypes.cpp
   PseudoC.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/PrototypeData.c

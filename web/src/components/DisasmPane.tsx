@@ -218,6 +218,18 @@ export function DisasmPane() {
     else if (e.key === 'ArrowUp' && i > 0) { navigate(big(insns[i - 1].addr), false); e.preventDefault(); }
     else if (e.key === 'PageDown') { navigate(big(insns[Math.min(insns.length - 1, i + 30)].addr), false); e.preventDefault(); }
     else if (e.key === 'PageUp') { navigate(big(insns[Math.max(0, i - 30)].addr), false); e.preventDefault(); }
+    else if ((e.key === 'd' || e.key === 'u') && insns[i].kind === 'data' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // As in IDA: d cycles the item db -> dw -> dd -> dq -> db, u undefines
+      // it (back to the automatic view). Saved in the project database.
+      const x = insns[i];
+      const cur = ({ db: 1, dw: 2, dd: 4, dq: 8 } as Record<string, number>)[x.mnemonic] ?? 1;
+      const size = e.key === 'u' ? 0 : ({ 1: 2, 2: 4, 4: 8, 8: 1 } as Record<number, number>)[cur];
+      api.setDataType(x.addr, size)
+        .then(() => api.disasm(big(insns[0].addr), insns.length))
+        .then(setInsns)
+        .catch(() => {});
+      e.preventDefault();
+    }
     else if (e.key === 'Enter') {
       const x = insns[i];
       const t = x.target ?? x.ref;

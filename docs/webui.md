@@ -154,6 +154,18 @@ With "MBA" on, the LLVM views get two more steps after -O2 (`lib/Service/LLVMMBA
 - Per function the model gets the C view at -O2 (exact call arguments, callees under their current names), the signature, referenced strings and imports, and answers `{"name", "comment", "confidence"}` (JSON mode where the server supports it; the first `{...}` of the reply otherwise). Thunks (`jmp named`) become `j_named` without a request.
 - Names are sanitized and made unique, stored with the comment (`[AI, 0.70]`) in the project database, and the UI picks them up while the job runs. Options: only unnamed functions, comments, a limit, parallel requests (each function waits for its earlier-ordered callees, so callers still see the new names; needs `llama-server -np N`), a minimum confidence. A failed connection stops the job.
 
+## Data items (IDA's d / u)
+
+In the listing, on a data item outside code: `d` cycles its size db -> dw -> dd -> dq -> db, `u` undefines it (back to the automatic view: strings, pointers, zero runs). Stored per address in the project database (table `data_types`, `Session::setDataType`), applied by `Session::listing` (a user item also ends zero runs and strings before it); `POST /api/data-type {addr, size}` (0 undefines).
+
+## Android native libraries and JNI
+
+An APK session has a "Native libs" pane (`GET /api/dex/native-libs`: `lib/<abi>/*.so`); clicking one extracts it next to the APK (`APK.kraftwerk-libs/lib/<abi>/x.so`, `POST /api/dex/open-native`) and opens it as a native session (the APK stays in Recent). JNI support (`lib/Service/JNI.cpp`):
+- `RegisterNatives` tables (JNINativeMethod triples: identifier string, JNI signature, code pointer) are found in the data of every ELF at load (`addJNIEntryPoints`, needs the ELF RELATIVE relocations, which `BinaryImage` now applies); their functions are named `jni_<method>` (a real symbol wins) and typed from the signature (`jstring jni_greet(JNIEnv *env, jobject thiz, jstring p0, jlong p1)`; static or not is not in the table: jobject).
+- A library opened from `APK.kraftwerk-libs/...` registers the prototypes of the app's native methods under their `Java_*` symbols (short and long JNI mangling; static methods get `jclass clazz`), so exports read like their Java declaration.
+- The C view also keeps a declared FP return spelling (jfloat); AAPCS64 saves of x30 and of d8-d15 are not inputs.
+- `test/Service/jni.test` (own Java class + shared library packed into an APK).
+
 ## Naming classes and methods of a DEX/APK (agent)
 
 "Name classes & methods…" in the agent pane of a DEX session starts `runDexNaming` (same endpoints as above: `POST/GET/DELETE /api/agent/name-all`; the server picks the DEX job when a DEX session is open; one-shot `kraftwerk-server APP --name-all [--tool-args=JSON] --llm=URL`, `test/Dex/name-all.test` with a fake endpoint in `test/Inputs/fake-llm.py`):

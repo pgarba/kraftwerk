@@ -12,6 +12,7 @@
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/DexSession.h"
 #include "kraftwerk/Service/DexTools.h"
+#include "kraftwerk/Service/JNI.h"
 #include "kraftwerk/Service/Disassembler.h"
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/Patcher.h"
@@ -1823,6 +1824,20 @@ void addRoutes(httplib::Server &svr) {
     sendJson(res, std::move(out));
   });
 
+  // IDA's d / u in data: {addr, size} with size 1, 2, 4, 8 (0 undefines).
+  svr.Post("/api/data-type", [](const httplib::Request &req, httplib::Response &res) {
+    NEED_SESSION(s);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    auto addr = parseAddr(body->getString("addr").value_or(""));
+    int64_t size = body->getInteger("size").value_or(-1);
+    if (!addr || (size != 0 && size != 1 && size != 2 && size != 4 && size != 8))
+      return sendError(res, "need addr and size 0, 1, 2, 4 or 8");
+    s->setDataType(*addr, unsigned(size));
+    sendJson(res, json::Object{{"ok", true}});
+  });
+
   svr.Post("/api/open", [](const httplib::Request &req, httplib::Response &res) {
     auto body = parseBody(req, res);
     if (!body)
@@ -1905,6 +1920,37 @@ void addRoutes(httplib::Server &svr) {
                                    {"method", u8(m.method)}});
     sendJson(res, json::Object{{"text", u8(v.text)}, {"error", u8(v.error)}, {"stats", v.stats},
                                {"seconds", secs}, {"decrypted", std::move(marks)}});
+  });
+
+  // Native libraries of the APK (lib/<abi>/*.so) and opening one as a
+  // native session: the DEX's native methods give the Java_* exports their
+  // JNI prototypes (registered process-wide before the library loads).
+  svr.Get("/api/dex/native-libs", [](const httplib::Request &, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    json::Array out;
+    for (const ApkLib &l : apkNativeLibs(d->path()))
+      out.push_back(json::Object{{"entry", u8(l.entry)}, {"abi", u8(l.abi)},
+                                 {"size", int64_t(l.size)}});
+    sendJson(res, std::move(out));
+  });
+  svr.Post("/api/dex/open-native", [](const httplib::Request &req, httplib::Response &res) {
+    auto d = state.currentDex();
+    if (!d)
+      return sendError(res, "no DEX/APK loaded", 409);
+    auto body = parseBody(req, res);
+    if (!body)
+      return;
+    std::string entry = body->getString("entry").value_or("").str();
+    std::string err;
+    std::string path = extractApkEntry(d->path(), entry, err);
+    if (path.empty())
+      return sendError(res, err);
+    registerDexNatives(*d);
+    if (!openSession(path, err))
+      return sendError(res, path + ": " + err);
+    sendJson(res, currentSessionJson());
   });
 
   svr.Get("/api/dex/xrefs", [](const httplib::Request &req, httplib::Response &res) {

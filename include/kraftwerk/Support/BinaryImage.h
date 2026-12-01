@@ -107,6 +107,9 @@ public:
   /// static and dynamic function symbols; PE exports, non-chained .pdata
   /// entries and the entry point.
   const std::vector<uint64_t> &functions() const { return funcs; }
+  /// Adds a function start (and a name if the address has no symbol);
+  /// true if the start is new.
+  bool addFunctionStart(uint64_t addr, llvm::StringRef name);
 
 private:
   Arch archKind = Arch::Unknown;
@@ -126,8 +129,6 @@ private:
   uint64_t entry = 0;
 
   const Segment *segmentFor(uint64_t addr) const;
-  /// Adds a function start (and a name if the address has no symbol).
-  bool addFunctionStart(uint64_t addr, llvm::StringRef name);
   static void addPEFunctions(BinaryImage &img,
                              const llvm::object::COFFObjectFile &coff);
 };
