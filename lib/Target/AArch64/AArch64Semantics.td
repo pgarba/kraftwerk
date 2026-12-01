@@ -299,3 +299,143 @@ def : Sem<["FMOVWSr", "FMOVSWr", "FMOVXDr", "FMOVDXr"], [(set (op 0), (op 1))]>;
 def : Sem<["CNTv8i8", "CNTv16i8"],
           [(set (op 0), (lanes 8, $x, (op 1), (ctpop $x)))]>;
 def : Sem<["ADDVv8i8v", "ADDVv16i8v"], [(set (op 0), (hadd 8, (op 1)))]>;
+
+//===--- System calls ------------------------------------------------------===//
+
+// Linux/Android: mach.syscall(x8; x0-x5) -> x0, memory; other registers
+// are preserved by the kernel.
+def : Sem<["SVC"], [(svc 0)]>;
+
+//===--- LSE atomics (single-threaded semantics) ---------------------------===//
+
+// Operands: Rt (old value out; xzr for the st* forms), Rs, Rn. The value is
+// read, combined with Rs at the access width and written back; Rt gets the
+// old value zero-extended. Acquire/release variants (A, L, AL) behave the
+// same in a single thread.
+multiclass RMWWidth<string name, string w, int nb, dag expr> {
+  foreach o = ["", "A", "L", "AL"] in
+    def : Sem<[name#o#w], [(bind $old, (load nb, (op 2))),
+                           (bind $s, (trunc nb, (op 1))),
+                           (store (op 2), expr),
+                           (set (op 0), (zextto 0, $old))]>;
+}
+multiclass RMW<string name, dag expr> {
+  defm : RMWWidth<name, "X", 64, expr>;
+  defm : RMWWidth<name, "W", 32, expr>;
+  defm : RMWWidth<name, "H", 16, expr>;
+  defm : RMWWidth<name, "B", 8, expr>;
+}
+defm : RMW<"SWP", (id $s)>;
+defm : RMW<"LDADD", (add $old, $s)>;
+defm : RMW<"LDCLR", (and $old, (not $s))>;
+defm : RMW<"LDEOR", (xor $old, $s)>;
+defm : RMW<"LDSET", (or $old, $s)>;
+defm : RMW<"LDSMAX", (smax $old, $s)>;
+defm : RMW<"LDSMIN", (smin $old, $s)>;
+defm : RMW<"LDUMAX", (umax $old, $s)>;
+defm : RMW<"LDUMIN", (umin $old, $s)>;
+
+// Compare and swap: Rs (old value out), Rs (expected), Rt (new), Rn. The
+// store writes the old value back when the comparison fails (the same
+// memory contents in a single thread).
+multiclass CASWidth<string w, int nb> {
+  foreach o = ["", "A", "L", "AL"] in
+    def : Sem<["CAS"#o#w], [(bind $old, (load nb, (op 3))),
+                            (bind $hit, (eq $old, (trunc nb, (op 1)))),
+                            (store (op 3), (select $hit, (trunc nb, (op 2)),
+                                                   $old)),
+                            (set (op 0), (zextto 0, $old))]>;
+}
+defm : CASWidth<"X", 64>;
+defm : CASWidth<"W", 32>;
+defm : CASWidth<"H", 16>;
+defm : CASWidth<"B", 8>;
+
+//===--- Scalar floating point (FPCR = 0) ----------------------------------===//
+
+// Arithmetic rounds to nearest even; NaN payloads follow the host where
+// they differ (the difftest compares NaN results as NaN).
+multiclass FPType<string t, int w> {
+  def : Sem<["FADD"#t#"rr"], [(set (op 0), (fadd (op 1), (op 2)))]>;
+  def : Sem<["FSUB"#t#"rr"], [(set (op 0), (fsub (op 1), (op 2)))]>;
+  def : Sem<["FMUL"#t#"rr"], [(set (op 0), (fmul (op 1), (op 2)))]>;
+  def : Sem<["FDIV"#t#"rr"], [(set (op 0), (fdiv (op 1), (op 2)))]>;
+  def : Sem<["FNMUL"#t#"rr"], [(set (op 0), (fneg (fmul (op 1), (op 2))))]>;
+  def : Sem<["FMIN"#t#"rr"], [(set (op 0), (fmina (op 1), (op 2)))]>;
+  def : Sem<["FMAX"#t#"rr"], [(set (op 0), (fmaxa (op 1), (op 2)))]>;
+  def : Sem<["FMINNM"#t#"rr"], [(set (op 0), (fminnm (op 1), (op 2)))]>;
+  def : Sem<["FMAXNM"#t#"rr"], [(set (op 0), (fmaxnm (op 1), (op 2)))]>;
+  def : Sem<["FSQRT"#t#"r"], [(set (op 0), (fsqrt (op 1)))]>;
+  def : Sem<["FABS"#t#"r"], [(set (op 0), (fabs (op 1)))]>;
+  def : Sem<["FNEG"#t#"r"], [(set (op 0), (fneg (op 1)))]>;
+  // Fused: one rounding; negating an operand is exact.
+  def : Sem<["FMADD"#t#"rrr"], [(set (op 0), (fma (op 1), (op 2), (op 3)))]>;
+  def : Sem<["FMSUB"#t#"rrr"],
+            [(set (op 0), (fma (fneg (op 1)), (op 2), (op 3)))]>;
+  def : Sem<["FNMADD"#t#"rrr"],
+            [(set (op 0), (fma (fneg (op 1)), (op 2), (fneg (op 3))))]>;
+  def : Sem<["FNMSUB"#t#"rrr"],
+            [(set (op 0), (fma (op 1), (op 2), (fneg (op 3))))]>;
+  // Compares set NZCV (fcmpe only differs in signalling on quiet NaNs).
+  def : Sem<["FCMP"#t#"rr", "FCMPE"#t#"rr"], [(fcmpnzcv (op 0), (op 1))]>;
+  def : Sem<["FCMP"#t#"ri", "FCMPE"#t#"ri"], [(fcmpnzcv (op 0), (cst 0, w))]>;
+  def : Sem<["FCCMP"#t#"rr", "FCCMPE"#t#"rr"],
+            [(fccmp (cond 3), (op 0), (op 1), 2)]>;
+  def : Sem<["FCSEL"#t#"rrr"], [(set (op 0), (select (cond 3), (op 1), (op 2)))]>;
+  def : Sem<["FMOV"#t#"r"], [(set (op 0), (op 1))]>;
+  def : Sem<["FMOV"#t#"i"], [(set (op 0), (fpimm 1, w))]>;
+  def : Sem<["FRINTN"#t#"r"], [(set (op 0), (frint 0, (op 1)))]>;
+  def : Sem<["FRINTM"#t#"r"], [(set (op 0), (frint 1, (op 1)))]>;
+  def : Sem<["FRINTP"#t#"r"], [(set (op 0), (frint 2, (op 1)))]>;
+  def : Sem<["FRINTZ"#t#"r"], [(set (op 0), (frint 3, (op 1)))]>;
+  def : Sem<["FRINTA"#t#"r"], [(set (op 0), (frint 4, (op 1)))]>;
+  // frintx/frinti use the FPCR mode: nearest even.
+  def : Sem<["FRINTX"#t#"r", "FRINTI"#t#"r"], [(set (op 0), (frint 0, (op 1)))]>;
+  def : Sem<["FABD"#w], [(set (op 0), (fabs (fsub (op 1), (op 2))))]>;
+}
+defm : FPType<"S", 32>;
+defm : FPType<"D", 64>;
+
+// Precision conversions (FCVT<dst><src>r).
+def : Sem<["FCVTDSr", "FCVTDHr"], [(set (op 0), (fpconv 64, (op 1)))]>;
+def : Sem<["FCVTSDr", "FCVTSHr"], [(set (op 0), (fpconv 32, (op 1)))]>;
+def : Sem<["FCVTHSr", "FCVTHDr"], [(set (op 0), (fpconv 16, (op 1)))]>;
+
+// Float -> integer: FCVT<mode><S|U>U<W|X><S|D>r, saturating, NaN -> 0;
+// fixed point FCVTZ<S|U>S<W|X><S|D>ri. Integer -> float: <S|U>CVTFU<W|X>
+// <S|D>ri, fixed point <S|U>CVTFS<W|X><S|D>ri.
+multiclass FPToInt<string m, int mode> {
+  foreach src = ["S", "D"] in {
+    def : Sem<["FCVT"#m#"SUW"#src#"r"], [(set (op 0), (fcvtint 32, 1, mode, (op 1)))]>;
+    def : Sem<["FCVT"#m#"SUX"#src#"r"], [(set (op 0), (fcvtint 64, 1, mode, (op 1)))]>;
+    def : Sem<["FCVT"#m#"UUW"#src#"r"], [(set (op 0), (fcvtint 32, 0, mode, (op 1)))]>;
+    def : Sem<["FCVT"#m#"UUX"#src#"r"], [(set (op 0), (fcvtint 64, 0, mode, (op 1)))]>;
+  }
+}
+defm : FPToInt<"N", 0>;
+defm : FPToInt<"M", 1>;
+defm : FPToInt<"P", 2>;
+defm : FPToInt<"Z", 3>;
+defm : FPToInt<"A", 4>;
+foreach src = ["S", "D"] in {
+  def : Sem<["FCVTZSSW"#src#"ri"], [(set (op 0), (fcvtintfixed 32, 1, (op 1), 2))]>;
+  def : Sem<["FCVTZSSX"#src#"ri"], [(set (op 0), (fcvtintfixed 64, 1, (op 1), 2))]>;
+  def : Sem<["FCVTZUSW"#src#"ri"], [(set (op 0), (fcvtintfixed 32, 0, (op 1), 2))]>;
+  def : Sem<["FCVTZUSX"#src#"ri"], [(set (op 0), (fcvtintfixed 64, 0, (op 1), 2))]>;
+}
+multiclass IntToFP<string d, int fw> {
+  foreach s = ["W", "X"] in {
+    def : Sem<["SCVTFU"#s#d#"ri"], [(set (op 0), (itofp fw, 1, (op 1)))]>;
+    def : Sem<["UCVTFU"#s#d#"ri"], [(set (op 0), (itofp fw, 0, (op 1)))]>;
+    def : Sem<["SCVTFS"#s#d#"ri"], [(set (op 0), (itofpfixed fw, 1, (op 1), 2))]>;
+    def : Sem<["UCVTFS"#s#d#"ri"], [(set (op 0), (itofpfixed fw, 0, (op 1), 2))]>;
+  }
+}
+defm : IntToFP<"S", 32>;
+defm : IntToFP<"D", 64>;
+
+// Moves between general and the upper half of vector registers, and h.
+def : Sem<["FMOVDXHighr"], [(set (op 0), (slice (op 1), 64, 64))]>;
+def : Sem<["FMOVXDHighr"], [(set (op 0), (concat (op 1), (slice (op 0), 0, 64)))]>;
+def : Sem<["FMOVWHr", "FMOVXHr"], [(set (op 0), (trunc 16, (op 1)))]>;
+def : Sem<["FMOVHWr", "FMOVHXr"], [(set (op 0), (zextto 0, (op 1)))]>;

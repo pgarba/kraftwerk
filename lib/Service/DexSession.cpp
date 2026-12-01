@@ -340,7 +340,8 @@ DexSession::View DexSession::view(const std::string &sym, const std::string &kin
             for (llvm::StringRef l : llvm::split(comment, '\n'))
               os << "// " << l << "\n";
           for (auto f : out->getOps<mlir::func::FuncOp>())
-            jir::printPseudoJava(f, os, names.empty() ? nullptr : &names);
+            jir::printPseudoJava(f, os, names.empty() ? nullptr : &names,
+                                 /*markDecrypted=*/deobfuscate);
         }
       }
     }
@@ -348,8 +349,54 @@ DexSession::View DexSession::view(const std::string &sym, const std::string &kin
     v.error = "unknown view " + kind;
   }
   os.flush();
+  markDecrypted(v, kind);
   cache[key] = v;
   return v;
+}
+
+/// Where the decrypted strings are: the pseudo-Java printer's markers, the
+/// JNI C printer's `// decrypted by M: "..."` comments, and in jir the
+/// const_string ops that carry `jir.decrypted`.
+void DexSession::markDecrypted(View &v, const std::string &kind) {
+  if (kind == "java") {
+    for (jir::DecryptedMark &m : jir::extractDecryptedMarks(v.text))
+      v.marks.push_back({m.line, m.col, m.len, m.method, m.literal});
+    return;
+  }
+  if (kind != "jni" && kind != "jir")
+    return;
+  unsigned lineNo = 0;
+  for (llvm::StringRef l : llvm::split(v.text, '\n')) {
+    ++lineNo;
+    View::Mark m;
+    m.line = lineNo;
+    if (kind == "jni") {
+      size_t at = l.find("// decrypted by ");
+      if (at == llvm::StringRef::npos)
+        continue;
+      llvm::StringRef rest = l.drop_front(at + 16);
+      size_t colon = rest.find(": \"");
+      if (colon == llvm::StringRef::npos)
+        continue;
+      m.method = rest.take_front(colon).str();
+      m.col = unsigned(at + 16 + colon + 2);
+      m.len = unsigned(l.size() - m.col);
+    } else {
+      size_t at = l.find("jir.decrypted = \"");
+      if (at == llvm::StringRef::npos)
+        continue;
+      llvm::StringRef rest = l.drop_front(at + 17);
+      m.method = rest.take_front(rest.find('"')).str();
+      size_t q = l.find('"');
+      if (q == llvm::StringRef::npos || q >= at)
+        continue;
+      size_t q2 = l.find("\" ", q + 1);
+      m.col = unsigned(q);
+      m.len = unsigned((q2 == llvm::StringRef::npos ? at : q2 + 1) - q);
+    }
+    m.literal = l.substr(m.col, m.len).str();
+    v.marks.push_back(std::move(m));
+  }
 }
 
 void DexSession::buildIndex() {

@@ -250,6 +250,23 @@ def Mach_CallOp : Mach_Op<"call"> {
       "$target `(` $args `)` attr-dict `:` functional-type($args, $results)";
 }
 
+def Mach_SyscallOp : Mach_Op<"syscall"> {
+  let summary = "system call with a register ABI";
+  let description = [{
+    A system call: the kernel reads the call number and the argument
+    registers, may read and write memory, and returns one register; every
+    other register is preserved (the Linux/Android AArch64 `svc #0` ABI:
+    number in x8, arguments x0-x5, result x0). Only the result and the new
+    memory state are defined here, so lifted code keeps everything else.
+    Lowers to `i64 __kraftwerk_syscall(i64 number, i64 args...)`, which the
+    embedder provides.
+  }];
+  let arguments = (ins I64:$number, Variadic<I64>:$args, Mach_MemType:$mem);
+  let results = (outs I64:$result, Mach_MemType:$memOut);
+  let assemblyFormat =
+      "$number `(` $args `)` `,` $mem attr-dict `:` type($args)";
+}
+
 //===----------------------------------------------------------------------===//
 // Opaque machine queries
 //===----------------------------------------------------------------------===//

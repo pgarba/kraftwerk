@@ -66,3 +66,20 @@ def zextto  : SemOp<"zextto">;    // (zextto N, V): zext/trunc to op N width
 def sextto  : SemOp<"sextto">;    // (sextto N, V)
 def zextw   : SemOp<"zextw">;     // (zextw V): zext to the data width
 def shcount : SemOp<"shcount">;   // (shcount V): V mod data width
+def svc     : StmtOp<"svc">;      // (svc N): system call, imm N must be 0
+def id      : SemOp<"id">;        // (id V): V (an expression parameter)
+
+// Floating point (FPCR = 0). Scalar ops on bit patterns of s/d registers.
+def fmina    : SemOp<"fminA">;     // NaN-propagating, -0 < +0
+def fmaxa    : SemOp<"fmaxA">;
+def fminnm   : SemOp<"fminnm">;    // quiet NaN loses against a number
+def fmaxnm   : SemOp<"fmaxnm">;
+def fabs     : SemOp<"fabs">;
+def frint    : SemOp<"frint">;     // (frint MODE, F): 0 N, 1 M, 2 P, 3 Z, 4 A
+def fcvtint  : SemOp<"fcvtInt">;   // (fcvtint W, SIGNED, MODE, F): saturating
+def fcvtintfixed : SemOp<"fcvtIntFixed">; // (fcvtintfixed W, SIGNED, F, N)
+def itofp    : SemOp<"itofp">;     // (itofp FW, SIGNED, V)
+def itofpfixed : SemOp<"itofpFixed">;  // (itofpfixed FW, SIGNED, V, N)
+def fpimm    : SemOp<"fpimm">;     // (fpimm N, W): fmov #imm
+def fcmpnzcv : StmtOp<"fcmpNZCV">; // (fcmpnzcv A, B)
+def fccmp    : StmtOp<"fccmp">;    // (fccmp COND, A, B, N)

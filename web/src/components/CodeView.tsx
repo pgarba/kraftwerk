@@ -43,6 +43,37 @@ function highlightField(addrs: string[]) {
   });
 }
 
+/** A range to mark: 1-based line, byte column and length (UTF-8, as the
+ *  server counts), with a tooltip. */
+export interface TextMark { line: number; col: number; len: number; title: string; className?: string }
+
+/** UTF-16 offset in `s` of UTF-8 byte offset `bytes`. */
+function charOffset(s: string, bytes: number): number {
+  let b = 0, i = 0;
+  while (i < s.length && b < bytes) {
+    const cp = s.codePointAt(i)!;
+    b += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    i += cp >= 0x10000 ? 2 : 1;
+  }
+  return i;
+}
+
+function markDecorations(marks: TextMark[]): Extension {
+  return EditorView.decorations.compute([], (state) => {
+    const b = new RangeSetBuilder<Decoration>();
+    const sorted = [...marks].sort((x, y) => x.line - y.line || x.col - y.col);
+    for (const m of sorted) {
+      if (m.line < 1 || m.line > state.doc.lines) continue;
+      const line = state.doc.line(m.line);
+      const from = line.from + charOffset(line.text, m.col);
+      const to = line.from + charOffset(line.text, m.col + m.len);
+      if (to <= from) continue;
+      b.add(from, to, Decoration.mark({ class: m.className ?? 'cm-text-mark', attributes: { title: m.title } }));
+    }
+    return b.finish();
+  });
+}
+
 export interface CodeViewProps {
   text: string;
   addrs?: string[];
@@ -50,9 +81,10 @@ export interface CodeViewProps {
   highlight?: string | null;     // hex address
   onAddrClick?: (hex: string) => void;
   showLineNumbers?: boolean;
+  marks?: TextMark[];
 }
 
-export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true }: CodeViewProps) {
+export function CodeView({ text, addrs, language, highlight, onAddrClick, showLineNumbers = true, marks }: CodeViewProps) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const clickRef = useRef(onAddrClick);
@@ -107,13 +139,14 @@ export function CodeView({ text, addrs, language, highlight, onAddrClick, showLi
         },
       }));
     }
+    if (marks?.length) exts.push(markDecorations(marks));
     exts.push(foldGutter());
     const v = new EditorView({ state: EditorState.create({ doc: text, extensions: exts }), parent: host.current });
     view.current = v;
     if (highlight) v.dispatch({ effects: setHighlight.of(highlight) });
     return () => { v.destroy(); view.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, addrs, language, showLineNumbers]);
+  }, [text, addrs, language, showLineNumbers, marks]);
 
   useEffect(() => {
     const v = view.current;

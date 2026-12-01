@@ -51,8 +51,26 @@ mlir::LogicalResult translateToLLVMIR(mlir::ModuleOp input, llvm::LLVMContext &l
 /// Prints a function as structured Java-like pseudocode. `names` (optional):
 /// user names for class descriptors, methods "Lc;->m(..)R" and fields
 /// "Lc;->f:T", printed instead of the names in the DEX.
+/// With `markDecrypted`, string literals the deobfuscator decrypted
+/// (ConstStringOp with `jir.decrypted`) are wrapped in in-band markers
+/// (see extractDecryptedMarks).
 void printPseudoJava(mlir::func::FuncOp f, llvm::raw_ostream &os,
-                     const llvm::StringMap<std::string> *names = nullptr);
+                     const llvm::StringMap<std::string> *names = nullptr,
+                     bool markDecrypted = false);
+
+/// In-band markers around a decrypted literal:
+///   kMarkBegin LITERAL kMarkMid DECRYPTOR-METHOD kMarkEnd
+constexpr char kMarkBegin = '\x01', kMarkMid = '\x02', kMarkEnd = '\x03';
+
+/// A decrypted string literal in printed text: 1-based line, 0-based
+/// column and length in bytes of the literal, and the decryptor method.
+struct DecryptedMark {
+  unsigned line = 0, col = 0, len = 0;
+  std::string method, literal;
+};
+
+/// Removes the markers from `text` and returns where the literals are.
+std::vector<DecryptedMark> extractDecryptedMarks(std::string &text);
 
 } // namespace kraftwerk::jir
 

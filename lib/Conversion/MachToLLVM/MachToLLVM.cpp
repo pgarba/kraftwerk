@@ -154,6 +154,25 @@ const X86Intrinsic kX86Intrinsics[] = {
     {"pcmpestrm", "llvm.x86.sse42.pcmpestrm128", "b:bibi8"},
 };
 
+/// mach.syscall: `__kraftwerk_syscall(number, args...)`; memory is the one
+/// real memory, so the new state is the old one.
+struct SyscallLowering : ConvertOpToLLVMPattern<SyscallOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(SyscallOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Value> args{adaptor.getNumber()};
+    args.append(adaptor.getArgs().begin(), adaptor.getArgs().end());
+    SmallVector<Type> argTys(ValueRange(args).getTypes());
+    auto i64 = rewriter.getI64Type();
+    auto fn = getOrDeclare(rewriter, op, "__kraftwerk_syscall",
+                           LLVM::LLVMFunctionType::get(i64, argTys));
+    auto call = LLVM::CallOp::create(rewriter, op.getLoc(), fn, args);
+    rewriter.replaceOp(op, ValueRange{call.getResult(), adaptor.getMem()});
+    return success();
+  }
+};
+
 struct OpaqueLowering : ConvertOpToLLVMPattern<OpaqueOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
   LogicalResult
@@ -424,6 +443,7 @@ struct ConvertMachToLLVMPass
     populateFuncToLLVMConversionPatterns(converter, patterns);
     patterns.add<LoadLowering, StoreLowering, UndefLowering,
                  JumpIndirectLowering, TrapLowering, OpaqueLowering,
+                 SyscallLowering,
                  BitcastLowering>(converter);
     if (callBridge)
       patterns.add<CallBridgeLowering>(converter);

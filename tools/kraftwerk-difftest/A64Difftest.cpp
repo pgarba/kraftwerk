@@ -10,7 +10,9 @@
 // from the same random state: x0-x30, sp, NZCV, v0-v31, tpidr_el0, the
 // stack and a scratch buffer must match. ARGKINDS apply to x0-x7 (`any`,
 // `small` 0..63, `edge` mostly flag-boundary values, `ptr` into the scratch
-// buffer, `0xADDR` that value, e.g. a function pointer). Image segments, stack and
+// buffer, `0xADDR` that value, e.g. a function pointer); `d`/`s` give the
+// next of v0-v7 a double/float; a `nan` entry makes
+// NaN results compare equal whatever their payload. Image segments, stack and
 // scratch are mapped at the same addresses in this process and in Unicorn
 // (uc_mem_map_ptr), so lifted loads and stores see the same memory.
 //
@@ -47,6 +49,7 @@
 
 #include <csetjmp>
 #include <csignal>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -90,6 +93,30 @@ std::string hex16(const uint8_t *p) {
   return s;
 }
 
+/// Both values are NaN at the same float width in their low bits and the
+/// bits above agree: NaN payloads are not modelled (the host's rules apply
+/// where Arm's differ).
+bool sameUpToNaN(const uint8_t *a, const uint8_t *b) {
+  auto bits = [](const uint8_t *p, unsigned bytes) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, bytes);
+    return v;
+  };
+  for (unsigned w : {2u, 4u, 8u}) {
+    if (std::memcmp(a + w, b + w, 16 - w))
+      continue;
+    uint64_t x = bits(a, w), y = bits(b, w);
+    unsigned ew = w == 2 ? 5 : w == 4 ? 8 : 11, fw = 8 * w - ew - 1;
+    auto isNaN = [&](uint64_t v) {
+      uint64_t e = (v >> fw) & ((1ull << ew) - 1);
+      return e == (1ull << ew) - 1 && (v & ((1ull << fw) - 1));
+    };
+    if (isNaN(x) && isNaN(y))
+      return true;
+  }
+  return false;
+}
+
 jmp_buf *unresolvedExit = nullptr;
 uint64_t unresolvedTarget = 0;
 
@@ -127,6 +154,25 @@ void onLiftedFault(int sig) {
 class Harness;
 Harness *activeHarness = nullptr;
 void kraftwerkA64CallState(uint64_t target, uint8_t *buf);
+
+/// The difftest's fake kernel, the same for both runs: x0 = a mix of the
+/// number and the arguments; `read` (63) also stores that value at x1 when
+/// x1 points into the scratch buffer (memory effects must be ordered right).
+uint64_t fakeScratchLo = 0, fakeScratchHi = 0;
+uint64_t fakeSyscall(uint64_t nr, const uint64_t a[6]) {
+  uint64_t r = nr * 0x9e3779b97f4a7c15ull;
+  for (unsigned i = 0; i < 6; ++i)
+    r = (r ^ a[i]) * 0x100000001b3ull + i;
+  if (nr == 63 && a[1] >= fakeScratchLo && a[1] <= fakeScratchHi - 8)
+    std::memcpy(reinterpret_cast<void *>(a[1]), &r, 8);
+  return r;
+}
+extern "C" uint64_t kraftwerkA64Syscall(uint64_t nr, uint64_t a0, uint64_t a1,
+                                       uint64_t a2, uint64_t a3, uint64_t a4,
+                                       uint64_t a5) {
+  uint64_t a[6] = {a0, a1, a2, a3, a4, a5};
+  return fakeSyscall(nr, a);
+}
 
 struct Jitted {
   std::unique_ptr<mlir::ExecutionEngine> engine;
@@ -189,6 +235,9 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
     map[interner("__kraftwerk_call_state")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkA64CallState),
         JITSymbolFlags::Exported};
+    map[interner("__kraftwerk_syscall")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64Syscall),
+        JITSymbolFlags::Exported};
     map[interner("__kraftwerk_jump_indirect")] = {
         orc::ExecutorAddr::fromPtr(&kraftwerkA64JumpIndirect),
         JITSymbolFlags::Exported};
@@ -247,6 +296,21 @@ public:
         }
     stack = allocBoth(kStackSize);
     scratch = allocBoth(kScratchSize);
+    fakeScratchLo = scratch;
+    fakeScratchHi = scratch + kScratchSize;
+    // svc #0 runs the fake kernel (the lifted code calls the same one).
+    uc_hook intr;
+    uc_hook_add(
+        uc, &intr, UC_HOOK_INTR,
+        (void *)+[](uc_engine *u, uint32_t intno, void *) {
+          uint64_t a[6], nr;
+          for (unsigned i = 0; i < 6; ++i)
+            uc_reg_read(u, UC_ARM64_REG_X0 + i, &a[i]);
+          uc_reg_read(u, UC_ARM64_REG_X8, &nr);
+          uint64_t r = fakeSyscall(nr, a);
+          uc_reg_write(u, UC_ARM64_REG_X0, &r);
+        },
+        nullptr, 1, 0);
     return stack && scratch;
   }
 
@@ -277,6 +341,7 @@ public:
   Outcome trial(uint64_t entry, void (*lifted)(void *),
                 ArrayRef<std::string> argKinds, unsigned n, bool formsMode,
                 bool keepLr = true) {
+    bool nanTolerant = formsMode || llvm::is_contained(argKinds, "nan");
     State in{};
     for (auto &x : in.x)
       x = rng();
@@ -286,20 +351,68 @@ public:
       for (auto &b : v)
         b = rng();
     in.tpidr = scratch + kScratchSize / 4;
-    if (formsMode)
+    if (formsMode) {
       randomizeForForms(in);
-    for (size_t i = 0; i < argKinds.size() && i < 8; ++i) {
+      // FP edge values in a third of the vector registers: signed zeros,
+      // infinities, NaNs, halves (rounding ties), integer boundaries.
+      static const double dEdges[] = {
+          0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, 1e300, -1e300,
+          INFINITY, -INFINITY, NAN, 2147483647.0, 2147483648.0,
+          -2147483648.0, -2147483649.0, 4294967295.0, 4294967296.0,
+          9223372036854775807.0, -9223372036854775808.0,
+          18446744073709551616.0, 1e-310, 3.0e9, -0.75};
+      for (auto &v : in.v) {
+        unsigned k = rng() % 6;
+        if (k >= 2)
+          continue;
+        double d = dEdges[rng() % std::size(dEdges)];
+        if (k == 0) {
+          std::memcpy(v, &d, 8);
+        } else {
+          float f = float(d);
+          std::memcpy(v, &f, 4);
+        }
+      }
+    }
+    // Integer kinds fill x0-x7 in order, `d`/`s` (a double/float in
+    // [-1000, 1000) or an edge value) fill v0-v7 in order.
+    unsigned xi = 0, vi = 0;
+    for (size_t i = 0; i < argKinds.size(); ++i) {
+      StringRef k = argKinds[i];
+      if (k == "nan")
+        continue;
+      if (k == "d" || k == "s") {
+        if (vi >= 8)
+          continue;
+        static const double fedges[] = {0.0, -0.0, 0.5, -2.5, INFINITY, NAN,
+                                        2147483648.0, 1e20, -1e-40};
+        double d = rng() % 5 ? (double(int64_t(rng() % 2000000)) - 1e6) /
+                                   1000.0
+                             : fedges[rng() % std::size(fedges)];
+        std::memset(in.v[vi], 0, 16);
+        if (k == "d") {
+          std::memcpy(in.v[vi], &d, 8);
+        } else {
+          float f = float(d);
+          std::memcpy(in.v[vi], &f, 4);
+        }
+        ++vi;
+        continue;
+      }
+      if (xi >= 8)
+        continue;
       static const uint64_t edgeArgs[] = {
           0, 1, ~0ull, 0x7fffffffffffffffull, 0x8000000000000000ull,
           0x7fffffff, 0x80000000, 0xffffffff, 0x100000000ull, 2};
-      if (argKinds[i] == "small")
-        in.x[i] = rng() % 64;
-      else if (StringRef(argKinds[i]).starts_with("0x"))
-        StringRef(argKinds[i]).drop_front(2).getAsInteger(16, in.x[i]);
-      else if (argKinds[i] == "edge")
-        in.x[i] = rng() % 4 ? edgeArgs[rng() % std::size(edgeArgs)] : rng();
-      else if (argKinds[i] == "ptr")
-        in.x[i] = scratch + kScratchSize / 2 + 8 * (rng() % 64);
+      uint64_t &x = in.x[xi++];
+      if (k == "small")
+        x = rng() % 64;
+      else if (k.starts_with("0x"))
+        k.drop_front(2).getAsInteger(16, x);
+      else if (k == "edge")
+        x = rng() % 4 ? edgeArgs[rng() % std::size(edgeArgs)] : rng();
+      else if (k == "ptr")
+        x = scratch + kScratchSize / 2 + 8 * (rng() % 64);
     }
     uint64_t sp = (stack + kStackSize / 2) & ~uint64_t(15);
     in.x[kSpIdx] = sp;
@@ -426,7 +539,8 @@ public:
                                   flagNames[i], out.flags[i] & 1, hw.flags[i])
                               .str());
     for (unsigned i = 0; i < kNumVRegs; ++i)
-      if (live[kVIdx0 + i] && std::memcmp(out.v[i], hw.v[i], 16))
+      if (live[kVIdx0 + i] && std::memcmp(out.v[i], hw.v[i], 16) &&
+          !(nanTolerant && sameUpToNaN(out.v[i], hw.v[i])))
         return mismatch(formatv("trial {0}: v{1} lifted={2} hw={3}", n, i,
                                 hex16(out.v[i]), hex16(hw.v[i]))
                             .str());
@@ -673,6 +787,12 @@ int kraftwerk::runA64Forms(mlir::MLIRContext &ctx, const A64Options &o) {
     // ldxr/stxr loop, where it succeeds. Tested in function mode instead.
     if (StringRef(name).starts_with("STXR") ||
         StringRef(name).starts_with("STLXR"))
+      return;
+    // Unicorn (QEMU 5) computes narrow (w/h/b) LDSMAX/LDSMIN wrongly;
+    // qemu-aarch64 agrees with the semantics (test/Lift/aarch64-qemu.test).
+    if ((StringRef(name).starts_with("LDSMAX") ||
+         StringRef(name).starts_with("LDSMIN")) &&
+        !StringRef(name).ends_with("X"))
       return;
     // Branch targets must lie in the page of rets.
     if (auto t = dec.branchTarget(inst, kAt))

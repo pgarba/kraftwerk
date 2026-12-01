@@ -44,6 +44,9 @@ using namespace kraftwerk::jir;
 
 namespace {
 
+/// Mark decrypted string literals (printPseudoJava's `markDecrypted`).
+thread_local bool markDecrypted = false;
+
 /// User names (project database) for the printer running on this thread:
 /// class descriptors, methods "Lc;->m(..)R" and fields "Lc;->f:T".
 thread_local const llvm::StringMap<std::string> *userNames = nullptr;
@@ -693,7 +696,14 @@ std::string Printer::exprOf(Operation *op, int &prec) {
       .Case([&](DivOp o) { return bin(o.getRem() ? "%" : "/", 3); })
       .Case([&](NullOp) { return std::string("null"); })
       .Case([&](RefEqOp o) { prec = 7; return expr(o.getLhs(), 6) + " == " + expr(o.getRhs(), 6); })
-      .Case([&](ConstStringOp o) { return javaString(o.getValue()); })
+      .Case([&](ConstStringOp o) {
+        std::string lit = javaString(o.getValue());
+        if (markDecrypted)
+          if (auto by = o->getAttrOfType<StringAttr>("jir.decrypted"))
+            return std::string(1, kMarkBegin) + lit + kMarkMid +
+                   by.getValue().str() + kMarkEnd;
+        return lit;
+      })
       .Case([&](ConstClassOp o) { return javaType(o.getType()) + ".class"; })
       .Case([&](NewOp o) { return "new " + javaType(o.getType()) + "()"; })
       .Case([&](NewArrayOp o) {
@@ -1389,9 +1399,53 @@ void Printer::print() {
 } // namespace
 
 void kraftwerk::jir::printPseudoJava(func::FuncOp f, llvm::raw_ostream &os,
-                                     const llvm::StringMap<std::string> *names) {
+                                     const llvm::StringMap<std::string> *names,
+                                     bool mark) {
   const llvm::StringMap<std::string> *saved = userNames;
+  bool savedMark = markDecrypted;
   userNames = names;
+  markDecrypted = mark;
   Printer(f, os).print();
   userNames = saved;
+  markDecrypted = savedMark;
+}
+
+std::vector<DecryptedMark>
+kraftwerk::jir::extractDecryptedMarks(std::string &text) {
+  std::vector<DecryptedMark> marks;
+  std::string out;
+  out.reserve(text.size());
+  unsigned line = 1, col = 0;
+  for (size_t i = 0; i < text.size();) {
+    char c = text[i];
+    if (c == kMarkBegin) {
+      size_t mid = text.find(kMarkMid, i + 1);
+      size_t end = mid == std::string::npos ? mid : text.find(kMarkEnd, mid + 1);
+      if (end == std::string::npos) { // malformed: drop the marker
+        ++i;
+        continue;
+      }
+      DecryptedMark m;
+      m.line = line;
+      m.col = col;
+      m.literal = text.substr(i + 1, mid - i - 1);
+      m.len = unsigned(m.literal.size());
+      m.method = text.substr(mid + 1, end - mid - 1);
+      out += m.literal;
+      col += m.len; // literals are on one line (escaped)
+      marks.push_back(std::move(m));
+      i = end + 1;
+      continue;
+    }
+    out += c;
+    if (c == '\n') {
+      ++line;
+      col = 0;
+    } else {
+      ++col;
+    }
+    ++i;
+  }
+  text = std::move(out);
+  return marks;
 }

@@ -75,7 +75,7 @@ export interface State {
   summaries: Map<string, Summary>;
   analysis: AnalysisStatus | null;
   naming: NamingStatus | null;
-  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll'; addr?: bigint };
+  dialog: null | { kind: 'open' | 'goto' | 'rename' | 'comment' | 'loader' | 'agentSettings' | 'nameAll' | 'nameAllDex'; addr?: bigint };
 }
 
 const savedTheme = (() => {
@@ -404,6 +404,8 @@ export function argText(s: Summary | undefined): string {
 }
 
 let namingTimer: number | undefined;
+/** Set by the DEX panes: reloads class/method names (DEX naming job). */
+export const namingHooks: { dex?: () => Promise<void> } = {};
 let lastRenamed = -1;
 
 /** Polls the agent's naming job; refreshes names as they arrive. */
@@ -413,9 +415,13 @@ export function pollNaming() {
     setState({ naming: n });
     if ((n.renamed ?? 0) !== lastRenamed) {
       lastRenamed = n.renamed ?? 0;
-      await refreshAnnotations();
-      await refreshFunctions();
-      await refreshSummaries();
+      if (getState().session?.kind === 'dex') {
+        await namingHooks.dex?.();
+      } else {
+        await refreshAnnotations();
+        await refreshFunctions();
+        await refreshSummaries();
+      }
     }
     if (n.running) namingTimer = window.setTimeout(pollNaming, 1000);
     else if (n.phase) setStatus(`naming ${n.phase}: ${n.renamed} renamed, ${n.failed} failed, ${n.skipped} skipped of ${n.total}${n.error ? ' — ' + n.error : ''}`);

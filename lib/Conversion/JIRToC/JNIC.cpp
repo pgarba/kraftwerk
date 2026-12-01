@@ -719,6 +719,24 @@ bool FuncEmitter::emitOp(Operation *op) {
         return true;
       })
       .Case([&](ConstStringOp o) {
+        // Decrypted by the deobfuscator: say so, with the text (the data
+        // below is UTF-16 code units).
+        if (auto by = o->getAttrOfType<StringAttr>("jir.decrypted")) {
+          std::string shown;
+          for (char ch : o.getValue().take_front(120)) {
+            if (ch == '\n')
+              shown += "\\n";
+            else if (ch == '"' || ch == '\\')
+              shown += std::string("\\") + ch;
+            else if ((unsigned char)ch < 0x20)
+              shown += ' ';
+            else
+              shown += ch;
+          }
+          if (o.getValue().size() > 120)
+            shown += "...";
+          line("// decrypted by " + by.getValue().str() + ": \"" + shown + "\"");
+        }
         std::u16string u16 = kraftwerk::dex::wtf8ToUtf16(o.getValue());
         std::string arr = global("jobject", "s");
         std::string data = "static const jchar " + arr + "_d[] = {";

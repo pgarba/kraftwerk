@@ -1,0 +1,9 @@
+# Where Unicorn (QEMU 5) is wrong, a newer qemu-aarch64 decides. Narrow
+# LDSMAX/LDSMIN: signed max of the bytes -128 and 1 is 1 (Unicorn stores
+# -128); the lift folds to the same value.
+# REQUIRES: aarch64-cross, qemu-aarch64
+# RUN: clang --target=aarch64-linux-gnu -march=armv8.1-a -nostdlib -static -fuse-ld=lld %S/../Inputs/aarch64/ldsmax-narrow.s -o %t
+# RUN: qemu-aarch64 -cpu max %t
+# RUN: kraftwerk-lift --arch=aarch64 --hex="00 10 80 52 40 00 00 39 21 00 80 52 43 40 21 38 40 00 40 39 c0 03 5f d6" -O | FileCheck %s
+# CHECK: %c1_i64 = arith.constant 1 : i64
+# CHECK: return %c1_i64

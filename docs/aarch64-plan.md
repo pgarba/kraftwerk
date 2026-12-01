@@ -1,7 +1,7 @@
 # AArch64 support: plan and handoff
 
 Status (session 8, 2026-12-01): decisions settled, A0 done for the pieces
-A1-A3 need, A1 and A2 done, A3 mostly done, see "Progress" below. Branch
+A1-A3 need, A1, A2 and A4 done, A3 mostly done, see "Progress" below. Branch
 `aarch64` (from `main`, which now includes the DEX work).
 Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
 design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
@@ -114,8 +114,40 @@ A3 (mostly done):
   browser were not looked at, the Analysis pass ("Analyze all") was not
   run on an AArch64 binary.
 
-Next: A4 (svc stub, LSE atomics, scalar FP), A5 (NEON), A6 (jump tables:
-Resolve.cpp is still x86-only).
+A4 (done except DC ZVA/SYS and FPSR):
+- System calls: new op `mach.syscall %nr(%args), %mem` (result, memory):
+  the Linux/Android `svc #0` ABI (x8, x0-x5 -> x0; every other register
+  is preserved, so lifted code keeps them). Lowers to
+  `__kraftwerk_syscall(nr, args...)`; stack promotion treats its arguments
+  as escaping pointers. `svc` with another immediate is refused. The
+  difftest runs a fake kernel on both sides (Unicorn interrupt hook and the
+  same function for the lift): x0 mixes number and arguments, `read` (63)
+  also writes the result to [x1].
+- LSE atomics: SWP, LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN
+  (st* aliases), CAS, all widths and A/L/AL variants, single-threaded. Not
+  yet: CASP (register pairs). Unicorn (QEMU 5) computes narrow (w/h/b)
+  LDSMAX/LDSMIN wrongly; qemu-aarch64 11.1.3 and the lift agree
+  (`test/Lift/aarch64-qemu.test`, lit feature `qemu-aarch64`), so those
+  forms are left out of the Unicorn forms run.
+- Scalar FP (s/d; FPCR = 0): fadd/fsub/fmul/fdiv/fnmul, fmadd family
+  (one rounding), fsqrt/fabs/fneg/fabd, fmin/fmax (NaN-propagating, -0 <
+  +0) and fminnm/fmaxnm (quiet NaN loses), fcmp/fcmpe/fccmp to NZCV,
+  fcsel, fmov (register, immediate via VFPExpandImm, gpr <-> d/s/h, upper
+  half of v), frint{n,m,p,z,a,x,i}, fcvt between h/s/d, fcvt{n,m,p,z,a}
+  {s,u} to w/x (rounded, saturated, NaN -> 0) and fixed point,
+  {s,u}cvtf (also fixed point). Half-precision arithmetic is not there.
+  NaN payloads follow the host where Arm differs; the difftest compares
+  NaN results as NaN in forms mode and with the `nan` argument kind.
+- Forms: FP edge values (±0, ±inf, NaN, ties, integer boundaries) in a
+  third of the vector registers; with `--samples=24000000` all 146 FP
+  opcodes get encodings: 433 encodings x 300 trials, 0 failures.
+  Function test `test/Lift/aarch64-fp.test` (17 functions, `d`/`s`
+  argument kinds for v0-v7); the C view types double/float parameters.
+- Android renderscript `libc.so`: 2391 of 2490 functions without gaps
+  (was 2027 of 2384); what is left is NEON (movi, orr, dup, ins, umov,
+  add, addp, ld1/ld2/st2, cmeq, xtn...) and `sys` (dc zva).
+
+Next: A5 (NEON), A6 (jump tables: Resolve.cpp is still x86-only), DC ZVA.
 
 ## Goal
 

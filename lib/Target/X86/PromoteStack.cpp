@@ -351,7 +351,7 @@ private:
           return Lat::sp(b.off + *k);
     }
     // Loads read memory; a stored SP value makes the pass give up.
-    if (isa<mach::LoadOp, mach::CallOp, mach::OpaqueOp>(op))
+    if (isa<mach::LoadOp, mach::CallOp, mach::OpaqueOp, mach::SyscallOp>(op))
       return {Lat::NotSP};
     bool tainted = false, pending = false;
     for (Value o : op->getOperands()) {
@@ -580,6 +580,10 @@ private:
         }
         escape(get(st.getValue()), "stack address stored to memory");
         access(st.getAddr(), st.getValue().getType());
+      } else if (auto sc = dyn_cast<mach::SyscallOp>(op)) {
+        // The kernel may read and write through pointer arguments.
+        for (Value arg : sc.getArgs())
+          escape(get(arg), "stack address passed to a system call");
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
         if (get(call.getArgs()[sp]).kind != Lat::SP)
           fail("rsp unknown at a call");

@@ -8,12 +8,14 @@ import { AgentPane } from './AgentPane';
 import { CodeView } from './CodeView';
 import { VirtualList } from './VirtualList';
 import { asmLanguage, cLanguage, llvmLanguage, mlirLanguage } from '../lang/languages';
+import { namingHooks } from '../store';
 
 //===--- API ----------------------------------------------------------------===//
 
 export interface DexMethod { name: string; proto: string; access: number; hasCode: boolean }
 export interface DexClass { d: string; a: number; s: string; src: string; methods: DexMethod[]; fields: [string, string][] }
-export interface DexView { text: string; error: string; stats: string; seconds: number }
+export interface DecryptedMark { line: number; col: number; len: number; method: string }
+export interface DexView { text: string; error: string; stats: string; seconds: number; decrypted?: DecryptedMark[] }
 export interface DexRef { method: string; pc: number; kind: string }
 
 async function get<T>(url: string): Promise<T> {
@@ -78,7 +80,10 @@ export async function refreshDexAnnotations() {
 }
 
 /** "Cls.method" with user names where there are any. */
-function symLabel(sym: string) {
+// The agent's naming job reloads names through this hook.
+namingHooks.dex = () => refreshDexAnnotations();
+
+export function symLabel(sym: string) {
   const [cls, member = ''] = sym.split('->');
   const c = ds.names[cls] ?? className(cls);
   if (!member) return c;
@@ -215,6 +220,11 @@ function CodePane() {
       .finally(() => { if (id === req.current) setBusy(false); });
   }, [sym, tab, deobf, rev]);
 
+  // Strings that were encrypted in the DEX (decrypted by the deobfuscator).
+  const marks = useMemo(() => (view?.decrypted ?? []).map((m) => ({
+    line: m.line, col: m.col, len: m.len, className: 'cm-decrypted',
+    title: `decrypted string: encrypted in the DEX, decrypted by ${m.method}`,
+  })), [view]);
   const lang = tab === 'java' || tab === 'jni' ? cLanguage : tab === 'smali' ? asmLanguage : tab.startsWith('llvm') ? llvmLanguage : mlirLanguage;
   return (
     <div className="pane">
@@ -232,10 +242,10 @@ function CodePane() {
       <div className="pane-body">
         {!sym ? <div className="empty">Select a method</div>
           : view?.error ? <div className="empty">{view.error}</div>
-          : view ? <CodeView text={view.text} language={lang} /> : <div className="empty">…</div>}
+          : view ? <CodeView text={view.text} language={lang} marks={marks} /> : <div className="empty">…</div>}
       </div>
       <div className="pane-header" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none', color: 'var(--fg-dim)', fontSize: 12 }}>
-        {sym ? (ds.names[sym] ? `${symLabel(sym)} · ${sym}` : sym) : ''}{busy ? ' · working…' : view ? ` · ${view.seconds.toFixed(2)}s` : ''}{view?.stats ? ' · ' + view.stats : ''}
+        {sym ? (ds.names[sym] ? `${symLabel(sym)} · ${sym}` : sym) : ''}{busy ? ' · working…' : view ? ` · ${view.seconds.toFixed(2)}s` : ''}{view?.stats ? ' · ' + view.stats : ''}{view?.decrypted?.length ? ` · ${view.decrypted.length} decrypted strings marked` : ''}
       </div>
     </div>
   );

@@ -237,6 +237,45 @@ function NameAllDialog() {
   );
 }
 
+function NameAllDexDialog() {
+  const [onlyObfuscated, setOnlyObfuscated] = useState(true);
+  const [onlyUnnamed, setOnlyUnnamed] = useState(true);
+  const [classes, setClasses] = useState(true);
+  const [methods, setMethods] = useState(true);
+  const [comments, setComments] = useState(true);
+  const [maxFunctions, setMaxFunctions] = useState(0);
+  const [parallel, setParallel] = useState(1);
+  const [minConfidence, setMinConfidence] = useState(0);
+  const [err, setErr] = useState('');
+  const start = async () => {
+    try {
+      await api.nameAll({ onlyUnnamed, onlyObfuscated, classes, methods, comments, maxFunctions, parallel, minConfidence });
+      close();
+      pollNaming();
+    } catch (e: any) { setErr(String(e.message ?? e)); }
+  };
+  return (
+    <Modal title="Name classes and methods with the agent" onClose={close}>
+      <div className="hint">
+        Methods first, callees before callers: the model reads each method's deobfuscated pseudo-Java (decrypted strings,
+        names found so far) with its class's superclass and fields. Then each class, from its methods (with their new names
+        and descriptions), fields and strings. Names become Java identifiers, unique per class; they are saved in the project
+        database as they come and show everywhere at once. You can stop at any time; rename or clear any of them by hand.
+      </div>
+      <label><input type="checkbox" checked={onlyObfuscated} onChange={(e) => setOnlyObfuscated(e.target.checked)} /> only names that look obfuscated (a, bc, Il1l, non-ASCII)</label>
+      <label><input type="checkbox" checked={onlyUnnamed} onChange={(e) => setOnlyUnnamed(e.target.checked)} /> skip what you already named</label>
+      <label><input type="checkbox" checked={methods} onChange={(e) => setMethods(e.target.checked)} /> methods</label>
+      <label><input type="checkbox" checked={classes} onChange={(e) => setClasses(e.target.checked)} /> classes</label>
+      <label><input type="checkbox" checked={comments} onChange={(e) => setComments(e.target.checked)} /> also add the model's one-line description as a comment</label>
+      <div className="row"><label>At most</label><input type="number" min={0} value={maxFunctions} onChange={(e) => setMaxFunctions(Number(e.target.value))} /><span className="hint">methods (0 = all)</span></div>
+      <div className="row"><label>Parallel requests</label><input type="number" min={1} max={16} value={parallel} onChange={(e) => setParallel(Number(e.target.value))} /><span className="hint">needs llama-server -np N</span></div>
+      <div className="row"><label>Min. confidence</label><input type="number" min={0} max={1} step={0.05} value={minConfidence} onChange={(e) => setMinConfidence(Number(e.target.value))} /><span className="hint">skip less certain names</span></div>
+      {err && <div className="error-box">{err}</div>}
+      <div className="actions"><button className="btn" onClick={close}>Cancel</button><button className="btn primary" disabled={!classes && !methods} onClick={start}>Start</button></div>
+    </Modal>
+  );
+}
+
 export function Dialogs() {
   const d = useStore((s) => s.dialog);
   if (!d) return null;
@@ -248,5 +287,6 @@ export function Dialogs() {
     case 'loader': return <LoaderDialog />;
     case 'agentSettings': return <AgentSettingsDialog />;
     case 'nameAll': return <NameAllDialog />;
+    case 'nameAllDex': return <NameAllDexDialog />;
   }
 }

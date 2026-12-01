@@ -206,6 +206,8 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .cm-host .cm-activeLineGutter { background: transparent; }
 .cm-host .cm-addr-gutter .cm-gutterElement { padding: 0 6px; cursor: pointer; }
 .cm-host .cm-addr-line { background: var(--hl); }
+.cm-host .cm-decrypted { background: color-mix(in srgb, var(--accent, #e0a800) 22%, transparent); border-bottom: 1px dashed var(--accent, #e0a800); border-radius: 2px; }
+.cm-host .cm-text-mark { background: var(--hl); }
 .cm-host .cm-selectionBackground, .cm-host .cm-focused .cm-selectionBackground { background: var(--sel) !important; }
 .cm-host .cm-cursor { border-left-color: var(--accent); }
 .cm-host .cm-searchMatch { background: var(--hl); outline: 1px solid var(--accent); }

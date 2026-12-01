@@ -1,0 +1,28 @@
+# The agent naming job for DEX/APK sessions (against a fake LLM endpoint):
+# methods are named callees first from their deobfuscated pseudo-Java, then
+# classes from their named methods; answers become Java identifiers, unique
+# per class, and land in the project database (names show in the views).
+# REQUIRES: dex-tools
+# RUN: rm -rf %t && mkdir -p %t/cls
+# RUN: javac --release 11 -d %t/cls %S/../Inputs/dex/Obf.java
+# RUN: %d8 --min-api 26 --output %t %t/cls/*.class
+# Only names that look obfuscated by default: Obf$S and its method d.
+# RUN: python3 %S/../Inputs/fake-llm.py %t/log1 -- kraftwerk-server %t/classes.dex --name-all --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=OBF
+# OBF: LObf$S;->d([BI)Ljava/lang/String; -> decryptString
+# OBF-NEXT: LObf$S; -> StringDecryptor
+# OBF-NEXT: 2 renamed, 0 failed, 0 skipped of 2
+# The model saw the decrypted code (the decryptor builds a String from bytes).
+# RUN: FileCheck %s --check-prefix=PROMPT < %t/log1
+# PROMPT: Method LObf$S;->d([BI)Ljava/lang/String;
+# PROMPT: Class LObf$S;
+# PROMPT: decryptString([BI)Ljava/lang/String;  // fake: decrypt_string
+# Everything else too (names already given are kept): unique per class,
+# and classify's decrypted strings in the view under the new names.
+# RUN: python3 %S/../Inputs/fake-llm.py %t/log2 -- kraftwerk-server %t/classes.dex --name-all --tool-args='{"onlyObfuscated":false}' --llm=http://127.0.0.1:{port}/v1 | FileCheck %s --check-prefix=ALL
+# ALL-DAG: LObf;->checkLicense(Ljava/lang/String;)Z -> doWork
+# ALL-DAG: LObf;->classify(I)Ljava/lang/String; -> doWork{{[0-9]}}
+# ALL-DAG: LObf; -> Helper
+# ALL-NOT: StringDecryptor
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf;->classify","deobfuscate":true}' | FileCheck %s --check-prefix=VIEW
+# VIEW: // fake: do work [AI, 0.80]
+# VIEW: public static String doWork{{[0-9]}}(int p0) {

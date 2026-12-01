@@ -92,6 +92,7 @@ public:
   Value zextto(unsigned i, Value v) { return zext(opWidth(i), v); }
   Value sextto(unsigned i, Value v) { return sext(opWidth(i), v); }
   Value zextw(Value v) { return zext(width(), v); }
+  Value id(Value v) { return v; }
   Value shcount(Value v) {
     return and_(zextw(v), cst(width() - 1, width()));
   }
@@ -138,6 +139,38 @@ public:
   Value mrs(unsigned i);
   void msr(unsigned i, Value v);
 
+  //===--- Floating point (FPCR = 0: round to nearest even, no flush, ---===//
+  //===--- NaNs propagated) ---------------------------------------------===//
+  /// fmin/fmax: NaN if either is NaN, -0 < +0.
+  Value fminA(Value a, Value b2);
+  Value fmaxA(Value a, Value b2);
+  /// fminnm/fmaxnm: a quiet NaN operand loses against a number.
+  Value fminnm(Value a, Value b2);
+  Value fmaxnm(Value a, Value b2);
+  Value fabs(Value a);
+  /// NZCV of fcmp: less 1000, equal 0110, greater 0010, unordered 0011.
+  void fcmpNZCV(Value a, Value b2);
+  /// fccmp: fcmp flags if `c`, else the 4-bit immediate i.
+  void fccmp(Value c, Value a, Value b2, unsigned i);
+  /// Rounding modes: 0 nearest even (N), 1 toward -inf (M), 2 toward +inf
+  /// (P), 3 toward zero (Z), 4 nearest away (A).
+  Value frint(unsigned mode, Value a);
+  /// Float -> `w`-bit integer: rounded as `mode` says, then saturated; NaN
+  /// gives 0. `fbits` (fixed point) multiplies by 2^fbits first.
+  Value fcvtInt(unsigned w, bool isSigned, unsigned mode, Value a,
+                unsigned fbits = 0);
+  /// Same with the fixed-point fraction bits from immediate i.
+  Value fcvtIntFixed(unsigned w, bool isSigned, Value a, unsigned i) {
+    return fcvtInt(w, isSigned, 3, a, unsigned(rawImm(i)));
+  }
+  /// Integer -> float of width `fw` (round to nearest), divided by 2^fbits.
+  Value itofp(unsigned fw, bool isSigned, Value a, unsigned fbits = 0);
+  Value itofpFixed(unsigned fw, bool isSigned, Value a, unsigned i) {
+    return itofp(fw, isSigned, a, unsigned(rawImm(i)));
+  }
+  /// fmov #imm: VFPExpandImm of the 8-bit immediate i at width `w`.
+  Value fpimm(unsigned i, unsigned w);
+
   //===--- Control -----------------------------------------------------===//
   Value nextPc();
   void jump(Value target);
@@ -146,6 +179,9 @@ public:
   void call(Value target);
   void ret();
   void trap();
+  /// svc: the Linux/Android system call ABI (immediate i must be 0):
+  /// x0 = syscall(x8; x0-x5), memory may change, other registers kept.
+  void svc(unsigned i);
 
 private:
   const llvm::MCOperand &mcop(unsigned i);

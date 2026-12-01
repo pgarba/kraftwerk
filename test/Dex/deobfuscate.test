@@ -35,3 +35,14 @@
 # DIFF: PASS 300  LObf;->compute(II)I
 # DIFF: PASS 300  LObf;->greet(Ljava/lang/String;)Ljava/lang/String;
 # DIFF: FAIL args [null]: original throws java.lang.reflect.InvocationTargetException {{.*}} lifted throws java.lang.NullPointerException
+
+# Decrypted strings are marked: the agent tool lists them with the line and
+# the decryptor (Studio highlights the same ranges), JNI C says so in a
+# comment, and without deobfuscation nothing is marked.
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf;->classify","deobfuscate":true}' | FileCheck %s --check-prefix=MARK
+# MARK: ; decrypted (line {{[0-9]+}}, by LObf$S;->d([BI)Ljava/lang/String;): "many"
+# MARK: ; decrypted (line {{[0-9]+}}, by LObf$S;->d([BI)Ljava/lang/String;): "neg"
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf;->classify","view":"jni","deobfuscate":true}' | FileCheck %s --check-prefix=JNIMARK
+# JNIMARK: // decrypted by LObf$S;->d([BI)Ljava/lang/String;: "many"
+# RUN: kraftwerk-server %t/classes.dex --tool=view_method --tool-args='{"method":"LObf;->classify"}' | FileCheck %s --check-prefix=NOMARK
+# NOMARK-NOT: decrypted

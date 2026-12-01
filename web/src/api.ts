@@ -56,9 +56,14 @@ export interface AnalysisStatus { running: boolean; phase?: string; total?: numb
 export interface NamingStatus {
   running: boolean; phase?: string; current?: string; error?: string;
   total?: number; done?: number; renamed?: number; skipped?: number; failed?: number; seconds?: number;
-  log?: { addr: Hex; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean }[];
+  /** Native sessions log `addr`, DEX sessions `sym` (class or method). */
+  log?: { addr?: Hex; sym?: string; name?: string; comment?: string; confidence?: number; error?: string; skipped?: boolean }[];
 }
-export interface NamingOptions { onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number }
+export interface NamingOptions {
+  onlyUnnamed: boolean; comments: boolean; maxFunctions: number; parallel: number; minConfidence: number;
+  /** DEX: only names that look obfuscated; which kinds to name. */
+  onlyObfuscated?: boolean; classes?: boolean; methods?: boolean;
+}
 export interface PatchFunction { addr: Hex; name: string; status: string; patched: boolean; wiped: boolean; trampoline: string; verification: string; verified: boolean }
 export interface PatchResult { ok: boolean; error: string; output: string; section: string; sectionSize: number; functions: PatchFunction[]; notes: string[]; seconds: number }
 export interface PatchRequest { functions: Hex[]; wipe: boolean; verify: boolean; gapKB: number }

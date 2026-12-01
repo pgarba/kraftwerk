@@ -8,7 +8,7 @@ import {
   getState, navigate, refreshAnnotations, refreshFunctions, setState, useStore,
   type AgentItem, type ChatMessage, clearLiftCache, displayName, refreshSummaries, pollNaming,
 } from '../store';
-import { dexContext, openMethod, refreshDexAnnotations } from './DexPanes';
+import { dexContext, openMethod, refreshDexAnnotations, symLabel } from './DexPanes';
 
 // Addresses (native binaries) and DEX method symbols Lpkg/Cls;->name(args)Ret.
 const ADDR = /\b(0x[0-9a-fA-F]{3,16})\b|(L[\w/$]+;->[\w$<>-]+\([\w/$;\[]*\)[\w/$;\[]+)/g;
@@ -205,7 +205,7 @@ export function AgentPane() {
   }, [agent?.endpoint]);
 
   const isDex = session?.kind === 'dex';
-  useEffect(() => { if (session && !isDex) pollNaming(); }, [session?.path]);
+  useEffect(() => { if (session) pollNaming(); }, [session?.path]);
 
   const send = () => {
     const q = text;
@@ -237,10 +237,13 @@ export function AgentPane() {
         {!isDex && <button className="btn small" disabled={!session || naming?.running}
                 title="Let the model name every function (bottom-up, callees first) from its lifted code, strings and imports"
                 onClick={() => setState({ dialog: { kind: 'nameAll' } })}>Name functions…</button>}
+        {isDex && <button className="btn small" disabled={!session || naming?.running}
+                title="Let the model find names for obfuscated classes and methods: methods callees first from their deobfuscated pseudo-Java, then classes from their methods, fields and strings"
+                onClick={() => setState({ dialog: { kind: 'nameAllDex' } })}>Name classes &amp; methods…</button>}
         <button className="btn small" onClick={() => setState({ dialog: { kind: 'agentSettings' } })}>Settings</button>
         <button className="btn small" disabled={busy} onClick={() => { setState({ chat: [], agentItems: [] }); saveConversation(); }}>Clear</button>
       </div>
-      {!isDex && naming && (naming.running || (naming.log?.length ?? 0) > 0) && <NamingPanel />}
+      {naming && (naming.running || (naming.log?.length ?? 0) > 0) && <NamingPanel dex={isDex} />}
       <div className="agent-log" ref={log}
            onScroll={(e) => { const t = e.currentTarget; stick.current = t.scrollTop + t.clientHeight > t.scrollHeight - 40; }}>
         {items.length === 0 && (
@@ -291,17 +294,24 @@ export function AgentPane() {
   );
 }
 
-function NamingPanel() {
+/** The obfuscated name in a DEX symbol: "Lcom/a/b;" -> "b", "...->c(I)V" -> "b.c". */
+function dexOriginal(sym: string): string {
+  const [cls, member] = sym.split('->');
+  const simple = cls.replace(/^L/, '').replace(/;$/, '').split('/').pop() ?? cls;
+  return member ? `${simple}.${member.split('(')[0]}` : simple;
+}
+
+function NamingPanel({ dex }: { dex: boolean }) {
   const n = useStore((s) => s.naming)!;
   const [open, setOpen] = useState(true);
   const pct = n.total ? Math.round(100 * (n.done ?? 0) / n.total) : 0;
   return (
     <div className="naming">
       <div className="naming-head">
-        <b>Naming functions</b>
+        <b>{dex ? 'Naming classes and methods' : 'Naming functions'}</b>
         <span style={{ color: 'var(--fg-dim)' }}>
           {n.phase}{n.total ? ` · ${n.done}/${n.total} · ${n.renamed} renamed` : ''}{n.failed ? ` · ${n.failed} failed` : ''}
-          {n.running && n.current ? ` · ${n.current}` : ''} · {(n.seconds ?? 0).toFixed(0)}s
+          {n.running && n.current ? ` · ${dex ? symLabel(n.current) : n.current}` : ''} · {(n.seconds ?? 0).toFixed(0)}s
         </span>
         <span style={{ flex: 1 }} />
         {n.running
@@ -315,7 +325,9 @@ function NamingPanel() {
         <div className="naming-log mono">
           {(n.log ?? []).slice().reverse().map((e, i) => (
             <div key={i} title={e.comment ?? e.error ?? ''}>
-              <a className="addr-link" onClick={() => navigate(big(e.addr))}>{e.addr.replace(/^0x/, '')}</a>{' '}
+              {e.sym
+                ? <a className="addr-link" title={e.sym} onClick={() => e.sym!.includes('->') && openMethod(e.sym!)}>{dexOriginal(e.sym)}</a>
+                : <a className="addr-link" onClick={() => navigate(big(e.addr ?? '0'))}>{(e.addr ?? '').replace(/^0x/, '')}</a>}{' '}
               {e.error ? <span style={{ color: 'var(--danger)' }}>{e.error.slice(0, 80)}</span>
                 : <><span style={{ color: e.skipped ? 'var(--fg-dim)' : 'var(--func)' }}>{e.name}</span>
                     <span style={{ color: 'var(--fg-dim)' }}> {e.confidence !== undefined ? `(${e.confidence.toFixed(2)})` : ''} {e.comment && e.comment !== 'thunk' ? '— ' + e.comment : e.comment === 'thunk' ? '— thunk' : ''}</span></>}

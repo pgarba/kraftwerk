@@ -92,3 +92,8 @@ if ndk_clangs:
     config.available_features.add("ndk")
     config.substitutions.append(("%ndk-clang", ndk_clangs[-1]))
     config.substitutions.append(("%ndk-strip", os.path.join(os.path.dirname(ndk_clangs[-1]), "llvm-strip")))
+
+# qemu-aarch64 (user mode): a second reference where Unicorn's QEMU 5 is
+# wrong.
+if shutil.which("qemu-aarch64"):
+    config.available_features.add("qemu-aarch64")

@@ -77,6 +77,10 @@ static llvm::cl::opt<bool> oneCfgResolve(
                                   "and include its decisions"));
 static llvm::cl::opt<bool> oneCfgMBA(
     "cfg-mba", llvm::cl::desc("with --cfg-resolve: prove opaque predicates"));
+static llvm::cl::opt<bool> oneNameAll(
+    "name-all",
+    llvm::cl::desc("run the agent naming job (DEX: classes and methods; "
+                   "options as JSON in --tool-args) and print what was named"));
 static llvm::cl::opt<bool> oneAnalyze(
     "analyze", llvm::cl::desc("analyze every function of BINARY and print "
                               "the signatures"));
@@ -870,6 +874,7 @@ struct NamingOptions {
   unsigned parallel = 1;     // concurrent LLM requests
   unsigned maxCodeChars = 7000;
   double minConfidence = 0.0;
+  bool onlyObfuscated = true; // DEX: only names that look obfuscated
 };
 
 std::string sanitizeName(llvm::StringRef in) {
@@ -1220,6 +1225,339 @@ void runNaming(std::shared_ptr<Session> s, std::shared_ptr<NamingJob> job,
   job->running = false;
 }
 
+//===--- Naming classes and methods of a DEX/APK (agent) -------------------===//
+
+/// A name as R8/ProGuard or a protector leave it: very short, I/l/1/O/0
+/// mixtures, or non-ASCII. Framework and kept names do not look like this.
+bool looksObfuscated(llvm::StringRef n) {
+  if (n.empty())
+    return false;
+  if (llvm::any_of(n, [](char c) { return (unsigned char)c >= 0x80; }))
+    return true;
+  if (n.size() <= 2)
+    return true;
+  if (n.size() == 3 && llvm::all_of(n, [](char c) { return llvm::isLower(c); }))
+    return true;
+  return llvm::all_of(n, [](char c) { return llvm::StringRef("Il1|O0o_").contains(c); });
+}
+
+/// The simple name of a class descriptor ("Lcom/a/B$c;" -> "c").
+std::string simpleClassName(llvm::StringRef d) {
+  d.consume_front("L");
+  d.consume_back(";");
+  d = d.rsplit('/').second.empty() ? d : d.rsplit('/').second;
+  if (d.contains('$'))
+    d = d.rsplit('$').second;
+  return d.str();
+}
+
+/// A model answer made into a Java identifier (letters, digits, _ and $;
+/// snake_case becomes camelCase, PascalCase for classes).
+std::string javaIdentifier(llvm::StringRef in, bool pascal) {
+  std::string out;
+  bool up = pascal;
+  for (char c : in.trim()) {
+    if (llvm::isAlnum(c) || c == '$') {
+      out += up ? llvm::toUpper(c) : c;
+      up = false;
+    } else if (!out.empty()) {
+      up = true; // word break
+    }
+  }
+  if (!out.empty() && llvm::isDigit(out[0]))
+    out = "_" + out;
+  if (!out.empty() && !pascal)
+    out[0] = llvm::toLower(out[0]);
+  static const char *kKeywords[] = {
+      "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
+      "class", "const", "continue", "default", "do", "double", "else", "enum",
+      "extends", "final", "finally", "float", "for", "goto", "if", "implements",
+      "import", "instanceof", "int", "interface", "long", "native", "new",
+      "package", "private", "protected", "public", "return", "short", "static",
+      "strictfp", "super", "switch", "synchronized", "this", "throw", "throws",
+      "transient", "try", "void", "volatile", "while", "true", "false", "null"};
+  if (llvm::is_contained(kKeywords, out))
+    out += "_";
+  return out;
+}
+
+const char *kDexMethodPrompt =
+    "You name methods in an Android reverse-engineering tool. The app was "
+    "obfuscated, so classes and methods have meaningless names. You get one "
+    "method as decompiled pseudo-Java (deobfuscated: encrypted strings are "
+    "already decrypted; methods it calls show names chosen before, callees "
+    "first), with its class's superclass, interfaces and fields. Decide what "
+    "the method does and reply with ONLY a JSON object:\n"
+    "{\"name\": \"descriptiveCamelCaseName\", \"comment\": \"one short "
+    "sentence: what it does\", \"confidence\": 0.0-1.0}\n"
+    "Rules: Java method names in lowerCamelCase, 1-4 words, a verb when it "
+    "acts (get, set, is, parse, load, send, decrypt, check, build, ...), "
+    "describe behaviour, not syntax. If unsure, give the best guess with a "
+    "low confidence.";
+
+const char *kDexClassPrompt =
+    "You name classes in an Android reverse-engineering tool. The app was "
+    "obfuscated. You get one class: its superclass, interfaces, fields, and "
+    "its methods with the names and one-line descriptions found for them, "
+    "plus strings its methods use. Decide what the class is and reply with "
+    "ONLY a JSON object:\n"
+    "{\"name\": \"DescriptiveClassName\", \"comment\": \"one short sentence: "
+    "what the class is for\", \"confidence\": 0.0-1.0}\n"
+    "Rules: Java class names in UpperCamelCase, 1-4 words, a noun (Manager, "
+    "Client, Config, Activity, Adapter, Util, Decryptor, ...). If unsure, "
+    "give the best guess with a low confidence.";
+
+void runDexNaming(std::shared_ptr<DexSession> d, std::shared_ptr<NamingJob> job,
+                  NamingOptions no, bool classes, bool methods) {
+  auto setPhase = [&](const std::string &p) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->phase = p;
+  };
+  AgentConfig cfg;
+  {
+    std::lock_guard<std::mutex> g(state.mu);
+    cfg = state.agent;
+  }
+  auto logEntry = [&](json::Object e) {
+    std::lock_guard<std::mutex> g(job->mu);
+    job->log.push_back(std::move(e));
+    if (job->log.size() > 200)
+      job->log.erase(job->log.begin());
+  };
+  std::atomic<bool> useJsonMode{true};
+  // One request; the answer's {name, comment, confidence}, or nullopt
+  // (logged) on failure.
+  auto ask = [&](const char *system, const std::string &user,
+                 const std::string &sym) -> std::optional<json::Object> {
+    json::Array msgs{json::Object{{"role", "system"}, {"content", system}},
+                     json::Object{{"role", "user"}, {"content", user}}};
+    std::string err;
+    std::optional<std::string> reply;
+    if (useJsonMode) {
+      reply = complete(cfg, msgs, err, /*jsonMode=*/true);
+      if (!reply && err.rfind("cannot reach", 0) != 0) {
+        useJsonMode = false;
+        reply = complete(cfg, msgs, err, false);
+      }
+    } else {
+      reply = complete(cfg, msgs, err, false);
+    }
+    if (!reply) {
+      ++job->failed;
+      logEntry(json::Object{{"sym", json::fixUTF8(sym)}, {"error", err}});
+      if (err.rfind("cannot reach", 0) == 0) {
+        std::lock_guard<std::mutex> g(job->mu);
+        job->error = err;
+        job->cancel = true;
+      }
+      return std::nullopt;
+    }
+    auto obj = extractJson(*reply);
+    if (!obj || !obj->getString("name")) {
+      ++job->failed;
+      logEntry(json::Object{{"sym", json::fixUTF8(sym)},
+                            {"error", "no name in reply: " +
+                                          json::fixUTF8(llvm::StringRef(*reply).take_front(200))}});
+      return std::nullopt;
+    }
+    return obj;
+  };
+  // Stores a name (made unique among the names given in this job and the
+  // user's) and the comment.
+  std::mutex nameMu;
+  std::set<std::string> taken;
+  for (auto &[k, v] : d->names()) {
+    size_t arrow = k.find("->"); // members are unique per class
+    taken.insert((arrow == std::string::npos ? "" : k.substr(0, arrow + 2)) + v);
+  }
+  auto apply = [&](const std::string &sym, const json::Object &obj,
+                   bool pascal) -> bool {
+    std::string n = javaIdentifier(obj.getString("name").value_or(""), pascal);
+    double conf = obj.getNumber("confidence").value_or(0.5);
+    std::string comment = obj.getString("comment").value_or("").str();
+    if (n.empty()) {
+      ++job->failed;
+      logEntry(json::Object{{"sym", json::fixUTF8(sym)}, {"error", "unusable name"}});
+      return false;
+    }
+    if (conf < no.minConfidence) {
+      ++job->skipped;
+      logEntry(json::Object{{"sym", json::fixUTF8(sym)}, {"name", n},
+                            {"confidence", conf}, {"skipped", true}});
+      return false;
+    }
+    {
+      // Methods: unique within the class; classes: unique overall.
+      std::lock_guard<std::mutex> g(nameMu);
+      std::string scope = pascal ? "" : sym.substr(0, sym.find("->") + 2);
+      std::string base = n;
+      for (unsigned i = 2; taken.count(scope + n); ++i)
+        n = base + std::to_string(i);
+      taken.insert(scope + n);
+    }
+    std::string err;
+    if (!d->rename(sym, n, err)) {
+      ++job->failed;
+      logEntry(json::Object{{"sym", json::fixUTF8(sym)}, {"error", err}});
+      return false;
+    }
+    if (no.comments && !comment.empty())
+      d->setComment(sym, comment + formatv(" [AI, {0:f2}]", conf).str(), err);
+    ++job->renamed;
+    logEntry(json::Object{{"sym", json::fixUTF8(sym)}, {"name", n},
+                          {"comment", json::fixUTF8(comment)}, {"confidence", conf}});
+    return true;
+  };
+  auto wanted = [&](const std::string &sym, llvm::StringRef shortName) {
+    if (no.onlyUnnamed && !d->userName(sym).empty())
+      return false;
+    return !no.onlyObfuscated || looksObfuscated(shortName);
+  };
+  auto classHeader = [&](const DexSession::ClassInfo &c) {
+    std::string h = "Class " + c.descriptor;
+    if (std::string u = d->userName(c.descriptor); !u.empty())
+      h += " (named " + u + ")";
+    h += "\nextends " + c.super + "\n";
+    if (!c.fields.empty()) {
+      h += "fields:";
+      unsigned k = 0;
+      for (auto &[fn, ft] : c.fields) {
+        if (++k > 40) {
+          h += " ...";
+          break;
+        }
+        std::string u = d->userName(c.descriptor + "->" + fn + ":" + ft);
+        h += " " + ft + " " + (u.empty() ? fn : u) + ";";
+      }
+      h += "\n";
+    }
+    return h;
+  };
+
+  // 1. Methods, callees before callers.
+  std::vector<std::string> todo;
+  std::map<std::string, const DexSession::ClassInfo *> classOf;
+  if (methods) {
+    setPhase("ordering methods");
+    std::set<std::string> candidates;
+    for (const DexSession::ClassInfo &c : d->classes())
+      for (const DexSession::MethodInfo &m : c.methods) {
+        if (!m.hasCode || m.name == "<init>" || m.name == "<clinit>")
+          continue;
+        std::string sym = c.descriptor + "->" + m.name + m.proto;
+        if (!wanted(sym, m.name))
+          continue;
+        candidates.insert(sym);
+        classOf[sym] = &c;
+      }
+    std::set<std::string> visited;
+    std::function<void(const std::string &, unsigned)> visit =
+        [&](const std::string &sym, unsigned depth) {
+          if (!visited.insert(sym).second)
+            return;
+          if (depth < 64)
+            for (const std::string &callee : d->callees(sym))
+              if (candidates.count(callee))
+                visit(callee, depth + 1);
+          todo.push_back(sym);
+        };
+    for (const std::string &sym : candidates) {
+      if (job->cancel)
+        break;
+      visit(sym, 0);
+    }
+    if (no.maxFunctions && todo.size() > no.maxFunctions)
+      todo.resize(no.maxFunctions);
+  }
+  // Classes to name afterwards.
+  std::vector<const DexSession::ClassInfo *> classTodo;
+  if (classes)
+    for (const DexSession::ClassInfo &c : d->classes())
+      if (wanted(c.descriptor, simpleClassName(c.descriptor)))
+        classTodo.push_back(&c);
+  job->total = unsigned(todo.size() + classTodo.size());
+
+  setPhase("naming methods");
+  std::atomic<unsigned> next{0};
+  auto worker = [&] {
+    for (unsigned i; (i = next++) < todo.size() && !job->cancel;) {
+      const std::string &sym = todo[i];
+      {
+        std::lock_guard<std::mutex> g(job->mu);
+        job->current = sym;
+      }
+      DexSession::View v = d->view(sym, "java", /*deobfuscate=*/true);
+      if (!v.error.empty()) // e.g. a method the lifter refuses: without
+        v = d->view(sym, "smali", false); // deobfuscation, as smali
+      std::string code = v.error.empty() ? v.text : "(no code: " + v.error + ")";
+      if (code.size() > no.maxCodeChars)
+        code = code.substr(0, no.maxCodeChars) + "\n... (cut)";
+      std::string user = classHeader(*classOf[sym]) + "\nMethod " + sym +
+                         "\n\nCode:\n" + code;
+      if (auto obj = ask(kDexMethodPrompt, user, sym))
+        apply(sym, *obj, /*pascal=*/false);
+      ++job->done;
+    }
+  };
+  {
+    std::vector<std::thread> pool;
+    // Parallel requests give up the callee-first order within a batch
+    // (each request still sees the names finished before it).
+    for (unsigned t = 0; t < std::max(1u, no.parallel); ++t)
+      pool.emplace_back(worker);
+    for (auto &th : pool)
+      th.join();
+  }
+
+  // 2. Classes, from their (now named) methods.
+  setPhase("naming classes");
+  std::map<std::string, std::vector<std::string>> classStrings;
+  if (!classTodo.empty())
+    for (const DexSession::Ref &r : d->strings()) {
+      std::string cls = r.method.substr(0, r.method.find("->"));
+      auto &v = classStrings[cls];
+      if (v.size() < 25)
+        v.push_back(r.text.substr(0, 100));
+    }
+  auto comments = d->comments();
+  next = 0;
+  auto classWorker = [&] {
+    for (unsigned i; (i = next++) < classTodo.size() && !job->cancel;) {
+      const DexSession::ClassInfo &c = *classTodo[i];
+      {
+        std::lock_guard<std::mutex> g(job->mu);
+        job->current = c.descriptor;
+      }
+      std::string user = classHeader(c) + "methods:\n";
+      for (const DexSession::MethodInfo &m : c.methods) {
+        std::string sym = c.descriptor + "->" + m.name + m.proto;
+        std::string u = d->userName(sym);
+        user += "  " + (u.empty() ? m.name : u) + m.proto;
+        if (auto it = comments.find(sym); it != comments.end())
+          user += "  // " + it->second.substr(0, 160);
+        user += "\n";
+      }
+      if (auto it = classStrings.find(c.descriptor); it != classStrings.end()) {
+        user += "strings:\n";
+        for (auto &str : it->second)
+          user += "  \"" + str + "\"\n";
+      }
+      if (auto obj = ask(kDexClassPrompt, user, c.descriptor))
+        apply(c.descriptor, *obj, /*pascal=*/true);
+      ++job->done;
+    }
+  };
+  {
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < std::max(1u, no.parallel); ++t)
+      pool.emplace_back(classWorker);
+    for (auto &th : pool)
+      th.join();
+  }
+  setPhase(job->cancel ? "stopped" : "done");
+  job->running = false;
+}
+
 struct PatchJob {
   std::atomic<bool> running{true}, cancel{false};
   std::chrono::steady_clock::time_point started =
@@ -1561,7 +1899,12 @@ void addRoutes(httplib::Server &svr) {
     auto t0 = std::chrono::steady_clock::now();
     DexSession::View v = d->view(sym, kind, deobf);
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    sendJson(res, json::Object{{"text", u8(v.text)}, {"error", u8(v.error)}, {"stats", v.stats}, {"seconds", secs}});
+    json::Array marks;
+    for (const DexSession::View::Mark &m : v.marks)
+      marks.push_back(json::Object{{"line", m.line}, {"col", m.col}, {"len", m.len},
+                                   {"method", u8(m.method)}});
+    sendJson(res, json::Object{{"text", u8(v.text)}, {"error", u8(v.error)}, {"stats", v.stats},
+                               {"seconds", secs}, {"decrypted", std::move(marks)}});
   });
 
   svr.Get("/api/dex/xrefs", [](const httplib::Request &req, httplib::Response &res) {
@@ -2071,6 +2414,30 @@ void addRoutes(httplib::Server &svr) {
   });
 
   svr.Post("/api/agent/name-all", [](const httplib::Request &req, httplib::Response &res) {
+    // A DEX/APK session: classes and methods (see runDexNaming).
+    if (auto d = state.currentDex()) {
+      auto body = parseBody(req, res);
+      if (!body)
+        return;
+      std::lock_guard<std::mutex> g(state.mu);
+      if (state.naming && state.naming->running)
+        return sendError(res, "naming is already running", 409);
+      NamingOptions no;
+      no.onlyUnnamed = body->getBoolean("onlyUnnamed").value_or(true);
+      no.onlyObfuscated = body->getBoolean("onlyObfuscated").value_or(true);
+      no.comments = body->getBoolean("comments").value_or(true);
+      no.maxFunctions = unsigned(body->getInteger("maxFunctions").value_or(0));
+      no.parallel = unsigned(std::clamp<int64_t>(body->getInteger("parallel").value_or(1), 1, 16));
+      no.minConfidence = body->getNumber("minConfidence").value_or(0.0);
+      bool classes = body->getBoolean("classes").value_or(true);
+      bool methods = body->getBoolean("methods").value_or(true);
+      auto job = std::make_shared<NamingJob>();
+      state.naming = job;
+      std::thread([d, job, no, classes, methods] {
+        runDexNaming(d, job, no, classes, methods);
+      }).detach();
+      return sendJson(res, json::Object{{"ok", true}});
+    }
     NEED_SESSION(s);
     auto body = parseBody(req, res);
     if (!body)
@@ -2301,10 +2668,56 @@ int main(int argc, char **argv) {
   state.agent.endpoint = llmEndpoint;
   state.agent.model = llmModel;
 
-  if (!oneTool.empty() || oneAnalyze || !onePatch.empty() || !oneCfg.empty()) {
+  if (!oneTool.empty() || oneAnalyze || !onePatch.empty() || !oneCfg.empty() ||
+      oneNameAll) {
     if (inputFile.empty()) {
       llvm::errs() << "need BINARY\n";
       return 1;
+    }
+    if (oneNameAll) {
+      if (!DexSession::looksLikeDex(inputFile)) {
+        llvm::errs() << "--name-all runs on DEX/APK files so far (native: Studio)\n";
+        return 1;
+      }
+      auto d = DexSession::open(inputFile);
+      if (!d) {
+        llvm::errs() << inputFile << ": " << llvm::toString(d.takeError()) << "\n";
+        return 1;
+      }
+      std::shared_ptr<DexSession> dp = std::move(*d);
+      json::Object args;
+      if (!oneToolArgs.empty()) {
+        auto v = json::parse(oneToolArgs);
+        if (!v || !v->getAsObject()) {
+          llvm::errs() << "--tool-args must be a JSON object\n";
+          return 1;
+        }
+        args = *v->getAsObject();
+      }
+      NamingOptions no;
+      no.onlyUnnamed = args.getBoolean("onlyUnnamed").value_or(true);
+      no.onlyObfuscated = args.getBoolean("onlyObfuscated").value_or(true);
+      no.comments = args.getBoolean("comments").value_or(true);
+      no.maxFunctions = unsigned(args.getInteger("maxFunctions").value_or(0));
+      no.minConfidence = args.getNumber("minConfidence").value_or(0.0);
+      auto job = std::make_shared<NamingJob>();
+      runDexNaming(dp, job, no, args.getBoolean("classes").value_or(true),
+                   args.getBoolean("methods").value_or(true));
+      for (const json::Value &e : job->log)
+        if (const json::Object *o = e.getAsObject()) {
+          llvm::outs() << o->getString("sym").value_or("") << " -> ";
+          if (auto err = o->getString("error"))
+            llvm::outs() << "error: " << *err;
+          else
+            llvm::outs() << o->getString("name").value_or("")
+                         << (o->getBoolean("skipped").value_or(false) ? " (skipped)" : "");
+          llvm::outs() << "\n";
+        }
+      llvm::outs() << job->renamed << " renamed, " << job->failed << " failed, "
+                   << job->skipped << " skipped of " << job->total << "\n";
+      if (!job->error.empty())
+        llvm::errs() << job->error << "\n";
+      return job->error.empty() ? 0 : 1;
     }
     if (!oneTool.empty() && DexSession::looksLikeDex(inputFile)) {
       auto d = DexSession::open(inputFile);

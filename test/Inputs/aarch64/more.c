@@ -143,3 +143,32 @@ uint64_t call_ptr(uint64_t (*fn)(uint64_t, uint64_t), uint64_t a) {
   return fn(a, a + 1) + 1;
 }
 uint64_t tail(uint64_t a) { return callee_mix(a + 1, a); }
+
+// System calls (svc #0): number in x8, arguments x0-x5, result x0; the
+// difftest runs a fake kernel on both sides.
+static inline long sys3(long nr, long a, long b, long c) {
+  register long x8 __asm__("x8") = nr;
+  register long x0 __asm__("x0") = a;
+  register long x1 __asm__("x1") = b;
+  register long x2 __asm__("x2") = c;
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+  return x0;
+}
+long syscalls(long fd, long *buf, long n) {
+  long before = buf[0];
+  long r = sys3(63, fd, (long)buf, n); // read: writes buf[0]
+  long w = sys3(64, fd + 1, (long)buf, buf[0] & 255);
+  return r + w * 3 + before + buf[0];
+}
+
+// Compare-and-swap that succeeds (the expected value is read first) and a
+// 16-bit atomic min.
+int cas_hit(uint64_t *p, uint64_t desired) {
+  uint64_t e = __atomic_load_n(p, __ATOMIC_RELAXED);
+  int ok = __atomic_compare_exchange_n(p, &e, desired, 0, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_RELAXED);
+  return ok * 2 + (int)(e & 1);
+}
+uint16_t umin16(uint16_t *p, uint16_t v) {
+  return __atomic_fetch_min(p, v, __ATOMIC_RELAXED);
+}

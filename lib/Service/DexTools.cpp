@@ -166,6 +166,10 @@ const std::vector<DexTool> &dexTools() {
                      out += "; " + v.stats + "\n";
                    if (!v.error.empty())
                      out += "; error: " + v.error + "\n";
+                   // Which literals were encrypted in the DEX.
+                   for (const DexSession::View::Mark &m : v.marks)
+                     out += "; decrypted (line " + std::to_string(m.line) + ", by " + m.method +
+                            "): " + m.literal + "\n";
                    return out + v.text;
                  }});
     t.push_back({"xrefs",

@@ -1,0 +1,28 @@
+# AArch64 scalar floating point: arithmetic, fused ops, conversions
+# (saturating, NaN -> 0), rounding modes, min/max, compares, against Unicorn
+# ARM64 (raw and AAPCS64). `d`/`s` arguments go to v0-v7; `nan` lets NaN
+# results compare equal whatever their payload.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/aarch64/fp.c -o %t
+# RUN: kraftwerk-difftest %t --trials=100 \
+# RUN:   --func=poly:d,d,nan --func=fpoly:s,s,nan --func=fused:d,d,d,nan \
+# RUN:   --func=mix_prec:s,d,nan --func=to_i64:d --func=to_u32:s \
+# RUN:   --func=round_i32:d --func=from_ints:edge,edge --func=from_u32:edge \
+# RUN:   --func=minmax:d,d,nan --func=rounding:d,nan --func=roots:d,nan \
+# RUN:   --func=compare:d,d --func=select_f:s,s,small,nan --func=both:d,d,d \
+# RUN:   --func=constants:d,nan --func=bits_of:d \
+# RUN:   | FileCheck %s
+# RUN: kraftwerk-difftest %t --trials=100 --abi=aapcs64 \
+# RUN:   --func=poly:d,d,nan --func=fpoly:s,s,nan --func=fused:d,d,d,nan \
+# RUN:   --func=mix_prec:s,d,nan --func=to_i64:d --func=to_u32:s \
+# RUN:   --func=round_i32:d --func=from_ints:edge,edge --func=from_u32:edge \
+# RUN:   --func=minmax:d,d,nan --func=rounding:d,nan --func=roots:d,nan \
+# RUN:   --func=compare:d,d --func=select_f:s,s,small,nan --func=both:d,d,d \
+# RUN:   --func=constants:d,nan --func=bits_of:d \
+# RUN:   | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-17: PASS
+
+# The C view types floating-point parameters and results.
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"poly","view":"c"}' | FileCheck %s --check-prefix=C
+# C: double poly(double v0, double v1)

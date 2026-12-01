@@ -154,6 +154,18 @@ With "MBA" on, the LLVM views get two more steps after -O2 (`lib/Service/LLVMMBA
 - Per function the model gets the C view at -O2 (exact call arguments, callees under their current names), the signature, referenced strings and imports, and answers `{"name", "comment", "confidence"}` (JSON mode where the server supports it; the first `{...}` of the reply otherwise). Thunks (`jmp named`) become `j_named` without a request.
 - Names are sanitized and made unique, stored with the comment (`[AI, 0.70]`) in the project database, and the UI picks them up while the job runs. Options: only unnamed functions, comments, a limit, parallel requests (each function waits for its earlier-ordered callees, so callers still see the new names; needs `llama-server -np N`), a minimum confidence. A failed connection stops the job.
 
+## Naming classes and methods of a DEX/APK (agent)
+
+"Name classes & methods…" in the agent pane of a DEX session starts `runDexNaming` (same endpoints as above: `POST/GET/DELETE /api/agent/name-all`; the server picks the DEX job when a DEX session is open; one-shot `kraftwerk-server APP --name-all [--tool-args=JSON] --llm=URL`, `test/Dex/name-all.test` with a fake endpoint in `test/Inputs/fake-llm.py`):
+
+- By default only names that look obfuscated (`looksObfuscated`: at most two characters, three lowercase letters, `I`/`l`/`1`/`O`/`0` mixtures, non-ASCII) and not ones the user gave; options `onlyObfuscated`, `onlyUnnamed`, `classes`, `methods`, `comments`, `maxFunctions`, `parallel`, `minConfidence`.
+- Methods first, callees before callers (depth-first over `DexSession::callees`): the model gets the method's deobfuscated pseudo-Java (decrypted strings, names chosen so far; smali if the lifter refuses it) and its class's superclass and fields, and answers `{"name", "comment", "confidence"}`. Then each class from its methods (new names and descriptions), fields and up to 25 strings its methods use.
+- Answers become Java identifiers (camelCase methods, PascalCase classes, keywords avoided), unique per class for members and overall for classes, stored with the comment (`[AI, 0.80]`) in the project database (`DexSession::rename`/`setComment`); the UI reloads names while the job runs (`namingHooks.dex`). Overriding methods are named independently (no propagation along the class hierarchy yet).
+
+## Decrypted strings in the DEX views
+
+With deobfuscation on, strings the deobfuscator decrypted (`jir.decrypted` on the `const_string`) are marked: the pseudo-Java printer wraps them in in-band markers (`printPseudoJava(..., markDecrypted)`, `extractDecryptedMarks`), JNI C prints `// decrypted by METHOD: "..."` above the string data, jir shows the attribute. `/api/dex/view` returns `decrypted: [{line, col, len, method}]` (UTF-8 byte columns); the code view highlights those ranges (`.cm-decrypted`, tooltip with the decryptor) and the footer counts them. The agent's `view_method` lists them as `; decrypted (line N, by METHOD): "..."` (`test/Dex/deobfuscate.test`).
+
 ## Recompiling into the binary (exact mode, PE)
 
 The Patch pane (`lib/Service/Patcher.cpp`, `/api/patch`) replaces chosen functions with their recompiled lift and writes `NAME.kraftwerk.EXT` next to the input; everything else stays byte for byte.

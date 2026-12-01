@@ -26,7 +26,8 @@
 # RUN:   --func=csel_mix --func=bit_tests --func=rev16w \
 # RUN:   --func=loads:ptr,ptr,ptr,ptr --func=stores:ptr \
 # RUN:   --func=copy_big:ptr,ptr --func=thread_word --func=spills:ptr,small \
-# RUN:   --func=caller --func=tail \
+# RUN:   --func=caller --func=tail --func=syscalls:any,ptr,small \
+# RUN:   --func=cas_hit:ptr --func=umin16:ptr \
 # RUN:   | FileCheck %s --check-prefix=MORE
 # RUN: kraftwerk-difftest %t.more --trials=50 --abi=aapcs64 \
 # RUN:   --func=local_array:any,small --func=pressure:ptr,small \
@@ -36,10 +37,20 @@
 # RUN:   --func=csel_mix --func=bit_tests --func=rev16w \
 # RUN:   --func=loads:ptr,ptr,ptr,ptr --func=stores:ptr \
 # RUN:   --func=copy_big:ptr,ptr --func=thread_word --func=spills:ptr,small \
-# RUN:   --func=caller --func=tail \
+# RUN:   --func=caller --func=tail --func=syscalls:any,ptr,small \
+# RUN:   --func=cas_hit:ptr --func=umin16:ptr \
 # RUN:   | FileCheck %s --check-prefix=MORE
 # MORE-NOT: FAIL
-# MORE-COUNT-23: PASS
+# MORE-COUNT-26: PASS
+
+# The atomics with LSE (ldaddal, casal, swpalb, lduminh) instead of ldxr/stxr
+# loops, and system calls (svc #0 against the difftest's fake kernel).
+# RUN: %clang-a64 -march=armv8.1-a %S/../Inputs/aarch64/more.c -o %t.lse
+# RUN: kraftwerk-difftest %t.lse --trials=50 --func=fetch_add:ptr \
+# RUN:   --func=cas32:ptr --func=xchg8:ptr --func=cas_hit:ptr --func=umin16:ptr \
+# RUN:   --func=syscalls:any,ptr,small | FileCheck %s --check-prefix=LSE
+# LSE-NOT: FAIL
+# LSE-COUNT-6: PASS
 
 # Lifted functions carry the architecture; cmp + csel lt is a signed compare.
 # RUN: kraftwerk-lift %t.basic --func=clamp -O | FileCheck %s --check-prefix=LIFT

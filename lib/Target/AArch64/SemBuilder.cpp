@@ -10,7 +10,10 @@
 #include "kraftwerk/Target/Common/ArchState.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "llvm/Support/MathExtras.h"
+
+#include <cmath>
 
 using namespace mlir;
 using namespace kraftwerk;
@@ -522,3 +525,200 @@ void SemBuilder::call(Value target) {
 }
 void SemBuilder::ret() { term.kind = Terminator::Return; }
 void SemBuilder::trap() { term.kind = Terminator::Trap; }
+
+void SemBuilder::svc(unsigned i) {
+  if (rawImm(i) != 0)
+    return fail("svc with a nonzero immediate is not modelled");
+  SmallVector<Value> args(state.x.begin(), state.x.begin() + 6);
+  auto sc = mach::SyscallOp::create(b, loc, b.getI64Type(),
+                                    next.mem.getType(), state.x[8], args,
+                                    next.mem);
+  next.x[0] = sc.getResult();
+  next.mem = sc.getMemOut();
+}
+
+//===----------------------------------------------------------------------===//
+// Floating point
+//===----------------------------------------------------------------------===//
+
+namespace {
+bool isFloatWidth(unsigned w) { return w == 16 || w == 32 || w == 64; }
+} // namespace
+
+#define KW_FLOAT_OPERANDS(a, b2)                                               \
+  unsigned w = widthOf(a);                                                     \
+  if (!isFloatWidth(w) || widthOf(b2) != w) {                                  \
+    fail("float operands must be 16, 32 or 64 bits");                          \
+    return a;                                                                  \
+  }                                                                            \
+  Type ft = common::floatTypeOf(b.getContext(), w);                            \
+  Value x = arith::BitcastOp::create(b, loc, ft, a);                           \
+  Value y = arith::BitcastOp::create(b, loc, ft, b2);
+
+Value SemBuilder::fminA(Value a, Value b2) {
+  KW_FLOAT_OPERANDS(a, b2)
+  return arith::BitcastOp::create(b, loc, a.getType(),
+                                  arith::MinimumFOp::create(b, loc, x, y));
+}
+Value SemBuilder::fmaxA(Value a, Value b2) {
+  KW_FLOAT_OPERANDS(a, b2)
+  return arith::BitcastOp::create(b, loc, a.getType(),
+                                  arith::MaximumFOp::create(b, loc, x, y));
+}
+
+/// A quiet NaN: exponent all ones and the top fraction bit set.
+static Value isQuietNaN(SemBuilder &sb, Value bits, unsigned w) {
+  unsigned frac = w == 64 ? 52 : w == 32 ? 23 : 10;
+  llvm::APInt quiet = llvm::APInt::getBitsSet(w, frac - 1, w - 1);
+  return sb.eq(sb.and_(bits, sb.cst(quiet)), sb.cst(quiet));
+}
+
+Value SemBuilder::fminnm(Value a, Value b2) {
+  Value m = fminA(a, b2);
+  if (!err.empty())
+    return a;
+  unsigned w = widthOf(a);
+  Value qa = isQuietNaN(*this, a, w), qb = isQuietNaN(*this, b2, w);
+  // One quiet NaN and a non-NaN number: the number.
+  Type ft = common::floatTypeOf(b.getContext(), w);
+  auto nan = [&](Value v) -> Value {
+    Value f = arith::BitcastOp::create(b, loc, ft, v);
+    return arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, f, f);
+  };
+  Value na = nan(a), nb = nan(b2);
+  Value r = select(and_(qa, xor_(nb, cst(1, 1))), b2, m);
+  return select(and_(qb, xor_(na, cst(1, 1))), a, r);
+}
+Value SemBuilder::fmaxnm(Value a, Value b2) {
+  Value m = fmaxA(a, b2);
+  if (!err.empty())
+    return a;
+  unsigned w = widthOf(a);
+  Value qa = isQuietNaN(*this, a, w), qb = isQuietNaN(*this, b2, w);
+  Type ft = common::floatTypeOf(b.getContext(), w);
+  auto nan = [&](Value v) -> Value {
+    Value f = arith::BitcastOp::create(b, loc, ft, v);
+    return arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, f, f);
+  };
+  Value na = nan(a), nb = nan(b2);
+  Value r = select(and_(qa, xor_(nb, cst(1, 1))), b2, m);
+  return select(and_(qb, xor_(na, cst(1, 1))), a, r);
+}
+
+Value SemBuilder::fabs(Value a) {
+  unsigned w = widthOf(a);
+  return and_(a, cst(~llvm::APInt::getSignMask(w)));
+}
+
+void SemBuilder::fcmpNZCV(Value a, Value b2) {
+  unsigned w = widthOf(a);
+  if (!isFloatWidth(w) || widthOf(b2) != w)
+    return fail("float operands must be 16, 32 or 64 bits");
+  Type ft = common::floatTypeOf(b.getContext(), w);
+  Value x = arith::BitcastOp::create(b, loc, ft, a);
+  Value y = arith::BitcastOp::create(b, loc, ft, b2);
+  auto cmp = [&](arith::CmpFPredicate p) -> Value {
+    return arith::CmpFOp::create(b, loc, p, x, y);
+  };
+  next.flags[unsigned(Flag::N)] = cmp(arith::CmpFPredicate::OLT);
+  next.flags[unsigned(Flag::Z)] = cmp(arith::CmpFPredicate::OEQ);
+  next.flags[unsigned(Flag::C)] = cmp(arith::CmpFPredicate::UGE);
+  next.flags[unsigned(Flag::V)] = cmp(arith::CmpFPredicate::UNO);
+}
+
+void SemBuilder::fccmp(Value c, Value a, Value b2, unsigned i) {
+  unsigned imm = unsigned(rawImm(i)) & 15;
+  fcmpNZCV(a, b2);
+  static const Flag order[] = {Flag::V, Flag::C, Flag::Z, Flag::N};
+  for (unsigned bit = 0; bit < 4; ++bit) {
+    Value &slot = next.flags[unsigned(order[bit])];
+    slot = select(c, slot, cst((imm >> bit) & 1, 1));
+  }
+}
+
+Value SemBuilder::frint(unsigned mode, Value a) {
+  unsigned w = widthOf(a);
+  if (!isFloatWidth(w)) {
+    fail("float operands must be 16, 32 or 64 bits");
+    return a;
+  }
+  Type ft = common::floatTypeOf(b.getContext(), w);
+  Value x = arith::BitcastOp::create(b, loc, ft, a);
+  Value r;
+  switch (mode) {
+  case 0: r = math::RoundEvenOp::create(b, loc, x); break;
+  case 1: r = math::FloorOp::create(b, loc, x); break;
+  case 2: r = math::CeilOp::create(b, loc, x); break;
+  case 3: r = math::TruncOp::create(b, loc, x); break;
+  default: r = math::RoundOp::create(b, loc, x); break;
+  }
+  return arith::BitcastOp::create(b, loc, a.getType(), r);
+}
+
+Value SemBuilder::fcvtInt(unsigned w, bool isSigned, unsigned mode, Value a,
+                          unsigned fbits) {
+  unsigned fw = widthOf(a);
+  if (fw != 32 && fw != 64) {
+    fail("float operands must be 32 or 64 bits");
+    return cst(0, w);
+  }
+  auto ft = cast<FloatType>(common::floatTypeOf(b.getContext(), fw));
+  Value x = arith::BitcastOp::create(b, loc, ft, a);
+  auto fconst = [&](double v) -> Value {
+    return arith::ConstantOp::create(b, loc, ft, b.getFloatAttr(ft, v));
+  };
+  if (fbits) // exact unless it overflows to infinity (then it saturates)
+    x = arith::MulFOp::create(b, loc, x, fconst(std::ldexp(1.0, fbits)));
+  Value r = arith::BitcastOp::create(
+      b, loc, a.getType(),
+      x);
+  r = frint(mode, r);
+  x = arith::BitcastOp::create(b, loc, ft, r);
+  // Bounds: powers of two, exact in both float widths.
+  double hi = std::ldexp(1.0, isSigned ? int(w) - 1 : int(w));
+  Value tooBig =
+      arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGE, x, fconst(hi));
+  Value tooSmall =
+      isSigned ? Value(arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT,
+                                             x, fconst(-hi)))
+               : Value(arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT,
+                                             x, fconst(0.0)));
+  Value nan = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::UNO, x, x);
+  Value bad = or_(or_(tooBig, tooSmall), nan);
+  Value safe = arith::SelectOp::create(b, loc, bad, fconst(0.0), x);
+  Type it = b.getIntegerType(w);
+  Value conv = isSigned ? Value(arith::FPToSIOp::create(b, loc, it, safe))
+                        : Value(arith::FPToUIOp::create(b, loc, it, safe));
+  llvm::APInt maxV = isSigned ? llvm::APInt::getSignedMaxValue(w)
+                              : llvm::APInt::getMaxValue(w);
+  llvm::APInt minV = isSigned ? llvm::APInt::getSignedMinValue(w)
+                              : llvm::APInt::getZero(w);
+  conv = select(tooBig, cst(maxV), conv);
+  conv = select(tooSmall, cst(minV), conv);
+  return select(nan, cst(0, w), conv);
+}
+
+Value SemBuilder::itofp(unsigned fw, bool isSigned, Value a, unsigned fbits) {
+  Type ft = common::floatTypeOf(b.getContext(), fw);
+  Value f = isSigned ? Value(arith::SIToFPOp::create(b, loc, ft, a))
+                     : Value(arith::UIToFPOp::create(b, loc, ft, a));
+  if (fbits) // scaling by a power of two commutes with the rounding
+    f = arith::DivFOp::create(
+        b, loc, f,
+        arith::ConstantOp::create(b, loc, ft,
+                                  b.getFloatAttr(ft, std::ldexp(1.0, fbits))));
+  return arith::BitcastOp::create(b, loc, b.getIntegerType(fw), f);
+}
+
+Value SemBuilder::fpimm(unsigned i, unsigned w) {
+  uint64_t imm8 = uint64_t(rawImm(i)) & 0xff;
+  unsigned e = w == 64 ? 11 : w == 32 ? 8 : 5;
+  unsigned f = w - e - 1;
+  uint64_t sign = (imm8 >> 7) & 1;
+  uint64_t b6 = (imm8 >> 6) & 1;
+  uint64_t exp = ((b6 ^ 1) << (e - 1)) |
+                 ((b6 ? ((1ull << (e - 3)) - 1) : 0) << 2) | ((imm8 >> 4) & 3);
+  uint64_t frac = (imm8 & 15) << (f - 4);
+  uint64_t bits = (sign << (w - 1)) | (exp << f) | frac;
+  return cst(llvm::APInt(w, bits));
+}

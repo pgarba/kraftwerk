@@ -45,6 +45,13 @@ public:
   struct View {
     std::string text, error;
     std::string stats; ///< deobfuscation summary
+    /// Strings the deobfuscator decrypted: where they are in `text`
+    /// (1-based line, byte column and length) and the decryptor method.
+    struct Mark {
+      unsigned line = 0, col = 0, len = 0;
+      std::string method, literal;
+    };
+    std::vector<Mark> marks;
   };
   struct Ref {
     std::string method; ///< "Lcls;->m(..)R"
@@ -65,6 +72,7 @@ public:
   unsigned methodCount() const;
 
   /// `kind`: java, smali, jir, jni, dex.
+  static void markDecrypted(View &v, const std::string &kind);
   View view(const std::string &sym, const std::string &kind, bool deobfuscate);
   /// Places that reference `ref` (a method, field or type descriptor).
   std::vector<Ref> xrefs(const std::string &ref);
