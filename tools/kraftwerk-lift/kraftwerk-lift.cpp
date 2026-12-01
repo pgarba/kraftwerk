@@ -8,6 +8,8 @@
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Support/BinaryImage.h"
+#include "kraftwerk/Target/AArch64/Lifter.h"
+#include "kraftwerk/Target/AArch64/SemBuilder.h"
 #include "kraftwerk/Target/X86/Lifter.h"
 #include "kraftwerk/Target/X86/Passes.h"
 #include "kraftwerk/Target/X86/Resolve.h"
@@ -54,6 +56,10 @@ static cl::opt<std::string> inputFile(cl::Positional, cl::Optional,
 static cl::list<std::string> funcs("func", cl::desc("symbol or 0xADDR"));
 static cl::opt<std::string> hexCode(
     "hex", cl::desc("lift raw code given as hex bytes instead of a binary"));
+static cl::opt<std::string> archName(
+    "arch", cl::desc("architecture of --hex code and --list-semantics: "
+                     "x86-64 (default) or aarch64"),
+    cl::init("x86-64"));
 static cl::opt<uint64_t> hexBase("base", cl::init(0x1000),
                                  cl::desc("load address for --hex"));
 static cl::opt<bool> optimize("O", cl::desc("canonicalize + CSE"));
@@ -137,6 +143,16 @@ static cl::opt<bool> listSemantics(
 
 namespace {
 /// Per-mnemonic coverage counts for --survey.
+/// Lifts with the front end of the image's architecture.
+static mlir::LogicalResult
+liftAny(mlir::ModuleOp module, const kraftwerk::BinaryImage &image,
+        uint64_t addr, StringRef name,
+        const kraftwerk::common::LiftOptions &opts) {
+  if (image.arch() == kraftwerk::BinaryImage::Arch::AArch64)
+    return kraftwerk::a64::liftFunction(module, image, addr, name, opts);
+  return kraftwerk::x86::liftFunction(module, image, addr, name, opts);
+}
+
 struct Survey {
   struct Entry {
     unsigned insns = 0;
@@ -198,9 +214,8 @@ struct Survey {
           resolve ? failed(kraftwerk::x86::liftFunctionResolved(
                         module, image, addr, "f" + utohexstr(addr), opts,
                         resolveOpts(), &rs))
-                  : failed(kraftwerk::x86::liftFunction(module, image, addr,
-                                                    "f" + utohexstr(addr),
-                                                    opts));
+                  : failed(liftAny(module, image, addr, "f" + utohexstr(addr),
+                                   opts));
       if (resolve) {
         rTables += rs.tables;
         rConst += rs.constantTargets;
@@ -296,7 +311,7 @@ struct Survey {
 
   static kraftwerk::x86::ResolveOptions resolveOpts() {
     kraftwerk::x86::ResolveOptions ro;
-    if (auto c = kraftwerk::x86::parseConvention(surveyPromote))
+    if (auto c = kraftwerk::common::parseConvention(surveyPromote))
       ro.stack.convention = *c;
 #ifdef KRAFTWERK_HAVE_SIMBA
     if (mbaSimplify) {
@@ -323,7 +338,7 @@ struct Survey {
     opsBefore += countOps(module);
     mlir::PassManager pm2(ctx);
     kraftwerk::x86::PromoteStackOptions po;
-    po.convention = *kraftwerk::x86::parseConvention(surveyPromote);
+    po.convention = *kraftwerk::common::parseConvention(surveyPromote);
     po.stackArgBytes = stackArgBytes;
     // The pipeline runs the pass twice; keep the last outcome per function.
     std::map<std::string, std::string> last;
@@ -434,6 +449,18 @@ int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
   mlir::registerPassManagerCLOptions();
   cl::ParseCommandLineOptions(argc, argv, "Kraftwerk lifter\n");
+  auto arch = kraftwerk::common::parseArch(archName);
+  if (!arch) {
+    errs() << "unknown --arch '" << archName << "'\n";
+    return 1;
+  }
+  if (listSemantics && *arch == kraftwerk::common::Arch::AArch64) {
+    for (const char *const *m = kraftwerk::a64::kSupportedOpcodes; *m; ++m)
+      outs() << *m << "\n";
+    for (const std::string &m : kraftwerk::a64::unknownSemanticOpcodes())
+      errs() << "unknown MC opcode in the semantics: " << m << "\n";
+    return 0;
+  }
   if (listSemantics) {
     llvm::StringSet<> own;
     for (const char *const *m = kraftwerk::x86::kSupportedMnemonics; *m; ++m) {
@@ -465,7 +492,11 @@ int main(int argc, char **argv) {
     }
     for (size_t i = 0; i < digits.size(); i += 2)
       bytes.push_back(hexFromNibbles(digits[i], digits[i + 1]));
-    image = kraftwerk::BinaryImage::fromBytes(hexBase, std::move(bytes));
+    image = kraftwerk::BinaryImage::fromBytes(
+        hexBase, std::move(bytes),
+        *arch == kraftwerk::common::Arch::AArch64
+            ? kraftwerk::BinaryImage::Arch::AArch64
+            : kraftwerk::BinaryImage::Arch::X86_64);
     if (funcs.empty())
       funcs.push_back("0x" + utohexstr(hexBase, true));
   } else {
@@ -508,10 +539,25 @@ int main(int argc, char **argv) {
       kraftwerk::applyLoaderRun(*image, *run);
     }
   }
-  if (image->arch() != kraftwerk::BinaryImage::Arch::X86_64) {
-    errs() << inputFile << ": only x86-64 is supported so far\n";
+  bool isA64 = image->arch() == kraftwerk::BinaryImage::Arch::AArch64;
+  if (!isA64 && image->arch() != kraftwerk::BinaryImage::Arch::X86_64) {
+    errs() << inputFile << ": unsupported architecture\n";
     return 1;
   }
+  if (isA64 && (resolve || emulateLoader)) {
+    errs() << "--resolve and --emulate-loader are x86-64 only so far\n";
+    return 1;
+  }
+  // Conventions must belong to the image's architecture.
+  auto parseConv = [&](StringRef s) -> std::optional<kraftwerk::common::Convention> {
+    auto c = kraftwerk::common::parseConvention(s);
+    if (!c)
+      return std::nullopt;
+    auto ca = kraftwerk::common::conventionArch(*c);
+    if (ca && (*ca == kraftwerk::common::Arch::AArch64) != isA64)
+      return std::nullopt;
+    return c;
+  };
 
   if (listFunctions) {
     for (uint64_t a : image->functions()) {
@@ -593,17 +639,17 @@ int main(int argc, char **argv) {
                << " constant branches (" << st.provenBranches
                << " proven opaque predicates, " << st.revoked << " revoked), "
                << st.unresolved << " unresolved jumps\n";
-    } else if (failed(kraftwerk::x86::liftFunction(*module, *image, addr, name,
-                                                 opts))) {
+    } else if (failed(liftAny(*module, *image, addr, name, opts))) {
       return 1;
     }
   }
 
   mlir::PassManager pm(&ctx);
   if (!abi.empty()) {
-    auto conv = kraftwerk::x86::parseConvention(abi);
+    auto conv = parseConv(abi);
     if (!conv || *conv == kraftwerk::x86::Convention::None) {
-      errs() << "--abi needs sysv or win64\n";
+      errs() << (isA64 ? "--abi needs aapcs64\n"
+                       : "--abi needs sysv or win64\n");
       return 1;
     }
     kraftwerk::x86::addAbiPipeline(pm, {*conv, stackArgBytes});
@@ -633,7 +679,7 @@ int main(int argc, char **argv) {
   }
   (void)mlir::applyPassManagerCLOptions(pm);
   if (!promoteStack.empty()) {
-    auto conv = kraftwerk::x86::parseConvention(promoteStack);
+    auto conv = parseConv(promoteStack);
     if (!conv) {
       errs() << "unknown convention '" << promoteStack << "'\n";
       return 1;

@@ -28,6 +28,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "A64Difftest.h"
 #include "kraftwerk/Conversion/Passes.h"
 #include "kraftwerk/Dialect/Mach/MachDialect.h"
 #include "kraftwerk/Support/BinaryImage.h"
@@ -77,6 +78,12 @@ static cl::opt<std::string> inputFile(cl::Positional, cl::Optional,
                                       cl::desc("<binary>"));
 static cl::list<std::string> funcs("func", cl::desc("NAME[:argkinds]"));
 static cl::opt<bool> forms("forms", cl::desc("test the instruction forms"));
+static cl::opt<std::string> archOpt(
+    "arch", cl::desc("architecture of --forms: x86-64 (default) or aarch64"),
+    cl::init("x86-64"));
+static cl::opt<unsigned> samplesOpt(
+    "samples", cl::init(4'000'000),
+    cl::desc("--forms --arch=aarch64: random words decoded to find forms"));
 static cl::opt<std::string> filter("filter",
                                    cl::desc("only forms of this mnemonic"));
 static cl::opt<unsigned> variants("variants", cl::init(3),
@@ -2184,6 +2191,18 @@ int main(int argc, char **argv) {
   mlir::registerBuiltinDialectTranslation(ctx);
   mlir::registerLLVMDialectTranslation(ctx);
 
+  A64Options a64;
+  a64.trials = trials;
+  a64.seed = seed;
+  a64.variants = variants;
+  a64.samples = samplesOpt;
+  a64.filter = filter;
+  a64.abi = abi;
+  a64.promoteStack = promoteStack;
+  a64.noVectorize = noVectorize;
+  a64.verbose = verbose;
+  if (forms && (archOpt == "aarch64" || archOpt == "arm64"))
+    return runA64Forms(ctx, a64);
   if (forms)
     return runForms(ctx);
   if (inputFile.empty() || funcs.empty()) {
@@ -2194,6 +2213,14 @@ int main(int argc, char **argv) {
   if (!image) {
     errs() << toString(image.takeError()) << "\n";
     return 2;
+  }
+  if (image->arch() == BinaryImage::Arch::AArch64) {
+    if (emulateLoaderOpt || resolve || bridgeCalls || reference != "unicorn") {
+      errs() << "AArch64: --emulate-loader, --resolve, --bridge-calls and "
+                "--reference are not supported yet\n";
+      return 2;
+    }
+    return runA64Functions(ctx, *image, std::vector<std::string>(funcs.begin(), funcs.end()), a64);
   }
   std::map<uint64_t, std::string> thunks;
   std::optional<LoaderRun> loaderRun;

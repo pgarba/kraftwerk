@@ -7,6 +7,8 @@
 #ifndef KRAFTWERK_TARGET_X86_PASSES_H
 #define KRAFTWERK_TARGET_X86_PASSES_H
 
+#include "kraftwerk/Target/Common/Convention.h"
+
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/BitVector.h"
@@ -22,19 +24,17 @@ class BinaryImage;
 
 namespace kraftwerk::x86 {
 
-/// What may be assumed about calls out of a lifted function.
-enum class Convention {
-  /// Nothing: a call may do anything to registers, memory and rsp.
-  None,
-  /// System V AMD64 / Microsoft x64: the callee returns with rsp one slot
-  /// above the call's rsp, reads pointers only from its argument registers
-  /// reads the caller's stack only in its argument area and writes it only
-  /// in the 32-byte Win64 home space.
-  SysV,
-  Win64,
-};
-
-std::optional<Convention> parseConvention(llvm::StringRef s);
+using common::Convention;
+using common::ConventionInfo;
+using common::conventionInfo;
+/// none, sysv or win64 (the conventions of x86-64 code).
+inline std::optional<Convention> parseConvention(llvm::StringRef s) {
+  auto c = common::parseConvention(s);
+  if (c && common::conventionArch(*c).value_or(common::Arch::X86_64) !=
+               common::Arch::X86_64)
+    return std::nullopt;
+  return c;
+}
 
 struct PromoteStackOptions {
   Convention convention = Convention::None;
@@ -54,15 +54,6 @@ struct PromoteStackOptions {
 /// PromoteStack.cpp.
 std::unique_ptr<mlir::Pass>
 createPromoteStackPass(const PromoteStackOptions &options = {});
-
-/// Which machine-state values (indices as in MachineState::flatten) a
-/// convention keeps across calls, returns and passes as arguments.
-struct ConventionInfo {
-  llvm::BitVector calleeSaved; // incl. rsp, fs/gs bases and memory
-  llvm::BitVector returned;    // return-value registers
-  llvm::BitVector arguments;   // argument registers
-};
-ConventionInfo conventionInfo(Convention c);
 
 /// Replaces state a calling convention makes dead by mach.undef (returns,
 /// call operands, tail calls) and forwards callee-saved registers across

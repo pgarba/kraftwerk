@@ -1,0 +1,174 @@
+//===- SemBuilder.h - Builder API for generated AArch64 semantics -*- C++ -*-===//
+//
+// The TableGen-generated semantic functions (AArch64Semantics.inc) are
+// written against this API. Operands are those of the MC instruction
+// (MCInst), in MC order: registers, and immediates as MC encodes them
+// (scaled offsets, shift/extend encodings, bitmask immediates); the helpers
+// below decode them.
+//
+// Reads always see the state at instruction start; writes become visible
+// only to the next instruction.
+//
+// Flags use mach.flag: N = sf, Z = zf, V = of; C = cf for additions and
+// !cf for subtractions (Arm's carry is "no borrow").
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef KRAFTWERK_TARGET_AARCH64_SEMBUILDER_H
+#define KRAFTWERK_TARGET_AARCH64_SEMBUILDER_H
+
+#include "kraftwerk/Target/AArch64/Decoder.h"
+#include "kraftwerk/Target/AArch64/MachineState.h"
+#include "kraftwerk/Target/Common/Lifter.h"
+#include "kraftwerk/Target/Common/SemCore.h"
+
+#include "llvm/MC/MCInst.h"
+
+namespace kraftwerk::a64 {
+
+using common::Terminator;
+
+class SemBuilder : public common::SemCore {
+public:
+  SemBuilder(mlir::OpBuilder &b, MachineState &state, Decoder &dec)
+      : SemCore(b), state(state), dec(dec) {
+    mem = &next.mem;
+  }
+
+  /// Starts lifting `inst` at `pc`; the initial state is the current one.
+  void begin(uint64_t pc, const llvm::MCInst &inst, mlir::Location loc);
+  /// Commits all writes into the state. Fails if an operand could not be
+  /// lifted (diagnostic in `error()`).
+  mlir::LogicalResult finish();
+  const Terminator &terminator() const { return term; }
+  uint64_t pc() const { return curPc; }
+
+  //===--- Operands ----------------------------------------------------===//
+  /// Register operand at its width (xzr/wzr read 0; b/h/s/d/q the low bits
+  /// of v), or an immediate as an i64 constant.
+  Value op(unsigned i);
+  /// Writes a register operand: w registers zero-extend into x, xzr/wzr
+  /// drop the write, scalar FP/SIMD registers zero the rest of v.
+  void setOp(unsigned i, Value v);
+  /// Width of operand 0 if it is a register, else 64: the data width of
+  /// most instructions (32 for the W forms).
+  unsigned width() const;
+  /// Width of register operand i.
+  unsigned opWidth(unsigned i) const;
+  /// Immediate i as a constant of the data width (`width()`).
+  Value imm(unsigned i);
+  /// Immediate i times `scale` as an i64 constant (scaled offsets; MC gives
+  /// signed offsets as negative numbers).
+  Value immx(unsigned i, int64_t scale);
+  /// Register i shifted as encoded in immediate i+1 (lsl/lsr/asr/ror).
+  Value shifted(unsigned i);
+  /// Register i extended as encoded in immediate i+1 (uxtb..sxtx, then lsl
+  /// by 0-4), at the data width.
+  Value extended(unsigned i);
+  /// Bitmask immediate i (logical instructions) decoded at the data width.
+  Value logimm(unsigned i);
+  /// Register offset of a load/store: register i, extended/sign-extended as
+  /// immediate i+1 says, shifted by log2(size) if immediate i+2 is set.
+  Value roff(unsigned i, unsigned size);
+  /// pc-relative immediate i: pc + imm * 4 (branches), pc + imm (adr),
+  /// page(pc) + imm * 4096 (adrp).
+  Value pcrel(unsigned i);
+  Value adr(unsigned i);
+  Value adrp(unsigned i);
+  /// Bitfield moves on operands i (source), i+1 (immr), i+2 (imms); bfm
+  /// also reads the destination's old value from operand i-1.
+  Value ubfm(unsigned i);
+  Value sbfm(unsigned i);
+  Value bfm(unsigned i);
+  /// extr: (op i : op i+1) >> imm i+2, at the data width.
+  Value extr(unsigned i);
+  /// movk: operand i (old value) with imm16 i+1 inserted at shift imm i+2.
+  Value movk(unsigned i);
+  /// movz / movn value: imm16 i shifted by imm i+1 (movn inverts it).
+  Value movz(unsigned i);
+  Value movn(unsigned i);
+  /// zext/trunc to the width of operand i / to the data width; register
+  /// shift counts modulo the data width.
+  Value zextto(unsigned i, Value v) { return zext(opWidth(i), v); }
+  Value sextto(unsigned i, Value v) { return sext(opWidth(i), v); }
+  Value zextw(Value v) { return zext(width(), v); }
+  Value shcount(Value v) {
+    return and_(zextw(v), cst(width() - 1, width()));
+  }
+  /// The condition encoded in immediate i, from the current flags.
+  Value cond(unsigned i);
+  /// Condition `cc` (CondCode) as i1.
+  Value condCode(unsigned cc);
+
+  //===--- Registers and flags -----------------------------------------===//
+  Value gpr(Reg r);
+  void setGpr(Reg r, Value v);
+  Value flag(Flag f);
+  void setFlag(Flag f, Value v);
+  Value tpidr() { return state.tpidr; }
+  void setTpidr(Value v) { next.tpidr = v; }
+  /// Sets NZCV as `kind` (add, adc, sub, sbb, logic) defines them on `args`
+  /// (Arm carry: !cf for sub and sbb).
+  void nzcv(FlagOp kind, llvm::ArrayRef<Value> args);
+  void nzcv(FlagOp kind, Value a) { nzcv(kind, llvm::ArrayRef<Value>{a}); }
+  void nzcv(FlagOp kind, Value a, Value b2) {
+    nzcv(kind, llvm::ArrayRef<Value>{a, b2});
+  }
+  void nzcv(FlagOp kind, Value a, Value b2, Value c) {
+    nzcv(kind, llvm::ArrayRef<Value>{a, b2, c});
+  }
+  /// ccmp/ccmn: NZCV from `kind` on (a, b) if `c`, else the 4-bit
+  /// immediate i.
+  void ccmp(Value c, FlagOp kind, Value a, Value b2, unsigned i);
+  /// Sets NZCV from the low 4 bits of `v` (bit 3 = N), msr nzcv.
+  void setNZCV(Value v);
+  /// NZCV as bits 31..28 of an i64 (mrs nzcv).
+  Value getNZCV();
+
+  //===--- AArch64 arithmetic ------------------------------------------===//
+  /// Divisions as AArch64 defines them: x / 0 = 0, INT_MIN / -1 = INT_MIN.
+  Value sdivA(Value a, Value b2);
+  Value udivA(Value a, Value b2);
+  /// Bit reversal, count leading sign bits.
+  Value rbit(Value a);
+  Value cls(Value a);
+  /// Byte reversal within each `lw`-bit lane (rev16, rev32).
+  Value revLanes(unsigned lw, Value a);
+  /// The value of a system register read (mrs); null if not modelled.
+  Value mrs(unsigned i);
+  void msr(unsigned i, Value v);
+
+  //===--- Control -----------------------------------------------------===//
+  Value nextPc();
+  void jump(Value target);
+  void branch(Value c, Value target);
+  /// bl/blr: x30 = next pc, then the callee runs (mach.call).
+  void call(Value target);
+  void ret();
+  void trap();
+
+private:
+  const llvm::MCOperand &mcop(unsigned i);
+  int64_t rawImm(unsigned i);
+  Value readReg(const RegRef &r);
+  Value bitfield(unsigned i, bool sign, Value base);
+
+  MachineState &state; // committed state (instruction start until finish)
+  MachineState next;   // pending writes
+  Decoder &dec;
+  const llvm::MCInst *inst = nullptr;
+  uint64_t curPc = 0;
+  Terminator term;
+  Value pendingCall;
+};
+
+/// Generated from AArch64Semantics.td: lifts `sb`'s instruction with the
+/// semantic for MC opcode `opcode`. False if there is none.
+bool liftSemantics(SemBuilder &sb, Decoder &dec, unsigned opcode);
+
+/// MC opcode names with a semantic, null-terminated (generated).
+extern const char *const kSupportedOpcodes[];
+
+} // namespace kraftwerk::a64
+
+#endif

@@ -9,6 +9,10 @@
 // -gen-x86-semantics: turns `Sem` records (include/kraftwerk/Target/X86/
 // SemanticsBase.td) into C++ that drives kraftwerk::x86::SemBuilder.
 //
+// -gen-a64-semantics: the same for `Sem` records of include/kraftwerk/Target/
+// AArch64/SemanticsBase.td, keyed on LLVM MC opcode names; a record's `Pred`
+// (C++ over `sb`) selects among several semantics of one opcode.
+//
 // Body grammar (each element of Sem.Body is one statement):
 //   (bind $x, EXPR)            bind EXPR to x
 //   (set TARGET, EXPR)         TARGET is (op N) | (gpr R) | (reg R, W)
@@ -41,12 +45,14 @@ using namespace llvm;
 
 namespace {
 
-enum class Action { GenX86Semantics, GenDexOpcodes };
+enum class Action { GenX86Semantics, GenA64Semantics, GenDexOpcodes };
 
 cl::opt<Action> action(
     cl::desc("Action to perform:"),
     cl::values(clEnumValN(Action::GenX86Semantics, "gen-x86-semantics",
                           "Generate x86 semantic functions"),
+               clEnumValN(Action::GenA64Semantics, "gen-a64-semantics",
+                          "Generate AArch64 semantic functions"),
                clEnumValN(Action::GenDexOpcodes, "gen-dex-opcodes",
                           "Generate the Dalvik opcode table")));
 
@@ -315,6 +321,45 @@ bool emitX86Semantics(raw_ostream &os, const RecordKeeper &records) {
   return false;
 }
 
+bool emitA64Semantics(raw_ostream &os, const RecordKeeper &records) {
+  emitSourceFileHeader("AArch64 instruction semantics", os, records);
+  SemEmitter emitter(os);
+  struct Cand {
+    std::string fn, pred;
+  };
+  std::map<std::string, std::vector<Cand>> byOpcode;
+  std::vector<std::string> order;
+  os << "namespace {\n\n";
+  unsigned n = 0;
+  for (const Record *sem : records.getAllDerivedDefinitions("Sem")) {
+    std::string fn = "sem" + std::to_string(n++) + "_" +
+                     sanitize(sem->getName()).substr(0, 40);
+    emitter.emitFunction(sem, fn);
+    for (StringRef m : sem->getValueAsListOfStrings("Mnemonics")) {
+      if (!byOpcode.count(m.str()))
+        order.push_back(m.str());
+      byOpcode[m.str()].push_back({fn, sem->getValueAsString("Pred").str()});
+    }
+  }
+  for (const std::string &m : order) {
+    os << "bool dispatch_" << m << "(SemBuilder &sb) {\n";
+    for (const Cand &c : byOpcode[m])
+      os << "  if (" << (c.pred.empty() ? "true" : c.pred) << ") { " << c.fn
+         << "(sb); return true; }\n";
+    os << "  return false;\n}\n";
+  }
+  os << "\nstruct Entry {\n  const char *name;\n  bool (*fn)(SemBuilder &);\n};\n"
+     << "const Entry kEntries[] = {\n";
+  for (const std::string &m : order)
+    os << "  {\"" << m << "\", dispatch_" << m << "},\n";
+  os << "};\n\n} // namespace\n\n";
+  os << "const char *const kraftwerk::a64::kSupportedOpcodes[] = {\n";
+  for (const std::string &m : order)
+    os << "  \"" << m << "\",\n";
+  os << "  nullptr};\n";
+  return false;
+}
+
 bool emitDexOpcodes(raw_ostream &os, const RecordKeeper &records) {
   emitSourceFileHeader("Dalvik opcode table", os);
   std::map<int64_t, const Record *> byOpcode;
@@ -355,6 +400,8 @@ bool dispatch(raw_ostream &os, const RecordKeeper &records) {
     return emitDexOpcodes(os, records);
   case Action::GenX86Semantics:
     return emitX86Semantics(os, records);
+  case Action::GenA64Semantics:
+    return emitA64Semantics(os, records);
   }
   return true;
 }

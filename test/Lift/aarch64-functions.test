@@ -1,0 +1,50 @@
+# AArch64: compiled leaf functions lifted, JIT-compiled and compared with
+# Unicorn ARM64 (raw, after stack promotion, and under AAPCS64).
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 %S/../Inputs/basic.c -o %t.basic
+# RUN: %clang-a64 %S/../Inputs/aarch64/more.c -o %t.more
+# RUN: kraftwerk-difftest %t.basic --trials=50 \
+# RUN:   --func=add3 --func=abs_diff --func=popcount_loop --func=fib:small \
+# RUN:   --func=clamp --func=mix --func=byte_ops --func=divmod --func=rotl13 \
+# RUN:   --func=sign_of --func=sum_array:ptr,small --func=swap_mem:ptr,ptr \
+# RUN:   --func=mul_hi --func=s16 --func=bswap64 --func=switchy \
+# RUN:   | FileCheck %s --check-prefix=BASIC
+# RUN: kraftwerk-difftest %t.basic --trials=50 --abi=aapcs64 \
+# RUN:   --func=add3 --func=abs_diff --func=popcount_loop --func=fib:small \
+# RUN:   --func=clamp --func=mix --func=byte_ops --func=divmod --func=rotl13 \
+# RUN:   --func=sign_of --func=sum_array:ptr,small --func=swap_mem:ptr,ptr \
+# RUN:   --func=mul_hi --func=s16 --func=bswap64 --func=switchy \
+# RUN:   | FileCheck %s --check-prefix=BASIC
+# BASIC-NOT: FAIL
+# BASIC-COUNT-16: PASS
+# RUN: kraftwerk-difftest %t.more --trials=50 \
+# RUN:   --func=local_array:any,small --func=pressure:ptr,small \
+# RUN:   --func=fetch_add:ptr --func=cas32:ptr --func=xchg8:ptr \
+# RUN:   --func=bitfields --func=sbits --func=extr_rot --func=mul128_hi \
+# RUN:   --func=smul128_hi --func=sdiv_any --func=udiv_mod --func=range_check \
+# RUN:   --func=csel_mix --func=bit_tests --func=rev16w \
+# RUN:   --func=loads:ptr,ptr,ptr,ptr --func=stores:ptr \
+# RUN:   --func=copy_big:ptr,ptr --func=thread_word --func=spills:ptr,small \
+# RUN:   | FileCheck %s --check-prefix=MORE
+# RUN: kraftwerk-difftest %t.more --trials=50 --abi=aapcs64 \
+# RUN:   --func=local_array:any,small --func=pressure:ptr,small \
+# RUN:   --func=fetch_add:ptr --func=cas32:ptr --func=xchg8:ptr \
+# RUN:   --func=bitfields --func=sbits --func=extr_rot --func=mul128_hi \
+# RUN:   --func=smul128_hi --func=sdiv_any --func=udiv_mod --func=range_check \
+# RUN:   --func=csel_mix --func=bit_tests --func=rev16w \
+# RUN:   --func=loads:ptr,ptr,ptr,ptr --func=stores:ptr \
+# RUN:   --func=copy_big:ptr,ptr --func=thread_word --func=spills:ptr,small \
+# RUN:   | FileCheck %s --check-prefix=MORE
+# MORE-NOT: FAIL
+# MORE-COUNT-21: PASS
+
+# Lifted functions carry the architecture; cmp + csel lt is a signed compare.
+# RUN: kraftwerk-lift %t.basic --func=clamp -O | FileCheck %s --check-prefix=LIFT
+# LIFT: kraftwerk.arch = "aarch64"
+# LIFT: arith.cmpi slt
+
+# AAPCS64 stack promotion removes the callee-saved stp/ldp pairs: no access
+# below the entry sp remains.
+# RUN: kraftwerk-lift %t.more --func=spills --abi=aapcs64 | FileCheck %s --check-prefix=PROMOTE
+# PROMOTE-NOT: mach.store
+# PROMOTE: return

@@ -48,7 +48,7 @@
 #include "kraftwerk/Target/X86/Passes.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
-#include "kraftwerk/Target/X86/MachineState.h"
+#include "kraftwerk/Target/Common/ArchState.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -73,19 +73,7 @@ using namespace mlir;
 using namespace kraftwerk;
 using namespace kraftwerk::x86;
 
-std::optional<Convention> kraftwerk::x86::parseConvention(StringRef s) {
-  if (s == "none")
-    return Convention::None;
-  if (s == "sysv")
-    return Convention::SysV;
-  if (s == "win64")
-    return Convention::Win64;
-  return std::nullopt;
-}
-
 namespace {
-
-constexpr unsigned kRsp = unsigned(Reg::RSP);
 
 /// Stack-pointer lattice: Bottom (not yet known) < NotSP, SP(off) < Top.
 struct Lat {
@@ -198,9 +186,14 @@ public:
 
   /// Returns the number of promoted slots (0 if nothing was done).
   unsigned run() {
-    if (fn.isExternal() || fn.getNumArguments() != kNumStateValues ||
-        !isa<mach::MemType>(fn.getArgument(kMemIdx).getType()))
+    arch = common::archOf(fn);
+    if (fn.isExternal() || !arch)
       return 0;
+    auto convArch = common::conventionArch(opts.convention);
+    if (convArch && *convArch != arch->arch)
+      return 0;
+    ci = common::conventionInfo(opts.convention, arch->arch);
+    sp = arch->spIdx;
     unsigned n = runImpl();
     if (getenv("KRAFTWERK_PROMOTE_DEBUG"))
       llvm::errs() << "promote " << fn.getSymName() << ": "
@@ -254,11 +247,14 @@ private:
 
   func::FuncOp fn;
   const PromoteStackOptions &opts;
+  const common::ArchInfo *arch = nullptr;
+  ConventionInfo ci;
+  unsigned sp = 0; // stack pointer index
   DenseMap<Value, Lat> lat;
   std::map<std::pair<int64_t, unsigned>, Slot> slots;
   SmallVector<Slot *> promoted;
 
-  Value entryRsp() { return fn.getArgument(kRsp); }
+  Value entryRsp() { return fn.getArgument(sp); }
 
   static Value memOperand(Operation *op) {
     for (Value v : op->getOperands())
@@ -307,18 +303,20 @@ private:
     }
   }
 
-  /// With a convention, a call returns with rsp = rsp at the call + 8.
+  /// With a convention, a call returns with rsp = rsp at the call + the
+  /// bytes the call pushed (x86: the return address; AArch64: nothing).
   void balanceCalls() {
     fn.walk([&](mach::CallOp call) {
-      Value res = call.getResult(kRsp);
+      Value res = call.getResult(sp);
       if (res.use_empty())
         return;
       OpBuilder b(call->getContext());
       b.setInsertionPointAfter(call);
-      Value eight = arith::ConstantIntOp::create(b, call.getLoc(), 8, 64);
-      Value sp = arith::AddIOp::create(b, call.getLoc(),
-                                       call.getArgs()[kRsp], eight);
-      res.replaceAllUsesWith(sp);
+      Value pushed = arith::ConstantIntOp::create(
+          b, call.getLoc(), arch->callPushBytes, 64);
+      Value after = arith::AddIOp::create(b, call.getLoc(),
+                                          call.getArgs()[sp], pushed);
+      res.replaceAllUsesWith(after);
     });
   }
 
@@ -328,7 +326,7 @@ private:
       return it->second;
     if (auto arg = dyn_cast<BlockArgument>(v))
       if (arg.getOwner()->isEntryBlock())
-        return arg.getArgNumber() == kRsp ? Lat::sp(0) : Lat{Lat::NotSP};
+        return arg.getArgNumber() == sp ? Lat::sp(0) : Lat{Lat::NotSP};
     return {};
   }
 
@@ -533,13 +531,7 @@ private:
         reason = why;
       ok = false;
     };
-    auto argRegs = [&]() -> SmallVector<unsigned> {
-      if (opts.convention == Convention::SysV)
-        return {unsigned(Reg::RDI), unsigned(Reg::RSI), unsigned(Reg::RDX),
-                unsigned(Reg::RCX), unsigned(Reg::R8),  unsigned(Reg::R9)};
-      return {unsigned(Reg::RCX), unsigned(Reg::RDX), unsigned(Reg::R8),
-              unsigned(Reg::R9)};
-    }();
+    const auto &argRegs = ci.intArgs;
     // An escaped address rsp+c lets other code reach the object at c and
     // above (reaching a lower object through it would be out-of-bounds
     // pointer arithmetic), so slots from c up are left in memory.
@@ -589,7 +581,7 @@ private:
         escape(get(st.getValue()), "stack address stored to memory");
         access(st.getAddr(), st.getValue().getType());
       } else if (auto call = dyn_cast<mach::CallOp>(op)) {
-        if (get(call.getArgs()[kRsp]).kind != Lat::SP)
+        if (get(call.getArgs()[sp]).kind != Lat::SP)
           fail("rsp unknown at a call");
         for (unsigned r : argRegs)
           escape(get(call.getArgs()[r]), "stack address passed to a call");
@@ -713,17 +705,7 @@ private:
   }
 
   /// Callee-saved GPRs of the convention (none without one).
-  bool calleeSaved(unsigned r) const {
-    switch (Reg(r)) {
-    case Reg::RBX: case Reg::RBP: case Reg::R12: case Reg::R13:
-    case Reg::R14: case Reg::R15:
-      return opts.convention != Convention::None;
-    case Reg::RSI: case Reg::RDI:
-      return opts.convention == Convention::Win64;
-    default:
-      return false;
-    }
-  }
+  bool calleeSaved(unsigned r) const { return ci.calleeSavedGPR(r); }
 
   /// A register save slot (push rbx, mov [rsp+8], rsi, ...): 8 bytes, and
   /// every store to it writes the entry value of a callee-saved register.
@@ -745,7 +727,7 @@ private:
       stored.insert({l.off, size});
       auto arg = dyn_cast<BlockArgument>(st.getValue());
       bool save = arg && arg.getOwner() == &fn.getBody().front() &&
-                  arg.getArgNumber() < kNumGPRs &&
+                  arg.getArgNumber() < arch->numGPRs &&
                   calleeSaved(arg.getArgNumber());
       if (!save) {
         it->second.saveOnly = false;
@@ -761,12 +743,13 @@ private:
   /// space, scratch it owns (argument spills). They start out holding
   /// whatever the caller left there and are dead once the function returns.
   bool homeSlot(const Slot &s) const {
-    return opts.convention == Convention::Win64 && s.off >= 8 &&
-           s.end() <= 40;
+    int64_t ret = arch->callPushBytes;
+    return ci.homeSpace && s.off >= ret &&
+           s.end() <= ret + int64_t(ci.homeSpace);
   }
 
   int64_t argArea() const {
-    return 8 + (opts.convention == Convention::Win64 ? 32 : 0) +
+    return int64_t(arch->callPushBytes) + ci.homeSpace +
            int64_t(opts.stackArgBytes);
   }
 
@@ -778,14 +761,13 @@ private:
       // write the return address slot and the Win64 home space (compiled
       // callers never read their outgoing argument area after a call). Its
       // own frame overwrites everything below.
-      int64_t sp = get(call.getArgs()[kRsp]).off;
-      if (s.end() <= sp)
+      int64_t at = get(call.getArgs()[sp]).off;
+      if (s.end() <= at)
         return Seen::Clobbers;
-      int64_t home = opts.convention == Convention::Win64 ? 32 : 0;
-      if (s.off < sp + 8 + home)
+      if (s.off < at + int64_t(arch->callPushBytes + ci.homeSpace))
         return Seen::ReadsWrites;
       // A register save slot is never an outgoing stack argument.
-      return s.off < sp + argArea() && !saveSlot(s) ? Seen::Reads : Seen::No;
+      return s.off < at + argArea() && !saveSlot(s) ? Seen::Reads : Seen::No;
     }
     if (auto jmp = dyn_cast<mach::JumpIndirectOp>(op)) {
       // Without a convention the target may read anything. With one it is
@@ -794,22 +776,22 @@ private:
       // address or through a pointer at a fixed address (PLT/GOT, import
       // thunks) is a tail call, so the red zone is dead; jump tables have
       // an index.
-      Lat l = get(jmp.getState()[kRsp]);
+      Lat l = get(jmp.getState()[sp]);
       if (opts.convention == Convention::None || l.kind != Lat::SP)
         return Seen::Reads;
       Value t = jmp.getTarget();
       auto ld = t.getDefiningOp<mach::LoadOp>();
       bool tailCall = matchPattern(t, m_Constant()) ||
                       (ld && matchPattern(ld.getAddr(), m_Constant()));
-      int64_t redZone =
-          opts.convention == Convention::SysV && !tailCall ? 128 : 0;
+      int64_t redZone = tailCall ? 0 : int64_t(ci.redZone);
       return s.end() > l.off - redZone ? Seen::Reads : Seen::No;
     }
     if (auto ret = dyn_cast<func::ReturnOp>(op)) {
       // Memory below the returned rsp is dead, and so is the home space
       // after a normal return (the caller does not read it back).
-      Lat l = get(ret.getOperand(kRsp));
-      if (l.kind == Lat::SP && l.off == 8 && homeSlot(s))
+      Lat l = get(ret.getOperand(sp));
+      if (l.kind == Lat::SP && l.off == int64_t(arch->callPushBytes) &&
+          homeSlot(s))
         return Seen::No;
       return l.kind != Lat::SP || s.end() > l.off ? Seen::Reads : Seen::No;
     }
@@ -949,7 +931,7 @@ private:
         OpBuilder b = OpBuilder::atBlockBegin(&block);
         for (Slot *s : promoted)
           cur[s->index] = mach::LoadOp::create(
-              b, fn.getLoc(), slotType(*s), fn.getArgument(kMemIdx),
+              b, fn.getLoc(), slotType(*s), fn.getArgument(arch->memIdx),
               slotAddr(b, fn.getLoc(), *s));
       } else {
         unsigned base = block.getNumArguments() - promoted.size();
@@ -1013,9 +995,7 @@ struct PromoteStackPass
   PromoteStackPass(const PromoteStackPass &other)
       : PassWrapper(other), onResult(other.onResult) {}
   explicit PromoteStackPass(const PromoteStackOptions &o) {
-    convention = o.convention == Convention::SysV    ? "sysv"
-                 : o.convention == Convention::Win64 ? "win64"
-                                                     : "none";
+    convention = common::conventionName(o.convention).str();
     stackArgBytes = o.stackArgBytes;
     onResult = o.onResult;
   }
@@ -1032,7 +1012,7 @@ struct PromoteStackPass
 
   Option<std::string> convention{
       *this, "convention",
-      llvm::cl::desc("assumption about calls: none, sysv or win64"),
+      llvm::cl::desc("assumption about calls: none, sysv, win64 or aapcs64"),
       llvm::cl::init("none")};
   Option<unsigned> stackArgBytes{
       *this, "stack-arg-bytes",
@@ -1040,7 +1020,7 @@ struct PromoteStackPass
       llvm::cl::init(64)};
 
   void runOnOperation() override {
-    auto conv = parseConvention(convention);
+    auto conv = common::parseConvention(convention);
     if (!conv) {
       getOperation().emitError("unknown convention '") << convention << "'";
       return signalPassFailure();

@@ -42,6 +42,12 @@ constexpr unsigned kSegIdx0 = kXmmIdx0 + kNumXMMs;
 constexpr unsigned kYmmhIdx0 = kSegIdx0 + kNumSegs;
 constexpr unsigned kMemIdx = kYmmhIdx0 + kNumYMMHs;
 
+// Must match the x86-64 layout in Target/Common (ArchState.cpp,
+// Convention.cpp).
+static_assert(kFlagIdx0 == 16 && kXmmIdx0 == 22 && kSegIdx0 == 38 &&
+                  kYmmhIdx0 == 40 && kMemIdx == 56,
+              "x86 state layout changed: update Target/Common");
+
 /// x86 condition codes, named as in the Jcc/SETcc/CMOVcc mnemonics.
 enum class CondCode {
   O, NO, B, NB, Z, NZ, BE, NBE, S, NS, P, NP, L, NL, LE, NLE

@@ -379,9 +379,15 @@ Plan and status: `docs/dex-design.md`. Committed on branch `android-dex` (no rem
 - **DEX front end finished (session 7, after `2ab787c`)**: debug-info local names in pseudo-Java and jir (`NameLoc`); a `throw` of null inside a try range dispatches a new `NullPointerException`; `invoke-custom`, `invoke-polymorphic`, `const-method-handle/type` in jir, pseudo-Java and JNI C (difftest `test/Dex/indy.test`); `dexdump` parity for the method-handle and call-site sections; parallel method lifting (`liftParallel`, `--threads`); decryptor library models (Base64, AES via `Cipher`, `MessageDigest`, charsets; `test/Dex/deobfuscate-crypto.test`); LLVM IR from jir (`--emit=llvm`, Studio tabs LLVM IR and LLVM IR -O2, `test/Dex/llvm.test`); agent tools for DEX sessions (`lib/Service/DexTools.cpp`, `test/Dex/agent-tools.test`); a project database for DEX sessions (`PATH.kraftwerk.db`, tables `dex_names`/`dex_comments`/`extra`: user names for classes, methods and fields, printed by the pseudo-Java printer through a name map, comments above the method; agent tools `rename`/`comment`; Studio: right-click or `n`/`;`; the agent conversation is saved). Details in `docs/dex-design.md` and `docs/webui.md`.
 - **Corpus robustness run** (`--deobfuscate --emit=java` over all 203 DEX/APK files on the machine, 1,147,514 methods, 92 s): it found a crash in jump threading (`SuccessorOperands[i]` is a null `Value` for operands the terminator produces itself, `jir.dispatch`'s exception; fixed) and an unsound fold (static fields written outside their `<clinit>` were read as their initial value; they are now unknown to the interpreter). After the fixes 0 failures; the decrypted strings in the uploaded AppsFlyer/Facebook-SDK DEX were checked by hand (SDK versions, a URL, an R8-reduced `toString()`).
 
+## Session 8 (2026-12-01): AArch64 started
+
+- `android-dex` was merged into `main` (fast-forward) and deleted; AArch64 work is on branch `aarch64` (uncommitted at the time of writing unless `git log` says otherwise).
+- Decisions settled, A0 core and A1 done: see "Progress" in `docs/aarch64-plan.md`. x86 output stayed byte-identical (checked against a baseline build of `fe7b035` in the worktree `/home/adam/github/kraftwerk-base`, comparison script in the session scratchpad; remove the worktree with `git worktree remove ../kraftwerk-base` when it is no longer needed).
+- 59/59 lit tests pass (new: `test/Lift/aarch64-functions.test`, `test/Lift/aarch64-forms.test`).
+
 ## Next steps
 
-**AArch64** is planned next: `docs/aarch64-plan.md` (phases A0-A7, decisions to settle first, test strategy).
+**AArch64** continues: `docs/aarch64-plan.md` ("Progress", then phases A2-A7).
 
 0. **Android/DEX front end**: D1-D4 and the follow-ups done, including the project database (session 7, above; status
    table and known gaps in `docs/dex-design.md`). Open: a real protected APK as corpus (none on this machine); look at

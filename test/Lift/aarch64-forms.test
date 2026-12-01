@@ -1,0 +1,13 @@
+# AArch64 instruction forms: random encodings of every opcode with a
+# semantic (one each), lifted and compared with Unicorn ARM64 as a single
+# instruction, flags included.
+# REQUIRES: aarch64-cross
+# RUN: kraftwerk-difftest --forms --arch=aarch64 --variants=1 --trials=20 \
+# RUN:   --samples=2000000 | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK: encodings of {{[0-9]+}} opcodes, 0 failed
+
+# Every opcode name in the semantics exists in the linked LLVM.
+# RUN: kraftwerk-lift --arch=aarch64 --list-semantics 2>&1 | FileCheck %s --check-prefix=NAMES
+# NAMES-NOT: unknown MC opcode
+# NAMES: ADDXri

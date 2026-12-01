@@ -62,3 +62,26 @@ def host_cpu_flags():
 
 if {"avx2", "fma"} <= host_cpu_flags():
     config.available_features.add("host-avx2")
+
+# AArch64 test programs: clang cross-compiles them without a sysroot
+# (-nostdlib -static, linked with lld).
+def can_cross_aarch64():
+    import subprocess, tempfile
+    if not shutil.which("clang") or not shutil.which("ld.lld"):
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "t.c")
+        with open(src, "w") as f:
+            f.write("long f(long x){return x+1;}\n")
+        r = subprocess.run(["clang", "--target=aarch64-linux-gnu", "-O2",
+                            "-nostdlib", "-static", "-fuse-ld=lld",
+                            "-Wl,-e,0", src, "-o", os.path.join(d, "t")],
+                           capture_output=True)
+        return r.returncode == 0
+
+if can_cross_aarch64():
+    config.available_features.add("aarch64-cross")
+    config.substitutions.append(
+        ("%clang-a64", "clang --target=aarch64-linux-gnu -O2 -fno-vectorize "
+         "-fno-slp-vectorize -fno-stack-protector -nostdlib -static "
+         "-fuse-ld=lld -Wl,-e,0 -fno-asynchronous-unwind-tables"))

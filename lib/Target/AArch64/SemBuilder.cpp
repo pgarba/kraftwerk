@@ -1,0 +1,524 @@
+//===- SemBuilder.cpp - Builder API for generated AArch64 semantics -------===//
+//
+// Reference: Arm Architecture Reference Manual (A64 pseudocode); the MC
+// operand encodings follow LLVM's AArch64AddressingModes.h.
+//
+//===----------------------------------------------------------------------===//
+
+#include "kraftwerk/Target/AArch64/SemBuilder.h"
+
+#include "kraftwerk/Target/Common/ArchState.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "llvm/Support/MathExtras.h"
+
+using namespace mlir;
+using namespace kraftwerk;
+using namespace kraftwerk::a64;
+using mach::FlagKind;
+using mach::FlagOp;
+
+//===----------------------------------------------------------------------===//
+// Instruction lifecycle
+//===----------------------------------------------------------------------===//
+
+void SemBuilder::begin(uint64_t pc, const llvm::MCInst &i, Location l) {
+  curPc = pc;
+  inst = &i;
+  loc = l;
+  next = state;
+  term = Terminator();
+  err.clear();
+  pendingCall = Value();
+}
+
+LogicalResult SemBuilder::finish() {
+  if (!err.empty())
+    return failure();
+  state = next;
+  if (pendingCall) {
+    auto types = common::archInfo(common::Arch::AArch64).types(b.getContext());
+    auto call =
+        mach::CallOp::create(b, loc, types, pendingCall, state.flatten());
+    state = MachineState::fromRange(call.getResults());
+  }
+  return success();
+}
+
+const llvm::MCOperand &SemBuilder::mcop(unsigned i) {
+  static const llvm::MCOperand invalid;
+  if (i >= inst->getNumOperands()) {
+    fail("operand index out of range");
+    return invalid;
+  }
+  return inst->getOperand(i);
+}
+
+int64_t SemBuilder::rawImm(unsigned i) {
+  const llvm::MCOperand &o = mcop(i);
+  if (!o.isImm()) {
+    if (o.isValid())
+      fail("operand is not an immediate");
+    return 0;
+  }
+  return o.getImm();
+}
+
+//===----------------------------------------------------------------------===//
+// Operands
+//===----------------------------------------------------------------------===//
+
+Value SemBuilder::readReg(const RegRef &r) {
+  switch (r.kind) {
+  case RegRef::X:
+    return state.x[r.idx];
+  case RegRef::W:
+    return slice(state.x[r.idx], 0, 32);
+  case RegRef::SP:
+    return slice(state.x[kSpIdx], 0, r.width);
+  case RegRef::ZR:
+    return cst(0, r.width);
+  case RegRef::V:
+    return slice(state.v[r.idx], 0, r.width);
+  case RegRef::Unsupported:
+    break;
+  }
+  fail("unsupported register");
+  return cst(0, 64);
+}
+
+Value SemBuilder::op(unsigned i) {
+  const llvm::MCOperand &o = mcop(i);
+  if (o.isReg()) {
+    RegRef r = dec.reg(o.getReg());
+    if (r.kind == RegRef::Unsupported) {
+      fail(llvm::Twine("unsupported register ") + dec.regName(o.getReg()));
+      return cst(0, 64);
+    }
+    return readReg(r);
+  }
+  if (o.isImm())
+    return cst(o.getImm(), 64);
+  fail("unsupported operand kind");
+  return cst(0, 64);
+}
+
+void SemBuilder::setOp(unsigned i, Value v) {
+  const llvm::MCOperand &o = mcop(i);
+  if (!o.isReg())
+    return fail("operand is not a register");
+  RegRef r = dec.reg(o.getReg());
+  if (r.kind == RegRef::Unsupported)
+    return fail(llvm::Twine("unsupported register ") +
+                dec.regName(o.getReg()));
+  if (widthOf(v) != r.width)
+    return fail("write width does not match register width");
+  switch (r.kind) {
+  case RegRef::X:
+  case RegRef::W:
+    next.x[r.idx] = zext(64, v);
+    return;
+  case RegRef::SP:
+    next.x[kSpIdx] = zext(64, v);
+    return;
+  case RegRef::ZR:
+    return;
+  case RegRef::V:
+    next.v[r.idx] = zext(128, v);
+    return;
+  case RegRef::Unsupported:
+    return;
+  }
+}
+
+unsigned SemBuilder::opWidth(unsigned i) const {
+  if (i >= inst->getNumOperands() || !inst->getOperand(i).isReg())
+    return 64;
+  RegRef r = dec.reg(inst->getOperand(i).getReg());
+  return r.width ? r.width : 64;
+}
+
+unsigned SemBuilder::width() const { return opWidth(0); }
+
+Value SemBuilder::imm(unsigned i) { return cst(rawImm(i), width()); }
+
+Value SemBuilder::immx(unsigned i, int64_t scale) {
+  return cst(rawImm(i) * scale, 64);
+}
+
+Value SemBuilder::shifted(unsigned i) {
+  Value v = op(i);
+  unsigned enc = unsigned(rawImm(i + 1));
+  unsigned amount = enc & 0x3f;
+  unsigned w = widthOf(v);
+  if (amount >= w) {
+    fail("shift amount out of range");
+    return v;
+  }
+  if (amount == 0)
+    return v;
+  Value n = cst(amount, w);
+  switch ((enc >> 6) & 7) {
+  case 0: return arith::ShLIOp::create(b, loc, v, n);
+  case 1: return arith::ShRUIOp::create(b, loc, v, n);
+  case 2: return arith::ShRSIOp::create(b, loc, v, n);
+  case 3: return ror(v, n);
+  default:
+    fail("unsupported shift type");
+    return v;
+  }
+}
+
+Value SemBuilder::extended(unsigned i) {
+  Value v = op(i);
+  unsigned enc = unsigned(rawImm(i + 1));
+  unsigned amount = enc & 7;
+  unsigned type = (enc >> 3) & 7;
+  unsigned w = width();
+  if (amount > 4) {
+    fail("extend shift out of range");
+    return v;
+  }
+  static const unsigned srcBits[] = {8, 16, 32, 64};
+  unsigned sw = std::min(srcBits[type & 3], widthOf(v));
+  Value part = trunc(sw, v);
+  Value e = type >= 4 ? sext(w, part) : zext(w, part);
+  if (amount)
+    e = arith::ShLIOp::create(b, loc, e, cst(amount, w));
+  return e;
+}
+
+/// DecodeBitMasks for logical immediates: the replicated element.
+static std::optional<uint64_t> decodeLogicalImm(uint64_t val, unsigned regSize) {
+  unsigned n = (val >> 12) & 1, immr = (val >> 6) & 0x3f, imms = val & 0x3f;
+  unsigned combined = (n << 6) | (~imms & 0x3f);
+  if (combined == 0)
+    return std::nullopt;
+  unsigned len = llvm::Log2_32(combined);
+  if (len < 1)
+    return std::nullopt;
+  unsigned size = 1u << len;
+  if (size > regSize)
+    return std::nullopt;
+  unsigned levels = size - 1;
+  unsigned s = imms & levels, r = immr & levels;
+  if (s == levels)
+    return std::nullopt; // all ones is reserved
+  uint64_t elemMask = size == 64 ? ~0ull : (1ull << size) - 1;
+  uint64_t pattern = (s + 1 == 64) ? ~0ull : (1ull << (s + 1)) - 1;
+  if (r)
+    pattern = ((pattern >> r) | (pattern << (size - r))) & elemMask;
+  while (size < regSize) {
+    pattern |= pattern << size;
+    size *= 2;
+  }
+  if (regSize < 64)
+    pattern &= (1ull << regSize) - 1;
+  return pattern;
+}
+
+Value SemBuilder::logimm(unsigned i) {
+  unsigned w = width();
+  auto v = decodeLogicalImm(uint64_t(rawImm(i)), w);
+  if (!v) {
+    fail("reserved logical immediate");
+    return cst(0, w);
+  }
+  return cst(int64_t(*v), w);
+}
+
+Value SemBuilder::roff(unsigned i, unsigned size) {
+  Value r = op(i);
+  bool sign = rawImm(i + 1) != 0;
+  bool shift = rawImm(i + 2) != 0;
+  Value off = widthOf(r) == 32 ? (sign ? sext(64, r) : zext(64, r)) : r;
+  if (shift && size > 1)
+    off = arith::ShLIOp::create(b, loc, off, cst(llvm::Log2_32(size), 64));
+  return off;
+}
+
+Value SemBuilder::pcrel(unsigned i) {
+  return cst(int64_t(curPc + uint64_t(rawImm(i) * 4)), 64);
+}
+Value SemBuilder::adr(unsigned i) {
+  return cst(int64_t(curPc + uint64_t(rawImm(i))), 64);
+}
+Value SemBuilder::adrp(unsigned i) {
+  return cst(int64_t((curPc & ~0xfffull) + uint64_t(rawImm(i)) * 4096), 64);
+}
+
+/// The bitfield masks of DecodeBitMasks(N, imms, immr, FALSE) at width w.
+static void bitfieldMasks(unsigned w, unsigned immr, unsigned imms,
+                          llvm::APInt &wmask, llvm::APInt &tmask) {
+  unsigned levels = w - 1;
+  unsigned s = imms & levels, r = immr & levels;
+  unsigned d = (s - r) & levels;
+  llvm::APInt welem = llvm::APInt::getLowBitsSet(w, s + 1);
+  wmask = welem.rotr(r);
+  tmask = llvm::APInt::getLowBitsSet(w, d + 1);
+}
+
+Value SemBuilder::bitfield(unsigned i, bool sign, Value base) {
+  Value src = op(i);
+  unsigned w = width();
+  unsigned immr = unsigned(rawImm(i + 1)), imms = unsigned(rawImm(i + 2));
+  if (widthOf(src) != w || immr >= w || imms >= w) {
+    fail("bad bitfield operands");
+    return cst(0, w);
+  }
+  llvm::APInt wmask, tmask;
+  bitfieldMasks(w, immr, imms, wmask, tmask);
+  Value rot = immr ? ror(src, cst(immr, w)) : src;
+  Value bot = and_(rot, cst(wmask));
+  if (base) // bfm: keep the destination outside wmask
+    bot = or_(and_(base, cst(~wmask)), bot);
+  Value top;
+  if (base)
+    top = base;
+  else if (sign) // replicate bit `imms` of the source
+    top = arith::ShRSIOp::create(
+        b, loc, arith::ShLIOp::create(b, loc, src, cst(w - 1 - imms, w)),
+        cst(w - 1, w));
+  else
+    top = cst(0, w);
+  return or_(and_(top, cst(~tmask)), and_(bot, cst(tmask)));
+}
+
+Value SemBuilder::ubfm(unsigned i) { return bitfield(i, false, {}); }
+Value SemBuilder::sbfm(unsigned i) { return bitfield(i, true, {}); }
+Value SemBuilder::bfm(unsigned i) { return bitfield(i, false, op(i - 1)); }
+
+Value SemBuilder::extr(unsigned i) {
+  Value hi = op(i), lo = op(i + 1);
+  unsigned w = width();
+  unsigned lsb = unsigned(rawImm(i + 2));
+  if (lsb >= w) {
+    fail("extr lsb out of range");
+    return lo;
+  }
+  if (lsb == 0)
+    return lo;
+  return or_(arith::ShRUIOp::create(b, loc, lo, cst(lsb, w)),
+             arith::ShLIOp::create(b, loc, hi, cst(w - lsb, w)));
+}
+
+Value SemBuilder::movk(unsigned i) {
+  Value old = op(i);
+  unsigned shift = unsigned(rawImm(i + 2));
+  if (shift + 16 > widthOf(old)) {
+    fail("movk shift out of range");
+    return old;
+  }
+  return insertBits(cst(rawImm(i + 1), 16), old, shift);
+}
+
+Value SemBuilder::movz(unsigned i) {
+  unsigned w = width();
+  uint64_t v = uint64_t(rawImm(i) & 0xffff) << rawImm(i + 1);
+  return cst(int64_t(v), w);
+}
+
+Value SemBuilder::movn(unsigned i) {
+  unsigned w = width();
+  uint64_t v = ~(uint64_t(rawImm(i) & 0xffff) << rawImm(i + 1));
+  return cst(int64_t(v), w);
+}
+
+Value SemBuilder::condCode(unsigned cc) {
+  Value n = flag(Flag::N), z = flag(Flag::Z);
+  Value c = flag(Flag::C), v = flag(Flag::V);
+  auto lnot = [&](Value x) { return xor_(x, cst(1, 1)); };
+  // Written so the flag canonicalizations apply: with C = !cf(sub),
+  // !C | Z is cf | zf (ule).
+  Value base;
+  switch (cc >> 1) {
+  case 0: base = z; break;                         // EQ
+  case 1: base = c; break;                         // HS
+  case 2: base = n; break;                         // MI
+  case 3: base = v; break;                         // VS
+  case 4: base = lnot(or_(lnot(c), z)); break;     // HI
+  case 5: base = lnot(xor_(n, v)); break;          // GE
+  case 6: base = lnot(or_(z, xor_(n, v))); break;  // GT
+  default: return cst(1, 1);                       // AL, NV
+  }
+  return (cc & 1) ? lnot(base) : base;
+}
+
+Value SemBuilder::cond(unsigned i) { return condCode(unsigned(rawImm(i)) & 15); }
+
+//===----------------------------------------------------------------------===//
+// Registers and flags
+//===----------------------------------------------------------------------===//
+
+Value SemBuilder::gpr(Reg r) { return state.x[unsigned(r)]; }
+void SemBuilder::setGpr(Reg r, Value v) {
+  if (widthOf(v) != 64)
+    return fail("setGpr width mismatch");
+  next.x[unsigned(r)] = v;
+}
+Value SemBuilder::flag(Flag f) { return state.flags[unsigned(f)]; }
+void SemBuilder::setFlag(Flag f, Value v) {
+  if (widthOf(v) != 1)
+    return fail("setFlag width mismatch");
+  next.flags[unsigned(f)] = v;
+}
+
+void SemBuilder::nzcv(FlagOp kind, ArrayRef<Value> args) {
+  auto f = [&](FlagKind k) -> Value {
+    return mach::FlagOpOp::create(b, loc, b.getI1Type(), k, kind, args);
+  };
+  next.flags[unsigned(Flag::N)] = f(FlagKind::sf);
+  next.flags[unsigned(Flag::Z)] = f(FlagKind::zf);
+  switch (kind) {
+  case FlagOp::add:
+  case FlagOp::adc:
+    next.flags[unsigned(Flag::C)] = f(FlagKind::cf);
+    next.flags[unsigned(Flag::V)] = f(FlagKind::of);
+    break;
+  case FlagOp::sub:
+  case FlagOp::sbb:
+    next.flags[unsigned(Flag::C)] = xor_(f(FlagKind::cf), cst(1, 1));
+    next.flags[unsigned(Flag::V)] = f(FlagKind::of);
+    break;
+  case FlagOp::logic:
+    next.flags[unsigned(Flag::C)] = cst(0, 1);
+    next.flags[unsigned(Flag::V)] = cst(0, 1);
+    break;
+  default:
+    fail("flag operation without NZCV semantics");
+  }
+}
+
+void SemBuilder::ccmp(Value c, FlagOp kind, Value a, Value b2, unsigned i) {
+  unsigned imm = unsigned(rawImm(i)) & 15;
+  nzcv(kind, a, b2);
+  static const Flag order[] = {Flag::V, Flag::C, Flag::Z, Flag::N};
+  for (unsigned bit = 0; bit < 4; ++bit) {
+    Value &slot = next.flags[unsigned(order[bit])];
+    slot = select(c, slot, cst((imm >> bit) & 1, 1));
+  }
+}
+
+void SemBuilder::setNZCV(Value v) {
+  next.flags[unsigned(Flag::N)] = slice(v, 3, 1);
+  next.flags[unsigned(Flag::Z)] = slice(v, 2, 1);
+  next.flags[unsigned(Flag::C)] = slice(v, 1, 1);
+  next.flags[unsigned(Flag::V)] = slice(v, 0, 1);
+}
+
+Value SemBuilder::getNZCV() {
+  Value r = cst(0, 64);
+  static const Flag order[] = {Flag::V, Flag::C, Flag::Z, Flag::N};
+  for (unsigned bit = 0; bit < 4; ++bit)
+    r = or_(r, arith::ShLIOp::create(b, loc, zext(64, flag(order[bit])),
+                                     cst(28 + bit, 64)));
+  return r;
+}
+
+//===----------------------------------------------------------------------===//
+// AArch64 arithmetic
+//===----------------------------------------------------------------------===//
+
+Value SemBuilder::sdivA(Value a, Value b2) {
+  unsigned w = widthOf(a);
+  Value ovf = and_(eq(a, cst(llvm::APInt::getSignedMinValue(w))),
+                   eq(b2, cst(-1, w)));
+  Value q = sdiv(a, select(ovf, cst(1, w), b2)); // INT_MIN / 1 = INT_MIN
+  return select(eq(b2, cst(0, w)), cst(0, w), q);
+}
+
+Value SemBuilder::udivA(Value a, Value b2) {
+  unsigned w = widthOf(a);
+  return select(eq(b2, cst(0, w)), cst(0, w), udiv(a, b2));
+}
+
+Value SemBuilder::rbit(Value a) {
+  unsigned w = widthOf(a);
+  Value r = bswap(a);
+  // Swap nibbles, bit pairs and bits within each byte.
+  static const uint64_t masks[] = {0x0f0f0f0f0f0f0f0full, 0x3333333333333333ull,
+                                   0x5555555555555555ull};
+  unsigned shift = 4;
+  for (uint64_t m : masks) {
+    Value mk = cst(llvm::APInt(w, m, false, /*implicitTrunc=*/true));
+    Value s = cst(shift, w);
+    r = or_(and_(arith::ShRUIOp::create(b, loc, r, s), mk),
+            arith::ShLIOp::create(b, loc, and_(r, mk), s));
+    shift /= 2;
+  }
+  return r;
+}
+
+Value SemBuilder::cls(Value a) {
+  unsigned w = widthOf(a);
+  Value x = xor_(a, arith::ShRSIOp::create(b, loc, a, cst(1, w)));
+  return sub(ctlz(x), cst(1, w));
+}
+
+Value SemBuilder::revLanes(unsigned lw, Value a) {
+  return lanes(lw, a, [&](Value x) { return bswap(x); });
+}
+
+/// System register encodings (op0:op1:CRn:CRm:op2) as MC gives them.
+static constexpr unsigned sysreg(unsigned op0, unsigned op1, unsigned crn,
+                                 unsigned crm, unsigned op2) {
+  return (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
+}
+
+Value SemBuilder::mrs(unsigned i) {
+  unsigned r = unsigned(rawImm(i));
+  switch (r) {
+  case sysreg(3, 3, 13, 0, 2): // TPIDR_EL0
+    return state.tpidr;
+  case sysreg(3, 3, 4, 2, 0): // NZCV
+    return getNZCV();
+  case sysreg(3, 3, 4, 4, 0): // FPCR: the default mode FP semantics assume
+    return cst(0, 64);
+  case sysreg(3, 3, 14, 0, 1): // CNTPCT_EL0
+  case sysreg(3, 3, 14, 0, 2): // CNTVCT_EL0
+    return mach::OpaqueOp::create(b, loc, b.getI64Type(), "a64.cntvct",
+                                  ValueRange{});
+  case sysreg(3, 3, 0, 0, 7): // DCZID_EL0: 64-byte blocks (DC ZVA)
+    return cst(4, 64);
+  default:
+    fail("system register not modelled");
+    return cst(0, 64);
+  }
+}
+
+void SemBuilder::msr(unsigned i, Value v) {
+  unsigned r = unsigned(rawImm(i));
+  switch (r) {
+  case sysreg(3, 3, 13, 0, 2):
+    next.tpidr = v;
+    return;
+  case sysreg(3, 3, 4, 2, 0):
+    setNZCV(trunc(4, arith::ShRUIOp::create(b, loc, v, cst(28, 64))));
+    return;
+  case sysreg(3, 3, 4, 4, 0): // FPCR: dropped (default mode assumed)
+    return;
+  default:
+    fail("system register not modelled");
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Control
+//===----------------------------------------------------------------------===//
+
+Value SemBuilder::nextPc() { return cst(int64_t(curPc + 4), 64); }
+void SemBuilder::jump(Value target) {
+  term.kind = Terminator::Jump;
+  term.target = target;
+}
+void SemBuilder::branch(Value c, Value target) {
+  term.kind = Terminator::Branch;
+  term.cond = c;
+  term.target = target;
+}
+void SemBuilder::call(Value target) {
+  next.x[30] = nextPc();
+  pendingCall = target;
+}
+void SemBuilder::ret() { term.kind = Terminator::Return; }
+void SemBuilder::trap() { term.kind = Terminator::Trap; }

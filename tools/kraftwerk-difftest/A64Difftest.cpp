@@ -1,0 +1,722 @@
+//===- A64Difftest.cpp - Lifted AArch64 code vs. Unicorn ARM64 -------------===//
+//
+// The AArch64 side of kraftwerk-difftest:
+//
+//   kraftwerk-difftest A64-BINARY --func=NAME[:ARGKINDS] [--abi=aapcs64]
+//   kraftwerk-difftest --forms --arch=aarch64 [--filter=OPCODE-REGEX]
+//
+// Functions: lifted (with the state wrapper), lowered to LLVM, JIT-compiled
+// for this host, then run against the original bytes in Unicorn (CPU "max")
+// from the same random state: x0-x30, sp, NZCV, v0-v31, tpidr_el0, the
+// stack and a scratch buffer must match. ARGKINDS apply to x0-x7 (`any`,
+// `small` 0..63, `ptr` into the scratch buffer). Image segments, stack and
+// scratch are mapped at the same addresses in this process and in Unicorn
+// (uc_mem_map_ptr), so lifted loads and stores see the same memory.
+//
+// Forms: random 32-bit words are decoded with LLVM MC and grouped by opcode;
+// every opcode with a semantic gets up to --variants encodings. Each runs as
+// one instruction in a page of `ret`s (so branch targets return), with
+// registers that are random, small, or pointers into the scratch buffer.
+//
+//===----------------------------------------------------------------------===//
+
+#include "A64Difftest.h"
+
+#include "kraftwerk/Conversion/Passes.h"
+#include "kraftwerk/Target/AArch64/Decoder.h"
+#include "kraftwerk/Target/AArch64/Lifter.h"
+#include "kraftwerk/Target/AArch64/MachineState.h"
+#include "kraftwerk/Target/AArch64/SemBuilder.h"
+#include "kraftwerk/Target/Common/Convention.h"
+#include "kraftwerk/Target/X86/Passes.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/ExecutionEngine/ExecutionEngine.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/Passes.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/MC/MCInstrDesc.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Regex.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <unicorn/unicorn.h>
+
+#include <csetjmp>
+#include <csignal>
+#include <cstring>
+#include <map>
+#include <set>
+#include <random>
+#include <sys/mman.h>
+
+using namespace llvm;
+using namespace kraftwerk;
+using namespace kraftwerk::a64;
+
+namespace {
+
+constexpr uint64_t kPage = 0x1000;
+constexpr uint64_t kScratchSize = 1 << 18; // covers scaled imm12 offsets
+constexpr uint64_t kReturnAddr = 0xdead0000;
+constexpr uint32_t kRet = 0xd65f03c0;
+
+struct alignas(16) State {
+  uint64_t x[kNumXRegs + 1]; // x0-x30, sp
+  uint8_t flags[kNumFlags];  // n z c v
+  uint8_t pad[12];
+  uint8_t v[kNumVRegs][16];
+  uint64_t tpidr;
+  uint64_t pad2;
+};
+static_assert(offsetof(State, flags) == StateLayout::flag(0), "layout");
+static_assert(offsetof(State, v) == StateLayout::v(0), "layout");
+static_assert(offsetof(State, tpidr) == StateLayout::tpidr, "layout");
+
+int ucX(unsigned i) {
+  if (i < 29)
+    return UC_ARM64_REG_X0 + i;
+  return i == 29 ? UC_ARM64_REG_X29 : i == 30 ? UC_ARM64_REG_X30
+                                              : UC_ARM64_REG_SP;
+}
+
+std::string hex16(const uint8_t *p) {
+  std::string s;
+  for (int i = 15; i >= 0; --i)
+    s += formatv("{0:x-2}", unsigned(p[i])).str();
+  return s;
+}
+
+jmp_buf *unresolvedExit = nullptr;
+uint64_t unresolvedTarget = 0;
+
+extern "C" void kraftwerkA64JumpIndirect(uint64_t target) {
+  if (unresolvedExit) {
+    unresolvedTarget = target;
+    longjmp(*unresolvedExit, 1);
+  }
+  errs() << "lifted code reached an unresolved jump to 0x"
+         << utohexstr(target) << "\n";
+  std::abort();
+}
+
+extern "C" void kraftwerkA64CallOut() {
+  if (unresolvedExit) {
+    unresolvedTarget = 0;
+    longjmp(*unresolvedExit, 2);
+  }
+  errs() << "lifted code called out of the function\n";
+  std::abort();
+}
+
+sigjmp_buf liftedFault;
+volatile sig_atomic_t liftedFaultArmed = 0;
+
+void onLiftedFault(int sig) {
+  if (liftedFaultArmed) {
+    liftedFaultArmed = 0;
+    siglongjmp(liftedFault, sig);
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+struct Jitted {
+  std::unique_ptr<mlir::ExecutionEngine> engine;
+  void (*fn)(void *) = nullptr;
+};
+
+Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
+                            uint64_t addr, StringRef name,
+                            const A64Options &o) {
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      mlir::ModuleOp::create(mlir::UnknownLoc::get(&ctx));
+  LiftOptions opts;
+  opts.emitStateWrapper = true;
+  std::string diag;
+  mlir::ScopedDiagnosticHandler handler(&ctx, [&](mlir::Diagnostic &d) {
+    if (diag.empty())
+      diag = d.str();
+    return mlir::success();
+  });
+  if (failed(a64::liftFunction(*module, image, addr, name, opts)))
+    return createStringError("lift failed: " + diag);
+  mlir::PassManager pm(&ctx);
+  pm.addPass(mlir::createCanonicalizerPass());
+  pm.addPass(mlir::createCSEPass());
+  pm.addNestedPass<mlir::func::FuncOp>(x86::createFoldImageLoadsPass(image));
+  if (!o.noVectorize) {
+    pm.addPass(kraftwerk::createMachVectorize());
+    pm.addPass(mlir::createCanonicalizerPass());
+    pm.addPass(mlir::createCSEPass());
+  }
+  if (!o.abi.empty()) {
+    auto conv = common::parseConvention(o.abi);
+    if (!conv || *conv != common::Convention::AAPCS64)
+      return createStringError("--abi needs aapcs64 for AArch64 code");
+    x86::addAbiPipeline(pm, {*conv});
+  } else if (!o.promoteStack.empty()) {
+    auto conv = common::parseConvention(o.promoteStack);
+    if (!conv || (*conv != common::Convention::None &&
+                  *conv != common::Convention::AAPCS64))
+      return createStringError("--promote-stack needs none or aapcs64");
+    x86::addPromoteStackPipeline(pm, {*conv});
+  }
+  pm.addPass(kraftwerk::createConvertMachToLLVM());
+  if (failed(pm.run(*module)))
+    return createStringError("lowering failed: " + diag);
+  auto engine = mlir::ExecutionEngine::create(*module);
+  if (!engine)
+    return engine.takeError();
+  std::vector<std::string> callStubs;
+  module->walk([&](mlir::LLVM::LLVMFuncOp f) {
+    if (f.isExternal() && f.getName().starts_with("__kraftwerk_call"))
+      callStubs.push_back(f.getName().str());
+  });
+  (*engine)->registerSymbols([&](orc::MangleAndInterner interner) {
+    orc::SymbolMap map;
+    map[interner("__kraftwerk_jump_indirect")] = {
+        orc::ExecutorAddr::fromPtr(&kraftwerkA64JumpIndirect),
+        JITSymbolFlags::Exported};
+    for (const std::string &n : callStubs)
+      map[interner(n)] = {orc::ExecutorAddr::fromPtr(&kraftwerkA64CallOut),
+                          JITSymbolFlags::Exported};
+    return map;
+  });
+  auto fnAddr = (*engine)->lookup((name + ".state").str());
+  if (!fnAddr)
+    return fnAddr.takeError();
+  Jitted j;
+  j.fn = reinterpret_cast<void (*)(void *)>(*fnAddr);
+  j.engine = std::move(*engine);
+  return j;
+}
+
+struct Region {
+  uint64_t addr, size;
+  std::vector<uint8_t> initial;
+};
+
+class Harness {
+public:
+  Harness(const BinaryImage &img, const A64Options &o,
+          uint64_t stackSize = 1 << 20)
+      : image(img), opts(o), rng(o.seed), kStackSize(stackSize) {}
+  ~Harness() {
+    if (uc)
+      uc_close(uc);
+  }
+
+  bool setup() {
+    if (uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc) != UC_ERR_OK)
+      return fail("unicorn init failed");
+    // The newest CPU Unicorn has (LSE atomics, etc.).
+    if (uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX) != UC_ERR_OK)
+      return fail("cannot select the unicorn CPU model");
+    for (const auto &seg : image.segments()) {
+      uint64_t lo = seg.addr & ~(kPage - 1);
+      uint64_t hi = (seg.addr + seg.bytes.size() + kPage - 1) & ~(kPage - 1);
+      if (!regions.empty() && lo < regions.back().addr + regions.back().size)
+        lo = regions.back().addr + regions.back().size;
+      if (lo < hi) {
+        if (!mapBoth(lo, hi - lo))
+          return false;
+        regions.push_back({lo, hi - lo, std::vector<uint8_t>(hi - lo)});
+      }
+    }
+    for (const auto &seg : image.segments())
+      for (auto &r : regions)
+        for (uint64_t i = 0; i < seg.bytes.size(); ++i) {
+          uint64_t a = seg.addr + i;
+          if (a >= r.addr && a < r.addr + r.size)
+            r.initial[a - r.addr] = seg.bytes[i];
+        }
+    stack = allocBoth(kStackSize);
+    scratch = allocBoth(kScratchSize);
+    return stack && scratch;
+  }
+
+  enum Outcome { Ok, Mismatch, Skipped, Incomplete };
+
+  /// Register choice for forms: random, small, or a pointer into scratch.
+  void randomizeForForms(State &in) {
+    for (unsigned i = 0; i <= 30; ++i) {
+      unsigned k = rng() % 20;
+      if (k < 5)
+        in.x[i] = rng();
+      else if (k < 12)
+        in.x[i] = rng() % 64;
+      else
+        in.x[i] = scratch + kScratchSize / 2 + (rng() % 512) - 256;
+    }
+  }
+
+  /// One trial from a random state. `flagsLive`: compare NZCV.
+  Outcome trial(uint64_t entry, void (*lifted)(void *),
+                ArrayRef<std::string> argKinds, unsigned n, bool formsMode,
+                bool keepLr = true) {
+    State in{};
+    for (auto &x : in.x)
+      x = rng();
+    for (auto &f : in.flags)
+      f = rng() & 1;
+    for (auto &v : in.v)
+      for (auto &b : v)
+        b = rng();
+    in.tpidr = scratch + kScratchSize / 4;
+    if (formsMode)
+      randomizeForForms(in);
+    for (size_t i = 0; i < argKinds.size() && i < 8; ++i) {
+      if (argKinds[i] == "small")
+        in.x[i] = rng() % 64;
+      else if (argKinds[i] == "ptr")
+        in.x[i] = scratch + kScratchSize / 2 + 8 * (rng() % 64);
+    }
+    uint64_t sp = (stack + kStackSize / 2) & ~uint64_t(15);
+    in.x[kSpIdx] = sp;
+    // Forms: only branches and returns reach the ret through x30; other
+    // forms stop after the instruction and the add (count 2), so x30 is
+    // an ordinary operand there.
+    if (!formsMode || keepLr)
+      in.x[30] = kReturnAddr;
+    std::vector<uint8_t> scratchInit(kScratchSize);
+    for (auto &b : scratchInit)
+      b = rng();
+
+    // Reference run.
+    resetMemory(scratchInit);
+    for (unsigned i = 0; i <= kNumXRegs; ++i)
+      uc_reg_write(uc, ucX(i), &in.x[i]);
+    uint64_t nzcv = 0;
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      nzcv |= uint64_t(in.flags[i] & 1) << (31 - i);
+    uc_reg_write(uc, UC_ARM64_REG_NZCV, &nzcv);
+    uint64_t fpcr = 0;
+    uc_reg_write(uc, UC_ARM64_REG_FPCR, &fpcr);
+    for (unsigned i = 0; i < kNumVRegs; ++i)
+      uc_reg_write(uc, UC_ARM64_REG_Q0 + i, in.v[i]);
+    uc_reg_write(uc, UC_ARM64_REG_TPIDR_EL0, &in.tpidr);
+    uc_err e = formsMode ? uc_emu_start(uc, entry, kReturnAddr, 0, 2)
+                         : uc_emu_start(uc, entry, kReturnAddr, 0, 50'000'000);
+    uint64_t pc = 0;
+    uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
+    if (e == UC_ERR_EXCEPTION || pc == entry)
+      return Skipped; // the instruction itself faulted (brk, udf, svc)
+    if (e != UC_ERR_OK) {
+      if (formsMode && (e == UC_ERR_READ_UNMAPPED ||
+                        e == UC_ERR_WRITE_UNMAPPED ||
+                        e == UC_ERR_FETCH_UNMAPPED ||
+                        e == UC_ERR_READ_UNALIGNED ||
+                        e == UC_ERR_WRITE_UNALIGNED ||
+                        e == UC_ERR_FETCH_UNALIGNED))
+        return Skipped; // random addresses
+      return mismatch(formatv("trial {0}: unicorn: {1} at {2:x}", n,
+                              uc_strerror(e), pc)
+                          .str());
+    }
+    if (!formsMode && pc != kReturnAddr)
+      return mismatch(formatv("trial {0}: unicorn stopped at {1:x}", n, pc)
+                          .str());
+    State hw{};
+    for (unsigned i = 0; i <= kNumXRegs; ++i)
+      uc_reg_read(uc, ucX(i), &hw.x[i]);
+    uc_reg_read(uc, UC_ARM64_REG_NZCV, &nzcv);
+    for (unsigned i = 0; i < kNumFlags; ++i)
+      hw.flags[i] = (nzcv >> (31 - i)) & 1;
+    for (unsigned i = 0; i < kNumVRegs; ++i)
+      uc_reg_read(uc, UC_ARM64_REG_Q0 + i, hw.v[i]);
+    uc_reg_read(uc, UC_ARM64_REG_TPIDR_EL0, &hw.tpidr);
+    std::vector<uint8_t> hwStack(kStackSize), hwScratch(kScratchSize);
+    uc_mem_read(uc, stack, hwStack.data(), kStackSize);
+    uc_mem_read(uc, scratch, hwScratch.data(), kScratchSize);
+
+    // Lifted run from the same memory.
+    resetMemory(scratchInit);
+    State out = in;
+    jmp_buf exit;
+    if (int why = setjmp(exit)) {
+      unresolvedExit = nullptr;
+      err = why == 2 ? formatv("trial {0}: the lift called out", n).str()
+                     : formatv("trial {0}: reached an unresolved jump to {1:x}",
+                               n, unresolvedTarget)
+                           .str();
+      return Incomplete;
+    }
+    unresolvedExit = &exit;
+    if (int sig = sigsetjmp(liftedFault, 1)) {
+      unresolvedExit = nullptr;
+      return mismatch(
+          formatv("trial {0}: the lifted code faulted (signal {1}); the "
+                  "reference did not",
+                  n, sig)
+              .str());
+    }
+    struct sigaction sa {}, oldSegv{}, oldBus{};
+    sa.sa_handler = onLiftedFault;
+    sigaction(SIGSEGV, &sa, &oldSegv);
+    sigaction(SIGBUS, &sa, &oldBus);
+    liftedFaultArmed = 1;
+    lifted(&out);
+    liftedFaultArmed = 0;
+    sigaction(SIGSEGV, &oldSegv, nullptr);
+    sigaction(SIGBUS, &oldBus, nullptr);
+    unresolvedExit = nullptr;
+
+    // With --abi, only what AAPCS64 defines at a return. Written out here,
+    // independently of the lifter's ConventionInfo.
+    BitVector live(kNumStateValues, true);
+    bool abi = !opts.abi.empty();
+    if (abi) {
+      live.reset();
+      for (unsigned r : {0u, 1u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u,
+                         28u, 29u, kSpIdx})
+        live.set(r);
+      for (unsigned i = 0; i < 4; ++i)
+        live.set(kVIdx0 + i);
+      live.set(kTpidrIdx);
+    }
+    for (unsigned i = 0; i <= kNumXRegs; ++i)
+      if (live[i] && out.x[i] != hw.x[i])
+        return mismatch(formatv("trial {0}: {1} lifted={2:x} hw={3:x} "
+                                "(input {4:x})",
+                                n, i == kSpIdx ? std::string("sp")
+                                               : "x" + std::to_string(i),
+                                out.x[i], hw.x[i], in.x[i])
+                            .str());
+    static const char *const flagNames[] = {"N", "Z", "C", "V"};
+    if (!abi)
+      for (unsigned i = 0; i < kNumFlags; ++i)
+        if ((out.flags[i] & 1) != hw.flags[i])
+          return mismatch(formatv("trial {0}: {1} lifted={2} hw={3}", n,
+                                  flagNames[i], out.flags[i] & 1, hw.flags[i])
+                              .str());
+    for (unsigned i = 0; i < kNumVRegs; ++i)
+      if (live[kVIdx0 + i] && std::memcmp(out.v[i], hw.v[i], 16))
+        return mismatch(formatv("trial {0}: v{1} lifted={2} hw={3}", n, i,
+                                hex16(out.v[i]), hex16(hw.v[i]))
+                            .str());
+    if (out.tpidr != hw.tpidr)
+      return mismatch(formatv("trial {0}: tpidr_el0 lifted={1:x} hw={2:x}", n,
+                              out.tpidr, hw.tpidr)
+                          .str());
+    // With stack promotion, memory below the final sp is dead.
+    size_t liveFrom = 0;
+    uint64_t hsp = hw.x[kSpIdx];
+    if ((abi || !opts.promoteStack.empty()) && hsp > stack &&
+        hsp <= stack + kStackSize)
+      liveFrom = hsp - stack;
+    if (auto d = firstDiff(stack, hwStack, liveFrom))
+      return mismatch(formatv("trial {0}: stack differs at {1:x}", n, *d).str());
+    if (auto d = firstDiff(scratch, hwScratch))
+      return mismatch(
+          formatv("trial {0}: memory differs at {1:x}", n, *d).str());
+    return Ok;
+  }
+
+  const std::string &error() const { return err; }
+
+  /// Forms mode: replaces the first region by a page of `ret`s with `insn`
+  /// at `at`, and `add x16, x16, #1` after it (so a fall-through differs
+  /// from a branch to the ret two instructions on).
+  void setCode(uint64_t at, uint32_t insn) {
+    Region &r = regions[0];
+    for (size_t i = 0; i + 4 <= r.size; i += 4)
+      std::memcpy(&r.initial[i], &kRet, 4);
+    uint32_t addX16 = 0x91000610; // add x16, x16, #1
+    std::memcpy(&r.initial[at - r.addr], &insn, 4);
+    std::memcpy(&r.initial[at - r.addr + 4], &addX16, 4);
+  }
+
+private:
+  bool fail(const std::string &m) {
+    err = m;
+    return false;
+  }
+  Outcome mismatch(const std::string &m) {
+    err = m;
+    return Mismatch;
+  }
+
+  bool mapBoth(uint64_t addr, uint64_t size) {
+    void *p = mmap(reinterpret_cast<void *>(addr), size,
+                   PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED || p != reinterpret_cast<void *>(addr))
+      return fail("cannot map 0x" + utohexstr(addr) + " in this process");
+    if (uc_mem_map_ptr(uc, addr, size, UC_PROT_ALL, p) != UC_ERR_OK)
+      return fail("cannot map 0x" + utohexstr(addr) + " in unicorn");
+    return true;
+  }
+
+  uint64_t allocBoth(uint64_t size) {
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+      fail("mmap failed");
+      return 0;
+    }
+    uint64_t a = reinterpret_cast<uint64_t>(p);
+    if (uc_mem_map_ptr(uc, a, size, UC_PROT_ALL, p) != UC_ERR_OK) {
+      fail("cannot map scratch in unicorn");
+      return 0;
+    }
+    return a;
+  }
+
+  void resetMemory(const std::vector<uint8_t> &scratchInit) {
+    for (const Region &r : regions) {
+      std::memcpy(reinterpret_cast<void *>(r.addr), r.initial.data(), r.size);
+      uc_ctl_remove_cache(uc, r.addr, r.addr + r.size);
+    }
+    std::memset(reinterpret_cast<void *>(stack), 0, kStackSize);
+    std::memcpy(reinterpret_cast<void *>(scratch), scratchInit.data(),
+                kScratchSize);
+  }
+
+  std::optional<uint64_t> firstDiff(uint64_t host,
+                                    const std::vector<uint8_t> &hw,
+                                    size_t from = 0) {
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(host);
+    for (size_t i = from; i < hw.size(); ++i)
+      if (p[i] != hw[i])
+        return host + i;
+    return std::nullopt;
+  }
+
+  const BinaryImage &image;
+  const A64Options &opts;
+  std::mt19937_64 rng;
+  const uint64_t kStackSize;
+  uc_engine *uc = nullptr;
+  std::vector<Region> regions;
+  uint64_t stack = 0, scratch = 0;
+  std::string err;
+};
+
+} // namespace
+
+int kraftwerk::runA64Functions(mlir::MLIRContext &ctx, const BinaryImage &image,
+                               ArrayRef<std::string> funcs,
+                               const A64Options &o) {
+  Harness harness(image, o);
+  if (!harness.setup()) {
+    errs() << harness.error() << "\n";
+    return 2;
+  }
+  unsigned failures = 0;
+  for (const std::string &spec : funcs) {
+    auto [name, kindStr] = StringRef(spec).split(':');
+    SmallVector<StringRef> kindRefs;
+    if (!kindStr.empty())
+      kindStr.split(kindRefs, ',');
+    std::vector<std::string> kinds;
+    for (StringRef k : kindRefs)
+      kinds.push_back(k.str());
+    std::optional<uint64_t> addr = image.symbolAddress(name);
+    uint64_t hexAddr = 0;
+    if (!addr && name.starts_with("0x") &&
+        !name.drop_front(2).getAsInteger(16, hexAddr))
+      addr = hexAddr;
+    if (!addr) {
+      outs() << "FAIL " << name << ": unknown symbol\n";
+      ++failures;
+      continue;
+    }
+    auto j = liftAndJit(ctx, image, *addr, name, o);
+    if (!j) {
+      outs() << "FAIL " << name << ": " << toString(j.takeError()) << "\n";
+      ++failures;
+      continue;
+    }
+    bool ok = true;
+    unsigned compared = 0, incomplete = 0;
+    std::string incompleteWhy;
+    for (unsigned t = 0; t < o.trials && ok; ++t) {
+      auto r = harness.trial(*addr, j->fn, kinds, t, /*formsMode=*/false);
+      ok = r != Harness::Mismatch;
+      compared += r == Harness::Ok;
+      if (r == Harness::Incomplete && !incomplete++)
+        incompleteWhy = harness.error();
+    }
+    if (ok) {
+      outs() << "PASS " << name << " (" << o.trials << " trials";
+      if (compared != o.trials)
+        outs() << ", " << compared << " compared";
+      if (incomplete)
+        outs() << ", " << incomplete << " incomplete: " << incompleteWhy;
+      outs() << ")\n";
+    } else {
+      outs() << "FAIL " << name << ": " << harness.error() << "\n";
+      ++failures;
+    }
+  }
+  return failures ? 1 : 0;
+}
+
+int kraftwerk::runA64Forms(mlir::MLIRContext &ctx, const A64Options &o) {
+  Decoder &dec = Decoder::get();
+  // Opcodes with a semantic.
+  std::set<unsigned> supported;
+  for (const char *const *n = kSupportedOpcodes; *n; ++n)
+    if (auto opc = dec.opcodeNamed(*n))
+      supported.insert(*opc);
+  std::optional<Regex> re;
+  if (!o.filter.empty())
+    re.emplace("^(" + o.filter + ")$");
+
+  // Sample encodings: random words, kept per opcode (up to `variants`).
+  constexpr uint64_t kCode = 0x40000000, kCodeSize = 1 << 21;
+  constexpr uint64_t kAt = kCode + kCodeSize / 2;
+  std::mt19937_64 rng(o.seed);
+  std::map<std::string, std::vector<uint32_t>> samples;
+  // Phase 1 decodes random words; phase 2 mutates decodable words found so
+  // far (flips 1-3 bits in bits 10-31, fresh register fields), which finds
+  // encodings with many fixed bits (hints, one-source data processing,
+  // acquire/release) that random words almost never hit.
+  std::vector<uint32_t> pool;
+  auto consider = [&](uint32_t w) {
+    uint8_t bytes[4];
+    std::memcpy(bytes, &w, 4);
+    MCInst inst;
+    if (!dec.decode(bytes, kAt, inst) || !supported.count(inst.getOpcode()))
+      return;
+    if (pool.size() < 1'000'000)
+      pool.push_back(w);
+    std::string name = dec.opcodeName(inst.getOpcode()).str();
+    if (re && !re->match(name))
+      return;
+    // Calls leave the function; their targets cannot be lifted alone.
+    const MCInstrDesc &d = dec.desc(inst.getOpcode());
+    if (d.isCall() || (d.isIndirectBranch() && !d.isReturn()))
+      return;
+    // A return through another register than x30 continues at a random
+    // address in the reference run.
+    if (d.isReturn() && inst.getNumOperands() && inst.getOperand(0).isReg() &&
+        dec.reg(inst.getOperand(0).getReg()).idx != 30)
+      return;
+    // A store-exclusive without a preceding load-exclusive fails on
+    // hardware (no exclusive monitor); the semantics model the compiled
+    // ldxr/stxr loop, where it succeeds. Tested in function mode instead.
+    if (StringRef(name).starts_with("STXR") ||
+        StringRef(name).starts_with("STLXR"))
+      return;
+    // Branch targets must lie in the page of rets.
+    if (auto t = dec.branchTarget(inst, kAt))
+      if (*t < kCode || *t >= kCode + kCodeSize)
+        return;
+    auto &v = samples[name];
+    if (v.size() < o.variants && !llvm::is_contained(v, w))
+      v.push_back(w);
+  };
+  // Fixed encodings random words do not reach: hints, barriers, returns.
+  for (uint32_t w : {0xd503201fu, 0xd503233fu, 0xd50323bfu, 0xd503237fu,
+                     0xd50323ffu, 0xd503231fu, 0xd503235fu, 0xd503239fu,
+                     0xd50323dfu, 0xd50320ffu, 0xd503305fu, 0xd5033bbfu,
+                     0xd5033f9fu, 0xd5033fdfu, 0xd65f03c0u, 0xd65f0bffu,
+                     0xd65f0fffu, 0xd503245fu,
+                     // clz/cls/rbit/rev x/w, ldar/ldaxr/ldxr/ldapr, stlr
+                     0xdac01020u, 0x5ac01020u, 0xdac01420u, 0x5ac01420u,
+                     0xdac00020u, 0x5ac00020u, 0xdac00c20u, 0x5ac00820u,
+                     0xdac00420u, 0x5ac00420u, 0xdac00820u, 0xc8dffc20u,
+                     0x88dffc20u, 0x48dffc20u, 0x08dffc20u, 0xc85ffc20u,
+                     0x885ffc20u, 0x485ffc20u, 0x085ffc20u, 0xc85f7c20u,
+                     0x885f7c20u, 0x485f7c20u, 0x085f7c20u, 0xf8bfc020u,
+                     0xb8bfc020u, 0x38bfc020u, 0xc89ffc20u, 0x889ffc20u,
+                     0x489ffc20u, 0x089ffc20u,
+                     // mrs/msr tpidr_el0, nzcv; mrs fpcr, dczid_el0
+                     0xd53bd040u, 0xd51bd040u, 0xd53b4200u, 0xd51b4200u,
+                     0xd53b4400u, 0xd53b00e0u})
+  {
+    consider(w);
+    for (unsigned k = 0; k < 64; ++k) // with other registers
+      consider((w & ~0x3ffu) | (uint32_t(rng()) & 0x3ff));
+  }
+  for (unsigned i = 0; i < o.samples / 2; ++i)
+    consider(uint32_t(rng()));
+  for (unsigned i = 0; i < o.samples / 2 && !pool.empty(); ++i) {
+    uint32_t w = pool[rng() % pool.size()];
+    unsigned flips = 1 + rng() % 3;
+    for (unsigned k = 0; k < flips; ++k)
+      w ^= 1u << (10 + rng() % 22);
+    w = (w & ~0x3ffu) | (uint32_t(rng()) & 0x3ff);
+    consider(w);
+  }
+
+  // One image: a page of rets at kCode.
+  BinaryImage::Segment seg;
+  seg.addr = kCode;
+  seg.bytes.assign(kCodeSize, 0);
+  for (size_t i = 0; i < kCodeSize; i += 4)
+    std::memcpy(&seg.bytes[i], &kRet, 4);
+  seg.executable = true;
+  BinaryImage image = BinaryImage::fromBytes(kCode, seg.bytes,
+                                             BinaryImage::Arch::AArch64);
+  Harness harness(image, o, /*stackSize=*/1 << 16);
+  if (!harness.setup()) {
+    errs() << harness.error() << "\n";
+    return 2;
+  }
+  unsigned forms = 0, failed = 0, skippedForms = 0;
+  for (auto &[name, words] : samples) {
+    for (uint32_t w : words) {
+      ++forms;
+      uint8_t bytes[4];
+      std::memcpy(bytes, &w, 4);
+      std::vector<uint8_t> code(seg.bytes);
+      std::memcpy(&code[kAt - kCode], &w, 4);
+      uint32_t addX16 = 0x91000610;
+      std::memcpy(&code[kAt - kCode + 4], &addX16, 4);
+      BinaryImage formImage =
+          BinaryImage::fromBytes(kCode, code, BinaryImage::Arch::AArch64);
+      MCInst inst;
+      dec.decode(bytes, kAt, inst);
+      std::string text = dec.print(inst, kAt);
+      auto j = liftAndJit(ctx, formImage, kAt, "form", o);
+      if (!j) {
+        std::string why = toString(j.takeError());
+        if (StringRef(why).contains("not modelled")) {
+          ++skippedForms; // e.g. system registers
+          continue;
+        }
+        outs() << "FAIL " << name << " [" << text << "] "
+               << formatv("{0:x-8}", w) << ": " << why << "\n";
+        ++failed;
+        continue;
+      }
+      harness.setCode(kAt, w);
+      unsigned compared = 0;
+      bool ok = true;
+      const MCInstrDesc &d = dec.desc(inst.getOpcode());
+      bool keepLr = d.isBranch() || d.isReturn();
+      for (unsigned t = 0; t < o.trials && ok; ++t) {
+        auto r = harness.trial(kAt, j->fn, {}, t, /*formsMode=*/true, keepLr);
+        if (r == Harness::Mismatch || r == Harness::Incomplete) {
+          ok = false;
+          outs() << "FAIL " << name << " [" << text << "] "
+                 << formatv("{0:x-8}", w) << ": " << harness.error() << "\n";
+        }
+        compared += r == Harness::Ok;
+      }
+      if (!ok) {
+        ++failed;
+        continue;
+      }
+      if (!compared)
+        ++skippedForms;
+      if (o.verbose)
+        outs() << "ok   " << name << " [" << text << "] (" << compared
+               << " compared)\n";
+    }
+  }
+  unsigned noSample = 0;
+  for (const char *const *n = kSupportedOpcodes; *n; ++n)
+    if ((!re || re->match(*n)) && !samples.count(*n))
+      ++noSample;
+  outs() << forms << " encodings of " << samples.size() << " opcodes, "
+         << failed << " failed, " << skippedForms
+         << " never compared (every trial faulted); " << noSample
+         << " opcodes with a semantic got no sample\n";
+  return failed ? 1 : 0;
+}

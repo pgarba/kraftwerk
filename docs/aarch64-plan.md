@@ -1,9 +1,83 @@
 # AArch64 support: plan and handoff
 
-Status: plan, written 2026-12-01 at the end of session 7. Nothing implemented.
+Status (session 8, 2026-12-01): decisions settled, A0 done for the pieces
+A1 needs, A1 done (plus parts of A2/A3), see "Progress" below. Branch
+`aarch64` (from `main`, which now includes the DEX work).
 Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
 design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
 settle" section lists what to confirm with the user before A1.
+
+## Progress (session 8)
+
+Decisions (settled with the user): LLVM MC decoder; arch-neutral core
+(no copies); Linux/Android ELF first; flags through `mach.flag` (N=sf,
+Z=zf, V=of, C=cf for add / !cf for sub); hand-written semantics with the
+Arm ARM pseudocode as reference.
+
+A0 (x86 output byte-identical, checked against a baseline build of
+`fe7b035` on 444 lifts of the test inputs in 7 modes plus `--survey`,
+`--survey-promote`, `--resolve` surveys of FileCheck and d3d12SDKLayers):
+- `Target/Common/SemCore`: the arch-neutral value operations, base class
+  of `x86::SemBuilder` and `a64::SemBuilder`.
+- `Target/Common/ArchState`: `ArchInfo` (layout, roles, names, types, sp,
+  link register, bytes a call pushes) for x86-64 and AArch64; functions
+  lifted from AArch64 carry `kraftwerk.arch = "aarch64"` (`archOf(fn)`).
+- `Target/Common/Convention`: `Convention` (None, SysV, Win64, AAPCS64)
+  and `ConventionInfo` (callee-saved/returned/argument sets, ordered
+  argument/result registers, home space, red zone). `x86::parseConvention`
+  only accepts x86 conventions; tools use `common::parseConvention` and
+  check the architecture.
+- PruneState and PromoteStack read both descriptors (they still live in
+  `lib/Target/X86` and keep their `x86-` pass names).
+- `Target/Common/Lifter`: the lifter driver (discovery, block emission,
+  resolver hooks) behind a `FrontEnd` interface; x86 is `X86FrontEnd`.
+- `SemanticsCore.td` holds the shared spec language; each architecture's
+  `SemanticsBase.td` includes it.
+- Not yet: Resolve.cpp, FoldImageLoads, LiftPipeline (C signatures, call
+  summaries), the server/Studio, the Disassembler service are still x86.
+
+A1:
+- `lib/Target/AArch64`: `Decoder` (LLVM MC, `+all`, per-thread, register
+  classification by MC name), `MachineState` (x0-x30, sp, n z c v,
+  v0-v31, tpidr_el0, memory), `SemBuilder` (MC operands; helpers decode
+  shifts, extends, bitmask immediates, register offsets, bitfields,
+  pc-relative values, conditions, NZCV), `AArch64Semantics.td`
+  (`kraftwerk-tblgen -gen-a64-semantics`, keyed on MC opcode names, an
+  opcode-indexed table is built at run time), the front end.
+- 377 MC opcodes: add/sub (all operand forms, flags, carry), logical,
+  move wide, bitfields, extr, variable shifts, clz/cls/rbit/rev, madd/
+  msub/smaddl/umulh..., sdiv/udiv (x/0 = 0, INT_MIN/-1), csel family,
+  ccmp/ccmn, adr/adrp, b/bl/br/blr/ret(aa/ab), b.cond, cbz/tbz, loads and
+  stores (ui, unscaled, pre/post, register offset, literal, pairs incl.
+  ldpsw and q/d/s), ldar/stlr/ldxr/stxr (store-exclusive always succeeds:
+  the single-threaded model of a compiled ldxr/stxr loop), prefetch,
+  hints/barriers/PAC hints (identity), brk/udf/hlt (trap), mrs/msr
+  (tpidr_el0, nzcv, fpcr, dczid_el0; cntvct as `mach.opaque`), fmov
+  gpr<->fp, cnt/addv (popcount idiom).
+- `kraftwerk-lift` picks the front end from the image (`--arch=aarch64`
+  for `--hex` and `--list-semantics`); `--abi=aapcs64`, `--promote-stack`
+  and `--survey[-promote]` work; `--resolve` and `--emulate-loader` are
+  refused for AArch64.
+- `kraftwerk-difftest` (`tools/kraftwerk-difftest/A64Difftest.cpp`):
+  functions against Unicorn ARM64 (CPU max, shared memory as on x86;
+  `--abi=aapcs64` compares only what AAPCS64 defines), and `--forms
+  --arch=aarch64`: random words decoded by MC (plus mutation and seeds for
+  encodings with many fixed bits), one instruction in a page of `ret`s.
+  Full run: 1435 encodings of 370 opcodes, 0 failed (store-exclusives are
+  left out of forms: without a monitor the hardware fails them).
+- Tests: `test/Lift/aarch64-functions.test` (basic.c and
+  `test/Inputs/aarch64/more.c`, 37 functions, raw and AAPCS64; the
+  `spills` function checks that promotion removes the callee-saved
+  stp/ldp), `test/Lift/aarch64-forms.test`; lit feature `aarch64-cross`,
+  substitution `%clang-a64`. 59/59 tests pass.
+- First real-code survey (Android renderscript `libc.so`, arm64): 2027 of
+  2384 functions without gaps; gaps: `svc` (232 functions), NEON (movi,
+  orr, dup, ins, umov, addp...), scalar FP (fadd/fmul/fcmp/fcvt...).
+
+Next: A2 (flagcheck for NZCV, condition-code canonicalization checks),
+A3 (calls under AAPCS64 in the difftest via a call bridge, PLT thunks,
+`_start`, Pseudo C register names, LiftPipeline/Studio), A4 (svc stub,
+LSE atomics, scalar FP), A5 (NEON).
 
 ## Goal
 
