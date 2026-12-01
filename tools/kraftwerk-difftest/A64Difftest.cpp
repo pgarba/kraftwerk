@@ -32,6 +32,10 @@
 #include "kraftwerk/Target/AArch64/SemBuilder.h"
 #include "kraftwerk/Target/Common/Convention.h"
 #include "kraftwerk/Target/X86/Passes.h"
+#include "kraftwerk/Target/X86/Resolve.h"
+#ifdef KRAFTWERK_HAVE_SIMBA
+#include "kraftwerk/MBA/MBA.h"
+#endif
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -195,7 +199,18 @@ Expected<Jitted> liftAndJit(mlir::MLIRContext &ctx, const BinaryImage &image,
       diag = d.str();
     return mlir::success();
   });
-  if (failed(a64::liftFunction(*module, image, addr, name, opts)))
+  x86::ResolveOptions ro;
+#ifdef KRAFTWERK_HAVE_SIMBA
+  if (o.mba) {
+    ro.proveCondition = kraftwerk::mba::proveConstantCondition;
+    ro.proveConditionUnder = kraftwerk::mba::proveConditionUnderCode;
+  }
+#endif
+  if (auto c = common::parseConvention(o.abi.empty() ? o.promoteStack : o.abi))
+    ro.stack.convention = *c;
+  if (failed(o.resolve
+                 ? x86::liftFunctionResolved(*module, image, addr, name, opts, ro)
+                 : a64::liftFunction(*module, image, addr, name, opts)))
     return createStringError("lift failed: " + diag);
   mlir::PassManager pm(&ctx);
   pm.addPass(mlir::createCanonicalizerPass());

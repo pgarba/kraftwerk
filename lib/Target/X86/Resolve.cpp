@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "kraftwerk/Target/X86/Resolve.h"
+#include "kraftwerk/Target/AArch64/Lifter.h"
 #include "kraftwerk/Conversion/Passes.h"
 
 #include "kraftwerk/Dialect/Mach/MachOps.h"
@@ -386,10 +387,13 @@ public:
           return out;
       }
     }
-    // target = K + ext(entry) or entry, entry = load(C + idx * s).
+    // target = K + f(entry) or f(entry), entry = load(C + idx * s), where f
+    // is a chain of extensions, truncations and shifts/multiplications by
+    // constants (x86: base + sext(load32); AArch64: base + (zext(load8) <<
+    // 2), with sxtb/sxth for signed entries). Each table entry goes through
+    // the same chain, evaluated exactly.
     int64_t base = 0;
     Value entry = target;
-    bool sext = false;
     if (auto add = target.getDefiningOp<arith::AddIOp>()) {
       if (auto k = uniqueConstant(add.getRhs())) {
         base = *k;
@@ -399,18 +403,53 @@ public:
         entry = add.getRhs();
       }
     }
-    if (auto e = entry.getDefiningOp<arith::ExtSIOp>()) {
-      entry = e.getIn();
-      sext = true;
-    } else if (auto e = entry.getDefiningOp<arith::ExtUIOp>()) {
-      entry = e.getIn();
+    SmallVector<Operation *, 4> chain; // from the target down to the load
+    mach::LoadOp ld;
+    for (Value v = entry; !ld && chain.size() < 8;) {
+      Operation *d = v.getDefiningOp();
+      if (!d)
+        return {};
+      if ((ld = dyn_cast<mach::LoadOp>(d)))
+        break;
+      if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>(d)) {
+        chain.push_back(d);
+        v = d->getOperand(0);
+      } else if (auto sl = dyn_cast<mach::SliceOp>(d); sl && sl.getOffset() == 0) {
+        chain.push_back(d);
+        v = sl.getInput();
+      } else if (isa<arith::ShLIOp, arith::MulIOp>(d) &&
+                 constOf(d->getOperand(1))) {
+        chain.push_back(d);
+        v = d->getOperand(0);
+      } else {
+        return {};
+      }
     }
-    auto ld = entry.getDefiningOp<mach::LoadOp>();
     if (!ld)
       return {};
     unsigned ew = ld.getType().getIntOrFloatBitWidth();
-    if (ew != 32 && ew != 64)
+    if (ew != 8 && ew != 16 && ew != 32 && ew != 64)
       return {};
+    // The entry through the chain, as a 64-bit target offset.
+    auto through = [&](APInt e) -> std::optional<uint64_t> {
+      for (Operation *op : llvm::reverse(chain)) {
+        unsigned w = op->getResult(0).getType().getIntOrFloatBitWidth();
+        if (isa<arith::ExtSIOp>(op))
+          e = e.sext(w);
+        else if (isa<arith::ExtUIOp>(op))
+          e = e.zext(w);
+        else if (isa<arith::TruncIOp, mach::SliceOp>(op))
+          e = e.trunc(w);
+        else if (isa<arith::ShLIOp>(op))
+          e = e.shl(uint64_t(*constOf(op->getOperand(1))) % w);
+        else
+          e = e * APInt(w, uint64_t(*constOf(op->getOperand(1))), false,
+                        /*implicitTrunc=*/true);
+      }
+      if (e.getBitWidth() != 64)
+        return std::nullopt;
+      return e.getZExtValue();
+    };
     Affine a;
     if (!decompose(ld.getAddr(), 1, a) || a.terms.size() != 1)
       return {};
@@ -425,9 +464,10 @@ public:
       uint64_t e = 0;
       for (unsigned j = 0; j < ew / 8; ++j)
         e |= uint64_t(bytes[j]) << (8 * j);
-      if (ew == 32)
-        e = sext ? uint64_t(int64_t(int32_t(e))) : uint64_t(uint32_t(e));
-      return uint64_t(base) + e;
+      auto off = through(APInt(ew, e));
+      if (!off)
+        return std::nullopt;
+      return uint64_t(base) + *off;
     };
     ConstantRange r = ra.rangeAt(idx, at);
     std::vector<uint64_t> out;
@@ -954,6 +994,16 @@ private:
 
 } // namespace
 
+/// The lifter of the image's architecture.
+static FailureOr<func::FuncOp> liftForArch(ModuleOp module,
+                                           const BinaryImage &image,
+                                           uint64_t entry, StringRef name,
+                                           const LiftOptions &opts) {
+  if (image.arch() == BinaryImage::Arch::AArch64)
+    return a64::liftFunction(module, image, entry, name, opts);
+  return liftFunction(module, image, entry, name, opts);
+}
+
 FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     ModuleOp module, const BinaryImage &image, uint64_t entry, StringRef name,
     const LiftOptions &options, const ResolveOptions &resolve,
@@ -977,7 +1027,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
     LiftOptions::Info info;
     opts.info = &info;
     opts.keepProvenStubs = true;
-    auto fn = liftFunction(*scratch, image, entry, name, opts);
+    auto fn = liftForArch(*scratch, image, entry, name, opts);
     opts.keepProvenStubs = false;
     opts.info = nullptr;
     if (failed(fn))
@@ -1292,7 +1342,7 @@ FailureOr<func::FuncOp> kraftwerk::x86::liftFunctionResolved(
 
   // Final lift with everything learnt.
   opts.emitStateWrapper = options.emitStateWrapper;
-  auto fn = liftFunction(module, image, entry, name, opts);
+  auto fn = liftForArch(module, image, entry, name, opts);
   if (succeeded(fn)) {
     // Counted on the simplified copy of the last iteration, which is the
     // same lift: the raw lift keeps a jump_indirect as the default of every

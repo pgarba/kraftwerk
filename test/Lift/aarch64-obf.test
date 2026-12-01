@@ -1,0 +1,16 @@
+# A protector-style AArch64 sample (test/Inputs/aarch64/obf.c): with
+# --resolve --mba the lifts match Unicorn, MBAs simplify and opaque
+# predicates are proven, so their junk sides disappear.
+# REQUIRES: aarch64-cross, simba
+# RUN: %clang-a64 -ffreestanding %S/../Inputs/aarch64/obf.c -o %t
+# RUN: kraftwerk-difftest %t --resolve --mba --abi=aapcs64 --trials=100 \
+# RUN:   --func=mba_add --func=mba_sub --func=mba_xor --func=opaque \
+# RUN:   --func=opaque2 --func=flattened:any,small --func=decrypt:ptr | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-7: PASS
+# RUN: kraftwerk-lift %t --func=opaque --resolve --resolve-stats --mba --abi=aapcs64 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+# STATS: opaque: {{[0-9]+}} iterations, 0 jump tables, 0 constant targets, 1 constant branches (1 proven opaque predicates, 0 revoked), 0 unresolved jumps
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"mba_add","view":"c","mba":true}' | FileCheck %s --check-prefix=ADD
+# ADD: return x1 + x0;
+# RUN: kraftwerk-server %t --tool=lift --tool-args='{"addr":"opaque","view":"c","mba":true}' | FileCheck %s --check-prefix=OPQ
+# OPQ: return x0 * 3 + x1;

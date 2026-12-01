@@ -2189,16 +2189,12 @@ bool liftAndSimplify(ModuleOp module, const BinaryImage &image,
                      const std::string &diagText) {
   x86::LiftOptions opts;
   opts.stubUntranslatable = true;
-  if (image.arch() == BinaryImage::Arch::AArch64) {
-    if (req.resolve)
-      res.diagnostics.push_back(
-          {0, "note", "control-flow resolution is x86-64 only so far; "
-                      "lifted without it"});
+  if (image.arch() == BinaryImage::Arch::AArch64 && !req.resolve) {
     if (failed(a64::liftFunction(module, image, req.addr, name, opts))) {
       res.error = diagText.empty() ? "lifting failed" : diagText;
       return false;
     }
-  } else if (req.resolve) {
+  } else if (req.resolve) { // either architecture
     x86::ResolveOptions ro;
     ro.maxIterations = req.resolveIterations;
     ro.cancel = req.cancel;

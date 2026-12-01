@@ -20,6 +20,7 @@ add_mlir_library(KraftwerkX86
   KraftwerkMach
   KraftwerkMachToLLVM
   KraftwerkTargetCommon
+  KraftwerkAArch64
   KraftwerkSupport
   MLIRArithDialect
   MLIRControlFlowDialect

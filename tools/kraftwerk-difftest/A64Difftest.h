@@ -21,6 +21,8 @@ struct A64Options {
   std::string abi, promoteStack;
   bool noVectorize = false;
   bool verbose = false;
+  bool resolve = false; // lift with control-flow resolution
+  bool mba = false;     // with resolution: MBA/opaque-predicate provers
 };
 
 /// --func=... on an AArch64 binary; returns the process exit code.

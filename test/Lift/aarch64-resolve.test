@@ -1,0 +1,14 @@
+# AArch64 control-flow resolution: jump tables with scaled byte entries
+# (adr + ldrb + add ..., lsl #2 + br) and the resolved lifts against
+# Unicorn; then a protector-style sample (MBA, opaque predicates,
+# flattening) with --resolve --mba.
+# REQUIRES: aarch64-cross
+# RUN: %clang-a64 -ffreestanding %S/../Inputs/aarch64/switch.c -o %t.sw
+# RUN: kraftwerk-lift %t.sw --func=big --resolve --resolve-stats --abi=aapcs64 2>&1 >/dev/null | FileCheck %s --check-prefix=STATS
+# STATS: big: {{[0-9]+}} iterations, 1 jump tables
+# RUN: kraftwerk-difftest %t.sw --resolve --trials=100 --func=big:small,any \
+# RUN:   --func=dense:small,any --func=interp:ptr,any --func=dispatch | FileCheck %s
+# RUN: kraftwerk-difftest %t.sw --resolve --abi=aapcs64 --trials=100 --func=big:small,any \
+# RUN:   --func=dense:small,any --func=interp:ptr,any --func=dispatch | FileCheck %s
+# CHECK-NOT: FAIL
+# CHECK-COUNT-4: PASS

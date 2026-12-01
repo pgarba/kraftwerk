@@ -1,7 +1,7 @@
 # AArch64 support: plan and handoff
 
 Status (session 8, 2026-12-01): decisions settled, A0 done for the pieces
-A1-A3 need, A1, A2, A4 and A5 done, A3 mostly done, see "Progress" below. Branch
+A1-A3 need, A1, A2, A4, A5 and A6 done, A3 mostly done, see "Progress" below. Branch
 `aarch64` (from `main`, which now includes the DEX work).
 Read `docs/HANDOVER.md` first (build, rules, NDA), then `docs/design.md` (the
 design names AArch64 + NEON as milestone 5), then this file. The "Decisions to
@@ -187,8 +187,26 @@ tuples (`Q0_Q1`, wrapping at 31) as one wide value.
   (also for x86 SSE code); some lane code stays scalar after
   -mach-vectorize (saxpy's fma); half-precision vectors.
 
-Next: A6 (jump tables and deobfuscation: Resolve.cpp is still x86-only),
-A7 (APK native libraries from the DEX view, JNI entry points).
+A6 (done for tables, constant targets, opaque predicates and MBA):
+- `liftFunctionResolved` lifts with the image's front end (`liftForArch`);
+  `--resolve` works in kraftwerk-lift, the difftest and LiftPipeline.
+- Jump-table entries may now go through any chain of extensions,
+  truncations and shifts/multiplications by constants between the load and
+  the add of the base, evaluated exactly per entry; 8/16-bit entries are
+  accepted (AArch64: `base + (zext(load8(table + idx)) << 2)`, sxtb/sxth
+  forms). x86 output unchanged (444 lifts, d3d12SDKLayers resolve survey).
+- `test/Lift/aarch64-resolve.test` (tables against Unicorn, raw and
+  AAPCS64), `test/Lift/aarch64-obf.test`: our own protector-style sample
+  (`test/Inputs/aarch64/obf.c`: MBA, opaque predicates incl. through the
+  stack, flattening, string decryption) passes the difftest with --resolve
+  --mba; MBAs simplify (`mba_add` -> `x1 + x0`), opaque predicates are
+  proven and their junk disappears.
+- Open: control-flow flattening stays a state machine (exact; unflattening
+  would be new work for both architectures); a switch's default edge stays
+  a jump_indirect even when the table covers the whole proven index range
+  (both architectures; proving it dead would make `unresolved` 0 there).
+
+Next: A7 (APK native libraries from the DEX view, JNI entry points).
 
 ## Goal
 

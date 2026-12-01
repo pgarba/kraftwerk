@@ -555,8 +555,8 @@ int main(int argc, char **argv) {
     errs() << inputFile << ": unsupported architecture\n";
     return 1;
   }
-  if (isA64 && (resolve || emulateLoader)) {
-    errs() << "--resolve and --emulate-loader are x86-64 only so far\n";
+  if (isA64 && emulateLoader) {
+    errs() << "--emulate-loader is for PE (x86-64) only\n";
     return 1;
   }
   // Conventions must belong to the image's architecture.
@@ -638,7 +638,7 @@ int main(int argc, char **argv) {
       }
 #endif
       std::string conv = !abi.empty() ? abi.getValue() : promoteStack.getValue();
-      if (auto c = kraftwerk::x86::parseConvention(conv))
+      if (auto c = kraftwerk::common::parseConvention(conv))
         ro.stack.convention = *c;
       if (failed(kraftwerk::x86::liftFunctionResolved(*module, *image, addr, name,
                                                   opts, ro, &st)))

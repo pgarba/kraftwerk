@@ -2201,6 +2201,8 @@ int main(int argc, char **argv) {
   a64.promoteStack = promoteStack;
   a64.noVectorize = noVectorize;
   a64.verbose = verbose;
+  a64.resolve = resolve;
+  a64.mba = mbaSimplify;
   if (forms && (archOpt == "aarch64" || archOpt == "arm64"))
     return runA64Forms(ctx, a64);
   if (forms)
@@ -2215,9 +2217,9 @@ int main(int argc, char **argv) {
     return 2;
   }
   if (image->arch() == BinaryImage::Arch::AArch64) {
-    if (emulateLoaderOpt || resolve || bridgeCalls || reference != "unicorn") {
-      errs() << "AArch64: --emulate-loader, --resolve, --bridge-calls and "
-                "--reference are not supported yet\n";
+    if (emulateLoaderOpt || bridgeCalls || reference != "unicorn") {
+      errs() << "AArch64: --emulate-loader, --bridge-calls (always on) and "
+                "--reference are not supported\n";
       return 2;
     }
     return runA64Functions(ctx, *image, std::vector<std::string>(funcs.begin(), funcs.end()), a64);
