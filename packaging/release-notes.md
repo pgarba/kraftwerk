@@ -1,30 +1,9 @@
-Kraftwerk™ 0.5.0 — an MLIR-based lifter and deobfuscator for obfuscated code.
+Kraftwerk™ 0.5.1 — an MLIR-based lifter and deobfuscator for obfuscated code.
 
-## What's new in 0.5.0
+## What's new in 0.5.1
 
-**RISC-V** (new)
-- RV64GC (LP64D / LP64) and RV32 (ILP32D) through LLVM MC, with Zb*, Zicond, Zfa, Zfh, Zacas and Zabha; ELF and Android binaries, PLT stubs, jump tables and typed FP parameters in the C view.
-- RVV 1.0 vector code with a static `vtype` dataflow (floating point, add-with-carry, mask scans, `vcompress`, `vrgatherei16`, `vfrec7` / `vfrsqrt7`).
-
-**Local RE models and stripped-binary OSS matching** (new)
-- A **Models…** manager in Studio: finds local GPUs, downloads the pre-trained GGUF models and the `oss-index.db`, and runs `llama-server` for the naming/agent model and the embedding encoder (32K context, flash attention, the GPU with the most VRAM).
-- A multi-version OSS index identifies library versions in fully stripped binaries and feeds the matched functions to CVE matching.
-- **Name (AI)** in the pseudo C view names functions, parameters and locals; large functions fall back to naming variables only.
-
-**Memory snapshots and Windows binaries**
-- Snapshot lifts no longer collapse to `__builtin_unreachable()` when a writable global that is zero in the file is dereferenced as a pointer.
-- `GetProcAddress` / `dlsym` results are named `F_<Symbol>` and typed with the API's prototype; `LoadLibrary` / `dlopen` handles and the global slots they are stored in are named after the module and kept for the whole binary.
-- Control Flow Guard dispatch thunks (`guard_dispatch_icall`, `jmp rax`) lift as indirect calls; stripped `__security_check_cookie` and `__chkstk` helpers are detected, so `rax` survives epilogue checks.
-- PDB downloads from Microsoft's public symbol server, only on request, into a per-machine cache (`--symbol-server=none` turns it off).
-
-**Pseudo C**
-- String literals for strings at named data addresses (a function's `static const char[]`), pointer-typed parameters, `table[i]` indexing.
-- Arguments of incomplete callees: restored volatile registers and proven stack arguments are kept.
-- Negative stack offsets (`rsp - 0x30`) no longer print as `g_ffffffffffffffd0[rsp]`; no crash on wide constants stored through the first argument.
-- x86: `call $+5` as a push, `pushfw` / `popfw`, more Windows API prototypes.
-
-**Kraftwerk Studio**
-- File and folder browser for binaries, memory dumps and models; Settings dialog with themes (including LCARS), fonts and sizes; clickable mapped addresses in the pseudo C.
+**Emulation in the release builds**
+- The emulate / fuzz / snapshot / taint tools and PE loader emulation now ship in the packages. They use Unicorn (GPL-2.0-only), so the binaries link no GPL code: they load a `libunicorn` you install yourself, at runtime (`dlopen` / `LoadLibrary`). Install Unicorn 2 (`pacman -S unicorn`, `apt install libunicorn2`, `brew install unicorn`, or `unicorn.dll` beside the executables on Windows) to enable them; without it those tools report it is missing and everything else still works.
 
 ## About Kraftwerk
 
