@@ -59,6 +59,12 @@ struct EmulateRequest {
   /// memory is written over the mapped image and its registers restored, and
   /// the run begins at its PC (unless `addr` is given). Null disables.
   const EmuSnapshot *restore = nullptr;
+  /// Dynamic taint: mark these input bytes tainted and track the taint through
+  /// registers and memory as the function runs, reporting memory accesses whose
+  /// address is tainted (an attacker-controlled index/pointer) and whether a
+  /// comparison on tainted data ran first. `taintLen` 0 disables. AArch64 only.
+  uint64_t taintAddr = 0;
+  uint64_t taintLen = 0;
 
   static constexpr uint64_t scratch() { return 0x0000600000000000ull; }
   static constexpr uint64_t scratchSize() { return 0x100000; }
@@ -87,6 +93,18 @@ struct EmulateResult {
   bool traceTruncated = false;
   /// Set when EmulateRequest::snapshotAt was reached (and the run stopped).
   std::shared_ptr<EmuSnapshot> snapshot;
+  /// Dynamic-taint findings (when EmulateRequest::taintLen was set): a memory
+  /// access whose address was computed from tainted input. `bounded` means a
+  /// comparison on tainted data executed before it on this path.
+  struct TaintSink {
+    uint64_t pc = 0;        // the accessing instruction
+    uint64_t accessAddr = 0; // the tainted effective address
+    bool isWrite = false;
+    bool bounded = false;
+  };
+  std::vector<TaintSink> taintSinks;
+  /// Set when taint tracking ran but the architecture is unsupported (x86).
+  bool taintUnsupported = false;
 };
 
 llvm::Expected<EmulateResult> emulateFunction(const BinaryImage &image,

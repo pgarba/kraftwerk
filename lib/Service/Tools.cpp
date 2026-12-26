@@ -2347,6 +2347,92 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"taint",
+               "Dynamic taint: run the function with an input region marked "
+               "tainted and track the taint through registers and memory, "
+               "reporting every memory access whose address was computed from "
+               "the input -- an attacker-controlled index or pointer, i.e. a "
+               "read/write primitive -- and whether a comparison on tainted "
+               "data ran first (bounded) or not (UNBOUNDED). This is the "
+               "dynamic answer to 'does input reach an index/length without a "
+               "bound?'. Set the starting state like `emulate` (addr, args, "
+               "regs, memory) or restore a `snapshot`; `input` {addr,len} names "
+               "the tainted bytes (seed their values via `memory`). One "
+               "concrete path per run -- pair with `fuzz` to reach more. "
+               "AArch64 only.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"input", json::Object{{"type", "object"},
+                                              {"description", "the tainted region: {\"addr\": \"0x...\", \"len\": N}"}}},
+                       {"args", json::Object{{"type", "array"},
+                                             {"items", json::Object{{"type", "string"}}},
+                                             {"description", "integer arguments, decimal or 0x"}}},
+                       {"regs", json::Object{{"type", "object"}, {"description", "register overrides"}}},
+                       {"memory", json::Object{{"type", "array"},
+                                               {"description", "[{\"addr\": \"0x...\", \"hex\": \"41 42 00\"}]"},
+                                               {"items", json::Object{{"type", "object"}}}}},
+                       {"snapshot", prop("string", "a snapshot file to restore before the run")},
+                       {"max_insns", prop("integer", "instruction limit, default 2000000")}},
+                      {"input"}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 EmulateRequest req;
+                 EmuSnapshot snap;
+                 if (auto sp = a.getString("snapshot")) {
+                   auto buf = llvm::MemoryBuffer::getFile(*sp);
+                   if (!buf)
+                     throw ToolError{"cannot read snapshot " + sp->str()};
+                   auto s = deserializeSnapshot((*buf)->getBuffer());
+                   if (!s)
+                     throw ToolError{"not a snapshot file: " + sp->str()};
+                   snap = std::move(*s);
+                   req.restore = &snap;
+                 }
+                 if (a.get("addr"))
+                   req.addr = argAddr(ctx, a, "addr");
+                 else if (!req.restore)
+                   throw ToolError{"give addr (or a snapshot to restore)"};
+                 const json::Object *in = a.getObject("input");
+                 if (!in)
+                   throw ToolError{"give input {addr, len}"};
+                 req.taintAddr = argAddr(ctx, *in, "addr");
+                 req.taintLen = uint64_t(argInt(*in, "len", 0));
+                 if (!req.taintLen)
+                   throw ToolError{"input len must be > 0"};
+                 if (const json::Array *args = a.getArray("args"))
+                   for (const json::Value &v : *args)
+                     req.args.push_back(argU64(v));
+                 if (const json::Object *regs = a.getObject("regs"))
+                   for (auto &[k, v] : *regs)
+                     req.regs[llvm::StringRef(k).lower()] = argU64(v);
+                 if (const json::Array *mem = a.getArray("memory"))
+                   for (const json::Value &v : *mem)
+                     if (const json::Object *o = v.getAsObject())
+                       req.memory.push_back(
+                           {argAddr(ctx, *o, "addr"), parseHexBytes(argStr(*o, "hex"))});
+                 req.maxInstructions = uint64_t(argInt(a, "max_insns", 2000000));
+                 req.windows = ctx.session.isPE();
+                 auto loader = ctx.session.loaderRun();
+                 req.loader = loader ? &*loader : nullptr;
+                 req.cancel = ctx.cancel;
+                 auto img = ctx.session.image();
+                 auto r = emulateFunction(*img, req);
+                 if (!r)
+                   throw ToolError{llvm::toString(r.takeError())};
+                 if (r->taintUnsupported)
+                   throw ToolError{"dynamic taint is AArch64 only so far"};
+                 unsigned unb = 0;
+                 for (auto &s : r->taintSinks)
+                   unb += !s.bounded;
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 os << r->taintSinks.size() << " tainted memory accesses ("
+                    << unb << " unbounded); stopped: " << r->stopReason << "\n";
+                 for (auto &s : r->taintSinks)
+                   os << (s.bounded ? "  bounded    " : "  UNBOUNDED  ")
+                      << (s.isWrite ? "write" : "read ") << " at pc="
+                      << hex(s.pc) << ", addr=" << hex(s.accessAddr) << "\n";
+                 return out;
+               }});
+
   t.push_back({"snapshot",
                "Run a function and capture the emulator state (all registers, "
                "the stack, the scratch buffer and written memory) the first "

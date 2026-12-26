@@ -4,14 +4,18 @@
 
 #include "kraftwerk/Emu/WideReturns.h"
 #include "kraftwerk/Emu/WinEnvironment.h"
+#include "kraftwerk/Target/AArch64/Decoder.h"
 
+#include "llvm/MC/MCInstrDesc.h"
 #include "llvm/Support/FormatVariadic.h"
 
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
+#include <set>
 
 using namespace kraftwerk;
 using namespace kraftwerk::service;
@@ -66,6 +70,25 @@ struct Runner {
   uint64_t retAddr = 0;
   bool a64 = false;
   std::vector<std::pair<std::string, int>> regNames;
+
+  // Dynamic taint (AArch64 only; active when req.taintLen).
+  bool taintActive = false;
+  std::array<bool, 32> regTaint{}; // x0..x30 = 0..30, sp = 31
+  std::set<uint64_t> memTaint;     // tainted byte addresses (capped)
+  bool sawTaintedCmp = false;      // a flag-setting op read tainted data
+  std::set<uint64_t> reportedSinks;
+  // The instruction decoded at the last UC_HOOK_CODE, retired at the next one
+  // (by then it has executed and its memory hook has fired).
+  struct Pending {
+    bool valid = false;
+    uint64_t pc = 0;
+    bool mayLoad = false, mayStore = false, setsFlags = false;
+    llvm::SmallVector<int, 4> defGprs, useGprs;
+    int storeValueGpr = -1;
+    bool memValid = false, memIsWrite = false;
+    uint64_t memAddr = 0;
+    unsigned memSize = 0;
+  } pend;
 
   int pcReg() const { return a64 ? UC_ARM64_REG_PC : UC_X86_REG_RIP; }
 
@@ -270,6 +293,19 @@ struct Runner {
     if (req.snapshotAt) // fires only at this address (begin == end)
       uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)&Runner::onSnapshot, this,
                   req.snapshotAt, req.snapshotAt);
+
+    if (req.taintLen) {
+      if (!a64) {
+        res.taintUnsupported = true;
+      } else {
+        taintActive = true;
+        markMem(req.taintAddr, req.taintLen); // the input bytes are tainted
+        uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)&Runner::onTaintCode, this, 1,
+                    0);
+        uc_hook_add(uc, &h, UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE,
+                    (void *)&Runner::onTaintMem, this, 1, 0);
+      }
+    }
     return llvm::Error::success();
   }
 
@@ -340,9 +376,17 @@ struct Runner {
     uc_reg_write(u, UC_ARM64_REG_PC, &pc);
   }
 
-  static bool onUnmapped(uc_engine *, uc_mem_type type, uint64_t addr, int,
+  static bool onUnmapped(uc_engine *, uc_mem_type type, uint64_t addr, int size,
                          int64_t, void *self) {
     auto *r = static_cast<Runner *>(self);
+    // A faulting access fires no mapped-memory hook; record it on the pending
+    // instruction so the final retire can see a tainted faulting address.
+    if (r->taintActive && type != UC_MEM_FETCH_UNMAPPED) {
+      r->pend.memValid = true;
+      r->pend.memAddr = addr;
+      r->pend.memSize = unsigned(size);
+      r->pend.memIsWrite = type == UC_MEM_WRITE_UNMAPPED;
+    }
     const char *kind = type == UC_MEM_FETCH_UNMAPPED  ? "fetch"
                        : type == UC_MEM_WRITE_UNMAPPED ? "write"
                                                        : "read";
@@ -394,7 +438,141 @@ struct Runner {
     res.snapshot = std::move(snap);
   }
 
+  //===-- Dynamic taint -----------------------------------------------===//
+
+  // The machine-state slot an MC register taints: x0..x30 -> 0..30, sp -> 31;
+  // xzr/wzr and vector/pair registers are not tracked (-1).
+  static int gprIndex(a64::Decoder &dec, unsigned mcReg) {
+    a64::RegRef rr = dec.reg(mcReg);
+    if (rr.kind == a64::RegRef::X || rr.kind == a64::RegRef::W)
+      return int(rr.idx);
+    if (rr.kind == a64::RegRef::SP)
+      return 31;
+    return -1;
+  }
+
+  bool memRangeTainted(uint64_t a, unsigned size) {
+    auto it = memTaint.lower_bound(a);
+    return it != memTaint.end() && *it < a + size;
+  }
+  void markMem(uint64_t a, unsigned size) {
+    for (unsigned i = 0; i < size && memTaint.size() < (1u << 20); ++i)
+      memTaint.insert(a + i);
+  }
+  void unmarkMem(uint64_t a, unsigned size) {
+    for (unsigned i = 0; i < size; ++i)
+      memTaint.erase(a + i);
+  }
+
+  void decodeInto(Pending &p, uint64_t pc) {
+    p = Pending{};
+    p.pc = pc;
+    uint8_t bytes[4];
+    if (uc_mem_read(uc, pc, bytes, 4) != UC_ERR_OK)
+      return;
+    auto &dec = a64::Decoder::get();
+    llvm::MCInst inst;
+    if (!dec.decode(bytes, pc, inst))
+      return;
+    const llvm::MCInstrDesc &d = dec.desc(inst.getOpcode());
+    p.mayLoad = d.mayLoad();
+    p.mayStore = d.mayStore();
+    unsigned nDefs = d.getNumDefs();
+    for (unsigned i = 0; i < inst.getNumOperands(); ++i) {
+      const auto &op = inst.getOperand(i);
+      if (!op.isReg())
+        continue;
+      int g = gprIndex(dec, op.getReg());
+      if (g < 0)
+        continue;
+      if (i < nDefs)
+        p.defGprs.push_back(g);
+      else
+        p.useGprs.push_back(g);
+    }
+    // In a store (no def) the first register operand is the value; the rest
+    // form the address.
+    if (p.mayStore && !p.useGprs.empty())
+      p.storeValueGpr = p.useGprs.front();
+    for (llvm::MCPhysReg r : d.implicit_defs())
+      if (dec.regName(r) == "NZCV")
+        p.setsFlags = true;
+    p.valid = true;
+  }
+
+  // Apply the taint effect of an instruction that has now executed.
+  void retire(Pending &p) {
+    if (!p.valid)
+      return;
+    bool useTainted = false;
+    for (int g : p.useGprs)
+      if (regTaint[g])
+        useTainted = true;
+
+    if (p.memValid && (p.mayLoad || p.mayStore)) {
+      bool addrTainted = false, skippedValue = false;
+      for (int g : p.useGprs) {
+        if (p.mayStore && !skippedValue && g == p.storeValueGpr) {
+          skippedValue = true; // the stored value is not part of the address
+          continue;
+        }
+        if (regTaint[g])
+          addrTainted = true;
+      }
+      if (addrTainted && reportedSinks.insert(p.pc).second &&
+          res.taintSinks.size() < 256) {
+        EmulateResult::TaintSink s;
+        s.pc = p.pc;
+        s.accessAddr = p.memAddr;
+        s.isWrite = p.memIsWrite;
+        s.bounded = sawTaintedCmp;
+        res.taintSinks.push_back(s);
+      }
+    }
+
+    // Propagate into defined registers. For a load/store the loaded value (a
+    // def that is not also a use) follows the memory read; a writeback base
+    // register (a def that is also a use, as in `ldr x0, [x1], #8`) keeps its
+    // taint -- base plus a constant stays as tainted as the base was, not the
+    // value. Every other op's defs follow its register uses.
+    bool loadTainted =
+        p.mayLoad && p.memValid && memRangeTainted(p.memAddr, p.memSize);
+    if (p.mayLoad || p.mayStore) {
+      for (int g : p.defGprs)
+        if (std::find(p.useGprs.begin(), p.useGprs.end(), g) == p.useGprs.end())
+          regTaint[g] = loadTainted;
+    } else {
+      for (int g : p.defGprs)
+        regTaint[g] = useTainted;
+    }
+    // A store carries the value's taint into (or out of) the written bytes.
+    if (p.mayStore && p.storeValueGpr >= 0 && p.memValid) {
+      if (regTaint[p.storeValueGpr])
+        markMem(p.memAddr, p.memSize);
+      else
+        unmarkMem(p.memAddr, p.memSize);
+    }
+    if (p.setsFlags && useTainted)
+      sawTaintedCmp = true;
+  }
+
+  static void onTaintCode(uc_engine *, uint64_t pc, uint32_t, void *self) {
+    auto *r = static_cast<Runner *>(self);
+    r->retire(r->pend);
+    r->decodeInto(r->pend, pc);
+  }
+  static void onTaintMem(uc_engine *, uc_mem_type type, uint64_t addr, int size,
+                         int64_t, void *self) {
+    auto *r = static_cast<Runner *>(self);
+    r->pend.memValid = true;
+    r->pend.memAddr = addr;
+    r->pend.memSize = unsigned(size);
+    r->pend.memIsWrite = type == UC_MEM_WRITE;
+  }
+
   void collect() {
+    if (taintActive)
+      retire(pend); // the last instruction executed
     for (auto &[n, r] : regNames)
       res.regs.push_back({n, reg(r)});
     if (env)

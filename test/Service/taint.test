@@ -1,0 +1,32 @@
+# Dynamic taint over the emulator: mark an input region tainted, run, and
+# report memory accesses whose address was computed from the input (an
+# attacker-controlled index/pointer), with whether a compare on tainted data
+# ran first. buf[0] = 3 is the tainted index; the table base x1 = 0x40000000 is
+# unmapped, so table[idx] faults at 0x40000000 + idx*scale.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/taint-targets.s -o %t/t.elf
+
+# No bounds check: the index reaches the load unbounded (3*8 = 0x18).
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"unbounded","args":["0x600000000000","0x40000000"],"memory":[{"addr":"0x600000000000","hex":"03 00 00 00 00 00 00 00"}],"input":{"addr":"0x600000000000","len":8}}' | FileCheck %s --check-prefix=UNB
+# UNB: 1 tainted memory accesses (1 unbounded)
+# UNB: UNBOUNDED  read  at pc=0x{{[0-9a-f]+}}, addr=0x40000018
+
+# A compare on the tainted index runs first: the access is bounded.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"bounded","args":["0x600000000000","0x40000000"],"memory":[{"addr":"0x600000000000","hex":"03 00 00 00 00 00 00 00"}],"input":{"addr":"0x600000000000","len":8}}' | FileCheck %s --check-prefix=BND
+# BND: 1 tainted memory accesses (0 unbounded)
+# BND: bounded    read  at pc=0x{{[0-9a-f]+}}, addr=0x40000018
+
+# The index flows through add/lsl ((3+1)*4 = 0x10) and is still tracked.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"viaarith","args":["0x600000000000","0x40000000"],"memory":[{"addr":"0x600000000000","hex":"03 00 00 00 00 00 00 00"}],"input":{"addr":"0x600000000000","len":8}}' | FileCheck %s --check-prefix=ARI
+# ARI: 1 tainted memory accesses (1 unbounded)
+# ARI: UNBOUNDED  read  at pc=0x{{[0-9a-f]+}}, addr=0x40000010
+
+# The index round-trips through the stack; taint follows memory, one sink only.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"viamem","args":["0x600000000000","0x40000000"],"memory":[{"addr":"0x600000000000","hex":"03 00 00 00 00 00 00 00"}],"input":{"addr":"0x600000000000","len":8}}' | FileCheck %s --check-prefix=MEM
+# MEM: 1 tainted memory accesses (1 unbounded)
+# MEM: UNBOUNDED  read  at pc=0x{{[0-9a-f]+}}, addr=0x40000018
+
+# The address is a fixed slot, not derived from input: nothing flagged.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=taint --tool-args='{"addr":"notaint","args":["0x600000000000","0x40000000"],"memory":[{"addr":"0x600000000000","hex":"03 00 00 00 00 00 00 00"}],"input":{"addr":"0x600000000000","len":8}}' | FileCheck %s --check-prefix=NONE
+# NONE: 0 tainted memory accesses (0 unbounded)
