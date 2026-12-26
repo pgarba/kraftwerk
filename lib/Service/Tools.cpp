@@ -182,6 +182,64 @@ std::string defaultAbi(ToolContext &ctx, const json::Object &a) {
   return abi;
 }
 
+// Snapshot serialization: a flat little-endian blob (magic, pc, regs, memory).
+std::string serializeSnapshot(const EmuSnapshot &s) {
+  std::string out;
+  auto u64 = [&](uint64_t v) { for (int i = 0; i < 8; i++) out.push_back(char(v >> (8 * i))); };
+  auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) out.push_back(char(v >> (8 * i))); };
+  out.append("KWSNAP1", 7);
+  u64(s.pc);
+  u32(uint32_t(s.regs.size()));
+  for (auto &[n, v] : s.regs) { u32(uint32_t(n.size())); out += n; u64(v); }
+  u32(uint32_t(s.memory.size()));
+  for (auto &[a, b] : s.memory) {
+    u64(a);
+    u64(b.size());
+    out.append(reinterpret_cast<const char *>(b.data()), b.size());
+  }
+  return out;
+}
+
+std::optional<EmuSnapshot> deserializeSnapshot(llvm::StringRef d) {
+  size_t p = 0;
+  auto need = [&](size_t n) { return p + n <= d.size(); };
+  auto u64 = [&](uint64_t &v) {
+    if (!need(8)) return false;
+    v = 0; for (int i = 0; i < 8; i++) v |= uint64_t(uint8_t(d[p++])) << (8 * i);
+    return true;
+  };
+  auto u32 = [&](uint32_t &v) {
+    if (!need(4)) return false;
+    v = 0; for (int i = 0; i < 4; i++) v |= uint32_t(uint8_t(d[p++])) << (8 * i);
+    return true;
+  };
+  if (d.size() < 7 || d.substr(0, 7) != "KWSNAP1")
+    return std::nullopt;
+  p = 7;
+  EmuSnapshot s;
+  if (!u64(s.pc)) return std::nullopt;
+  uint32_t nr;
+  if (!u32(nr)) return std::nullopt;
+  for (uint32_t i = 0; i < nr; i++) {
+    uint32_t nl;
+    if (!u32(nl) || !need(nl)) return std::nullopt;
+    std::string n = d.substr(p, nl).str(); p += nl;
+    uint64_t v;
+    if (!u64(v)) return std::nullopt;
+    s.regs.push_back({n, v});
+  }
+  uint32_t nm;
+  if (!u32(nm)) return std::nullopt;
+  for (uint32_t i = 0; i < nm; i++) {
+    uint64_t a, len;
+    if (!u64(a) || !u64(len) || !need(len)) return std::nullopt;
+    std::vector<uint8_t> b(d.bytes_begin() + p, d.bytes_begin() + p + len);
+    p += len;
+    s.memory.push_back({a, std::move(b)});
+  }
+  return s;
+}
+
 std::string disasmLines(ToolContext &ctx, uint64_t addr, unsigned count,
                         bool before = false) {
   auto img = ctx.session.image();
@@ -2099,7 +2157,9 @@ std::vector<Tool> makeTools() {
                "0x600000000000 (1 MB, zeroed) can be used for pointer "
                "arguments; fill it with `memory`. Returns final registers "
                "(rax, or x0 on AArch64, = return value), API calls, memory "
-               "writes and, with trace, the executed basic blocks.",
+               "writes and, with trace, the executed basic blocks. `snapshot` "
+               "(a file from the snapshot tool) restores a captured state "
+               "first, then runs from its PC (or from `addr`).",
                schema({{"addr", prop("string", kAddrDesc)},
                        {"args", json::Object{{"type", "array"},
                                              {"items", json::Object{{"type", "string"}}},
@@ -2109,13 +2169,27 @@ std::vector<Tool> makeTools() {
                        {"memory", json::Object{{"type", "array"},
                                                {"description", "[{\"addr\": \"0x...\", \"hex\": \"41 42 00\"}]"},
                                                {"items", json::Object{{"type", "object"}}}}},
+                       {"snapshot", prop("string", "a snapshot file to restore before running")},
                        {"stop_at", prop("string", "stop when reaching this address")},
                        {"max_insns", prop("integer", "instruction limit, default 2000000")},
-                       {"trace", prop("boolean", "return the executed basic blocks")}},
-                      {"addr"}),
+                       {"trace", prop("boolean", "return the executed basic blocks")}}),
                [](ToolContext &ctx, const json::Object &a) {
                  EmulateRequest req;
-                 req.addr = argAddr(ctx, a, "addr");
+                 EmuSnapshot snap;
+                 if (auto sp = a.getString("snapshot")) {
+                   auto buf = llvm::MemoryBuffer::getFile(*sp);
+                   if (!buf)
+                     throw ToolError{"cannot read snapshot " + sp->str()};
+                   auto s = deserializeSnapshot((*buf)->getBuffer());
+                   if (!s)
+                     throw ToolError{"not a snapshot file: " + sp->str()};
+                   snap = std::move(*s);
+                   req.restore = &snap;
+                 }
+                 if (a.get("addr"))
+                   req.addr = argAddr(ctx, a, "addr");
+                 else if (!req.restore)
+                   throw ToolError{"give addr (or a snapshot to restore)"};
                  if (const json::Array *args = a.getArray("args"))
                    for (const json::Value &v : *args)
                      req.args.push_back(argU64(v));
@@ -2191,14 +2265,29 @@ std::vector<Tool> makeTools() {
                                                {"items", json::Object{{"type", "object"}}}}},
                        {"input", json::Object{{"type", "object"},
                                               {"description", "the mutated region: {\"addr\": \"0x...\", \"len\": N}"}}},
+                       {"snapshot", prop("string", "a snapshot file to restore before each run")},
                        {"iterations", prop("integer", "max runs, default 50000")},
                        {"max_seconds", prop("integer", "wall-clock budget, default 10")},
                        {"max_insns", prop("integer", "per-run instruction limit, default 200000")},
                        {"seed", prop("integer", "RNG seed, default 0")}},
-                      {"addr", "input"}),
+                      {"input"}),
                [](ToolContext &ctx, const json::Object &a) -> std::string {
                  FuzzRequest fr;
-                 fr.base.addr = argAddr(ctx, a, "addr");
+                 EmuSnapshot snap;
+                 if (auto sp = a.getString("snapshot")) {
+                   auto buf = llvm::MemoryBuffer::getFile(*sp);
+                   if (!buf)
+                     throw ToolError{"cannot read snapshot " + sp->str()};
+                   auto s = deserializeSnapshot((*buf)->getBuffer());
+                   if (!s)
+                     throw ToolError{"not a snapshot file: " + sp->str()};
+                   snap = std::move(*s);
+                   fr.base.restore = &snap;
+                 }
+                 if (a.get("addr"))
+                   fr.base.addr = argAddr(ctx, a, "addr");
+                 else if (!fr.base.restore)
+                   throw ToolError{"give addr (or a snapshot to restore)"};
                  if (const json::Array *args = a.getArray("args"))
                    for (const json::Value &v : *args)
                      fr.base.args.push_back(argU64(v));
@@ -2256,6 +2345,70 @@ std::vector<Tool> makeTools() {
                    os << "\n";
                  }
                  return out;
+               }});
+
+  t.push_back({"snapshot",
+               "Run a function and capture the emulator state (all registers, "
+               "the stack, the scratch buffer and written memory) the first "
+               "time execution reaches `at`, writing it to `path`. Replay or "
+               "fuzz it later with the `snapshot` argument of emulate/fuzz, so "
+               "a context-heavy handler runs with the real state a caller set "
+               "up (a fat context struct it reads through a pointer). Set the "
+               "starting state like emulate (addr, args, regs, memory).",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"at", prop("string", "capture when execution first reaches this address")},
+                       {"path", prop("string", "file to write the snapshot to")},
+                       {"args", json::Object{{"type", "array"},
+                                             {"items", json::Object{{"type", "string"}}},
+                                             {"description", "integer arguments, decimal or 0x"}}},
+                       {"regs", json::Object{{"type", "object"}, {"description", "register overrides"}}},
+                       {"memory", json::Object{{"type", "array"},
+                                               {"description", "[{\"addr\": \"0x...\", \"hex\": \"41 42 00\"}]"},
+                                               {"items", json::Object{{"type", "object"}}}}},
+                       {"max_insns", prop("integer", "instruction limit, default 2000000")}},
+                      {"addr", "at", "path"}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 EmulateRequest req;
+                 req.addr = argAddr(ctx, a, "addr");
+                 req.snapshotAt = argAddr(ctx, a, "at");
+                 if (const json::Array *args = a.getArray("args"))
+                   for (const json::Value &v : *args)
+                     req.args.push_back(argU64(v));
+                 if (const json::Object *regs = a.getObject("regs"))
+                   for (auto &[k, v] : *regs)
+                     req.regs[llvm::StringRef(k).lower()] = argU64(v);
+                 if (const json::Array *mem = a.getArray("memory"))
+                   for (const json::Value &v : *mem)
+                     if (const json::Object *o = v.getAsObject())
+                       req.memory.push_back(
+                           {argAddr(ctx, *o, "addr"), parseHexBytes(argStr(*o, "hex"))});
+                 req.maxInstructions = uint64_t(argInt(a, "max_insns", 2000000));
+                 req.windows = ctx.session.isPE();
+                 auto loader = ctx.session.loaderRun();
+                 req.loader = loader ? &*loader : nullptr;
+                 req.cancel = ctx.cancel;
+                 auto img = ctx.session.image();
+                 auto r = emulateFunction(*img, req);
+                 if (!r)
+                   throw ToolError{llvm::toString(r.takeError())};
+                 if (!r->snapshot)
+                   throw ToolError{"execution did not reach " +
+                                   hex(req.snapshotAt) + " (stopped: " +
+                                   r->stopReason + ")"};
+                 std::string blob = serializeSnapshot(*r->snapshot);
+                 std::string path = argStr(a, "path");
+                 std::error_code ec;
+                 llvm::raw_fd_ostream os(path, ec, llvm::sys::fs::OF_None);
+                 if (ec)
+                   throw ToolError{"cannot write " + path + ": " + ec.message()};
+                 os.write(blob.data(), blob.size());
+                 size_t mem = 0;
+                 for (auto &m : r->snapshot->memory)
+                   mem += m.second.size();
+                 return llvm::formatv(
+                     "snapshot at {0} saved to {1}: {2} registers, {3} bytes "
+                     "of memory\n",
+                     hex(req.snapshotAt), path, r->snapshot->regs.size(), mem);
                }});
 
   t.push_back({"run_loader",

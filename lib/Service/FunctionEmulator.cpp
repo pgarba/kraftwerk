@@ -162,9 +162,31 @@ struct Runner {
       uc_mem_write(uc, addr, bytes.data(), bytes.size());
     }
 
+    // Restoring a snapshot: write its memory over the mapped image and set its
+    // registers, instead of laying out arguments and a fresh stack.
+    if (req.restore) {
+      for (const auto &[addr, bytes] : req.restore->memory) {
+        for (uint64_t p = addr & ~(kPage - 1); p < addr + bytes.size();
+             p += kPage)
+          if (!mapped(p))
+            uc_mem_map(uc, p, kPage, UC_PROT_READ | UC_PROT_WRITE);
+        uc_mem_write(uc, addr, bytes.data(), bytes.size());
+      }
+      for (const auto &[name, v] : req.restore->regs)
+        for (auto &[n, r] : regNames)
+          if (name == n)
+            setReg(r, v);
+      // Re-apply the caller's memory over the snapshot, so a fuzzed input
+      // region (written before this point) wins over the captured bytes.
+      for (const auto &[addr, bytes] : req.memory)
+        uc_mem_write(uc, addr, bytes.data(), bytes.size());
+    }
+
     // Arguments and the return address, as right after a call.
     uint64_t sp = kStackBase + kStackSize - 0x2000;
-    if (a64) {
+    if (req.restore) {
+      // state comes from the snapshot
+    } else if (a64) {
       // AAPCS64: integer arguments in x0..x7, the rest on the stack; the
       // return address is in the link register (x30), not on the stack.
       std::vector<uint64_t> stackArgs;
@@ -245,6 +267,9 @@ struct Runner {
                 UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED |
                     UC_HOOK_MEM_FETCH_UNMAPPED,
                 (void *)&Runner::onUnmapped, this, 1, 0);
+    if (req.snapshotAt) // fires only at this address (begin == end)
+      uc_hook_add(uc, &h, UC_HOOK_CODE, (void *)&Runner::onSnapshot, this,
+                  req.snapshotAt, req.snapshotAt);
     return llvm::Error::success();
   }
 
@@ -331,6 +356,44 @@ struct Runner {
     return false;
   }
 
+  static void onSnapshot(uc_engine *, uint64_t addr, uint32_t, void *self) {
+    auto *r = static_cast<Runner *>(self);
+    if (r->res.snapshot)
+      return;
+    r->capture(addr);
+    r->stop(formatv("snapshot at {0:x}", addr).str());
+  }
+
+  // Record the state the handler will read: the full register file, the stack
+  // and scratch regions, the memory the caller set up, and every range the run
+  // has written so far. The image's code and read-only data are left out (they
+  // come back from the image on replay).
+  void capture(uint64_t pc) {
+    auto snap = std::make_shared<EmuSnapshot>();
+    snap->pc = pc;
+    for (auto &[n, reg_] : regNames)
+      snap->regs.push_back({n, reg(reg_)});
+    auto grab = [&](uint64_t a, uint64_t size) {
+      std::vector<uint8_t> b(size);
+      if (uc_mem_read(uc, a, b.data(), size) == UC_ERR_OK)
+        snap->memory.push_back({a, std::move(b)});
+    };
+    grab(kStackBase, kStackSize);
+    grab(EmulateRequest::scratch(), EmulateRequest::scratchSize());
+    for (const auto &[a, bytes] : req.memory)
+      grab(a, bytes.size());
+    std::vector<std::pair<uint64_t, uint64_t>> merged;
+    for (auto [a, e] : writes) {
+      if (!merged.empty() && a <= merged.back().second)
+        merged.back().second = std::max(merged.back().second, e);
+      else
+        merged.push_back({a, e});
+    }
+    for (auto [a, e] : merged)
+      grab(a, e - a);
+    res.snapshot = std::move(snap);
+  }
+
   void collect() {
     for (auto &[n, r] : regNames)
       res.regs.push_back({n, reg(r)});
@@ -368,7 +431,9 @@ service::emulateFunction(const BinaryImage &image, const EmulateRequest &req) {
   Runner r(image, req);
   if (llvm::Error e = r.setup())
     return std::move(e);
-  uc_err err = uc_emu_start(r.uc, req.addr, req.stopAt, 0, req.maxInstructions);
+  // Restoring: begin at the snapshot's PC unless an address overrides it.
+  uint64_t begin = req.addr ? req.addr : (req.restore ? req.restore->pc : 0);
+  uc_err err = uc_emu_start(r.uc, begin, req.stopAt, 0, req.maxInstructions);
   if (!r.a64)
     r.wideReturns.finish();
   if (r.res.stopReason.empty()) {

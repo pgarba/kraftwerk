@@ -1,0 +1,21 @@
+# snapshot captures the emulator state at a PC during a real run; emulate/fuzz
+# restore it and run from there, so a context-heavy handler (one that reads a
+# fat context struct a caller set up, here ctx->field at +432) runs standalone.
+# setup() fills ctx->field = 0x11 and tail-calls handler(), which indexes an
+# unmapped base by that field: restored, handler faults at base + 0x11*8;
+# fuzzing the field moves the faulting address (input-derived).
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/snapshot-ctx.s -o %t/t.elf
+
+# Capture at handler with ctx in the scratch buffer.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=snapshot --tool-args='{"addr":"setup","at":"handler","args":["0x600000000000"],"path":"%t/s.bin"}' | FileCheck %s --check-prefix=SNAP
+# SNAP: snapshot at 0x{{[0-9a-f]+}} saved to {{.*}}: {{[0-9]+}} registers, {{[0-9]+}} bytes of memory
+
+# Restore and run: the handler sees ctx->field = 0x11 set by the caller.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=emulate --tool-args='{"snapshot":"%t/s.bin"}' | FileCheck %s --check-prefix=REPLAY
+# REPLAY: unmapped read at 0x40000088
+
+# Fuzz the context field from the snapshot: the faulting address is input-derived.
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=fuzz --tool-args='{"snapshot":"%t/s.bin","input":{"addr":"0x6000000001b0","len":4},"max_seconds":5,"iterations":300}' | FileCheck %s --check-prefix=FUZZ
+# FUZZ: input-derived -> possible read/write primitive
