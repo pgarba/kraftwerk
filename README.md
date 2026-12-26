@@ -518,13 +518,22 @@ scripts\build.ps1                # binaries in build-release\bin
 scripts\build.ps1 -Package       # and kraftwerk-VERSION-windows-x64.zip
 ```
 
-Options: `--llvm DIR` / `-Llvm DIR` reuses an existing LLVM/MLIR install,
-`--no-simba` builds without MBA simplification, and `--unicorn` /
-`-Unicorn` adds the emulation features (Studio's `emulate`, coverage-guided
-`fuzz` with crash triage, `snapshot`/restore of a call site, and dynamic
-`taint` tools — x86-64 and AArch64, taint AArch64 only — PE loader emulation,
-`--emulate-loader`). Release builds leave Unicorn out because it is
-GPL-2.0-only.
+Options: `--llvm DIR` / `-Llvm DIR` reuses an existing LLVM/MLIR install, and
+`--no-simba` builds without MBA simplification.
+
+The emulation features — Studio's `emulate`, coverage-guided `fuzz` with crash
+triage, `snapshot`/restore of a call site, and dynamic `taint` tools (x86-64
+and AArch64; taint AArch64 only), plus PE loader emulation (`--emulate-loader`)
+— are built by default. They use [Unicorn](https://www.unicorn-engine.org/),
+which is GPL-2.0-only, so the release does **not** link or ship it: it loads a
+user-installed `libunicorn` at runtime (`dlopen`/`LoadLibrary`). Kraftwerk's
+own binaries contain no GPL code; the features light up on any machine that has
+`libunicorn` 2 installed, and report that it is missing otherwise. Install it
+with `pacman -S unicorn`, `apt install libunicorn2`, `brew install unicorn`, or
+by placing `unicorn.dll` beside the executables on Windows. Only the Unicorn 2
+*headers* are needed at build time. Pass `--link-unicorn` / `-LinkUnicorn` to
+link it statically instead (the result is GPL-2.0, for development only), or
+`--no-unicorn` / `-NoUnicorn` to build without emulation at all.
 
 **Development build and tests** (Linux, with Unicorn):
 

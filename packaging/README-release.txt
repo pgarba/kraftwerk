@@ -29,10 +29,15 @@ Studio's agent pane talks to a local OpenAI-compatible LLM endpoint
 (default http://127.0.0.1:8080/v1, e.g. llama-server); everything else runs
 offline. The server listens on 127.0.0.1 only unless --host is given.
 
-This build has no CPU emulator: Studio's and the agent's emulate tool and PE
-loader emulation (--emulate-loader) report that they are not available.
-They need Unicorn (GPL-2.0-only); build from source with
-scripts/build.sh --unicorn (or scripts\build.ps1 -Unicorn) to get them.
+Emulation features -- Studio's and the agent's emulate/fuzz/snapshot/taint
+tools and PE loader emulation (--emulate-loader) -- use Unicorn, which is
+GPL-2.0-only. This build contains no GPL code: it loads a libunicorn you
+install yourself, at runtime. Install Unicorn 2 to enable the features:
+  Linux    pacman -S unicorn   or   apt install libunicorn2
+  macOS    brew install unicorn
+  Windows  put unicorn.dll next to the executables (from the Unicorn release)
+Without it, those tools report that libunicorn was not found; everything else
+works regardless.
 
 Linux builds need glibc 2.35 or newer (Ubuntu 22.04 and later); bundled
 libraries are in lib/. Windows builds need Windows 10 or later (x64).

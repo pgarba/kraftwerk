@@ -11,8 +11,13 @@
 #                   deps/z3-install (built from source if missing)
 #   --simba DIR     SiMBA++ checkout; default: deps/simba, cloned if missing
 #   --no-simba      build without SiMBA++ (no MBA simplification)
-#   --unicorn       build the emulation features (needs Unicorn 2,
-#                   GPL-2.0-only; off in releases)
+#   (emulation)     the emulate/fuzz/snapshot/taint tools and loader emulation
+#                   are built by default and load a user-installed libunicorn
+#                   at runtime (dlopen); Kraftwerk itself ships no GPL code.
+#                   The Unicorn 2 *headers* are needed at build time.
+#   --link-unicorn  link libunicorn instead of loading it at runtime; the
+#                   result is GPL-2.0 (development only, do not redistribute)
+#   --no-unicorn    build without emulation at all
 #   --build DIR     build directory (default: build-release)
 #   --package       install and package into kraftwerk-VERSION-<os>-<arch>.tar.gz
 #   --version V     version in the package name (default: the CMake version)
@@ -43,7 +48,8 @@ llvm=""
 z3=""
 simba=""
 use_simba=1
-unicorn=OFF
+with_unicorn=ON
+unicorn_runtime=ON
 build="$root/build-release"
 package=0
 version=""
@@ -55,12 +61,13 @@ while [ $# -gt 0 ]; do
   --z3) z3=$(abspath "$2"); shift ;;
   --simba) simba=$(abspath "$2"); shift ;;
   --no-simba) use_simba=0 ;;
-  --unicorn) unicorn=ON ;;
+  --link-unicorn | --unicorn) with_unicorn=ON; unicorn_runtime=OFF ;;
+  --no-unicorn) with_unicorn=OFF ;;
   --build) build=$(abspath "$2"); shift ;;
   --package) package=1 ;;
   --version) version=$2; shift ;;
   --jobs) jobs=$2; shift ;;
-  -h | --help) sed -n '2,27p' "$0"; exit 0 ;;
+  -h | --help) sed -n '2,32p' "$0"; exit 0 ;;
   *) echo "unknown option $1 (--help)" >&2; exit 2 ;;
   esac
   shift
@@ -140,11 +147,19 @@ if [ $use_simba = 1 ]; then
 fi
 
 step "Kraftwerk -> $build"
+# On macOS, Homebrew's prefix (where `brew install unicorn` puts the headers)
+# is not always on CMake's default search path; add it so find_path sees it.
+prefix_args=()
+if [ "$os" = Darwin ] && command -v brew > /dev/null; then
+  prefix_args=(-DCMAKE_PREFIX_PATH="$(brew --prefix)")
+fi
 cmake -G Ninja -S "$root" -B "$build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" ${linker[@]+"${linker[@]}"} \
   -DMLIR_DIR="$llvm/lib/cmake/mlir" \
-  -DKRAFTWERK_WITH_UNICORN=$unicorn \
+  -DKRAFTWERK_WITH_UNICORN=$with_unicorn \
+  -DKRAFTWERK_UNICORN_RUNTIME=$unicorn_runtime \
+  ${prefix_args[@]+"${prefix_args[@]}"} \
   ${simba_args[@]+"${simba_args[@]}"}
 cmake --build "$build" -j "$jobs" --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-java kraftwerk-js kraftwerk-wasm kraftwerk-clr kraftwerk-model
 "$build/bin/kraftwerk-lift" --version

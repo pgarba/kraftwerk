@@ -8,8 +8,13 @@ Run from any PowerShell; the Visual Studio build environment is loaded
 automatically. Needs: Visual Studio 2022 (or Build Tools) with the C++
 workload and its "C++ Clang tools" component (clang-cl), CMake, Ninja
 (both ship with Visual Studio), Git and Node.js. Dependencies (z3, sqlite3,
-zlib; unicorn with -Unicorn) come from vcpkg: $env:VCPKG_ROOT, or a vcpkg
-cloned into deps\vcpkg.
+zlib; the Unicorn headers for emulation) come from vcpkg: $env:VCPKG_ROOT,
+or a vcpkg cloned into deps\vcpkg.
+
+The emulate/fuzz/snapshot/taint tools are built by default and load a
+user-installed unicorn.dll at runtime (so no GPL code is shipped). Pass
+-LinkUnicorn to link libunicorn instead (GPL-2.0; development only), or
+-NoUnicorn to build without emulation.
 
 .EXAMPLE
 scripts\build.ps1 -Package
@@ -18,7 +23,9 @@ param(
   [string]$Llvm = "",        # existing LLVM/MLIR install; default deps\llvm-install (built if missing)
   [string]$Simba = "",       # SiMBA++ checkout; default deps\simba (cloned if missing)
   [switch]$NoSimba,          # build without SiMBA++ (no MBA simplification)
-  [switch]$Unicorn,          # build the emulation features (Unicorn, GPL-2.0-only; off in releases)
+  [switch]$LinkUnicorn,      # link libunicorn instead of loading it at runtime (GPL-2.0; development only)
+  [switch]$Unicorn,          # deprecated alias of -LinkUnicorn
+  [switch]$NoUnicorn,        # build without emulation at all
   [string]$Build = "",       # build directory (default build-release)
   [switch]$Package,          # install and package into kraftwerk-VERSION-windows-x64.zip
   [string]$Version = ""      # version in the package name (default: the CMake version)
@@ -73,8 +80,12 @@ if (-not $Vcpkg) {
   }
 }
 $env:VCPKG_ROOT = $Vcpkg   # vcpkg.exe takes its root from here; drop VS's value
+# Emulation is on by default and runtime-loaded (dlopen), so no GPL DLL ships;
+# -LinkUnicorn links it (GPL; dev only); -NoUnicorn drops it entirely.
+$WithUnicorn = if ($NoUnicorn) { "OFF" } else { "ON" }
+$RuntimeUnicorn = if ($Unicorn -or $LinkUnicorn) { "OFF" } else { "ON" }
 $Ports = @("z3", "sqlite3", "zlib")
-if ($Unicorn) { $Ports += "unicorn" }
+if ($WithUnicorn -eq "ON") { $Ports += "unicorn" }  # headers (and, link mode, the import lib)
 Run "$Vcpkg\vcpkg.exe" install --triplet x64-windows @Ports
 $Prefix = "$Vcpkg\installed\x64-windows"
 
@@ -103,13 +114,18 @@ if (-not $NoSimba) {
 }
 
 Step "Kraftwerk -> $Build"
-$UnicornFlag = if ($Unicorn) { "ON" } else { "OFF" }
 Run cmake -G Ninja -S $Root -B $Build -DCMAKE_BUILD_TYPE=Release @Compilers `
   "-DMLIR_DIR=$(Fwd "$Llvm\lib\cmake\mlir")" "-DCMAKE_PREFIX_PATH=$(Fwd $Prefix)" `
-  "-DKRAFTWERK_WITH_UNICORN=$UnicornFlag" @SimbaArgs
+  "-DKRAFTWERK_WITH_UNICORN=$WithUnicorn" "-DKRAFTWERK_UNICORN_RUNTIME=$RuntimeUnicorn" @SimbaArgs
 Run cmake --build $Build --target kraftwerk-server kraftwerk-lift kraftwerk-dex kraftwerk-java kraftwerk-js kraftwerk-wasm kraftwerk-clr kraftwerk-model
 # Copy vcpkg runtime DLLs next to the built tools so they run from $Build\bin.
-Copy-Item "$Prefix\bin\*.dll" "$Build\bin\"
+# In a runtime-loaded build, unicorn.dll is supplied by the user (GPL), not us.
+function Copy-RuntimeDlls($dest) {
+  Get-ChildItem "$Prefix\bin\*.dll" |
+    Where-Object { $RuntimeUnicorn -eq "OFF" -or $_.Name -notlike "unicorn*" } |
+    Copy-Item -Destination $dest
+}
+Copy-RuntimeDlls "$Build\bin\"
 Run "$Build\bin\kraftwerk-lift.exe" --version
 Run "$Build\bin\kraftwerk-js.exe" --version
 Run "$Build\bin\kraftwerk-wasm.exe" --version
@@ -124,8 +140,9 @@ if ($Package) {
   if (Test-Path "$Build\stage") { Remove-Item -Recurse -Force "$Build\stage" }
   Run cmake --install $Build --prefix $Stage --component kraftwerk
   Copy-Item "$Root\packaging\README-release.txt" "$Stage\README.txt"
-  # The DLLs the tools load (z3, sqlite3, zlib, ...) from vcpkg.
-  Copy-Item "$Prefix\bin\*.dll" "$Stage\bin\"
+  # The DLLs the tools load (z3, sqlite3, zlib, ...) from vcpkg; never
+  # unicorn.dll in a runtime-loaded build (the user installs it themselves).
+  Copy-RuntimeDlls "$Stage\bin\"
   Run "$Stage\bin\kraftwerk-lift.exe" --version
   $Zip = "$Root\$Name.zip"
   if (Test-Path $Zip) { Remove-Item $Zip }

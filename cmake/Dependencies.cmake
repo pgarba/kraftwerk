@@ -27,9 +27,12 @@ endif()
 # Unicorn and SQLite: pkg-config where there is one (Linux); otherwise
 # (Windows with vcpkg) a plain header and library search. Either way the
 # targets are PkgConfig::UNICORN and PkgConfig::SQLITE3.
+# No IMPORTED_TARGET for Unicorn: whether PkgConfig::UNICORN carries the
+# library (linked build) or only its headers (runtime-loaded build) is decided
+# below. pkg_check_modules still sets UNICORN_INCLUDE_DIRS as a hint.
 find_package(PkgConfig QUIET)
 if(PKG_CONFIG_FOUND)
-  pkg_check_modules(UNICORN QUIET IMPORTED_TARGET unicorn)
+  pkg_check_modules(UNICORN QUIET unicorn)
   pkg_check_modules(SQLITE3 QUIET IMPORTED_TARGET sqlite3)
 endif()
 function(kraftwerk_find_lib target header)
@@ -47,15 +50,60 @@ function(kraftwerk_find_lib target header)
     INTERFACE_LINK_LIBRARIES ${${target}_LIBRARY})
   message(STATUS "${target}: ${${target}_LIBRARY}")
 endfunction()
-# Unicorn (GPL-2.0-only) runs the emulation features: Studio's and the
-# agent's emulate tool, PE loader emulation, the difftest harnesses. Release
-# builds turn it off; the emulation entry points then report that.
-option(KRAFTWERK_WITH_UNICORN "Build the emulation features (needs Unicorn, GPL-2.0-only)" ON)
+# Unicorn runs the emulation features: Studio's and the agent's emulate tool,
+# PE loader emulation, the difftest harnesses. Unicorn is GPL-2.0-only, so how
+# it is used decides the licence of what Kraftwerk ships:
+#
+#   KRAFTWERK_WITH_UNICORN=OFF
+#       No emulator at all (lib/Emu/NoUnicorn.cpp); the entry points report it.
+#   KRAFTWERK_WITH_UNICORN=ON, KRAFTWERK_UNICORN_RUNTIME=OFF
+#       Link libunicorn directly. The combined work is GPL-2.0; for development
+#       only, not for redistribution.
+#   KRAFTWERK_WITH_UNICORN=ON, KRAFTWERK_UNICORN_RUNTIME=ON  (release default)
+#       Compile the emulation code against the Unicorn headers but do NOT link
+#       libunicorn. lib/Emu/UnicornLoader.cpp loads a user-installed libunicorn
+#       at runtime (dlopen / LoadLibrary). Kraftwerk ships no GPL code; the
+#       features light up only on a machine that has libunicorn installed.
+option(KRAFTWERK_WITH_UNICORN "Build the emulation features (needs the Unicorn API)" ON)
+option(KRAFTWERK_UNICORN_RUNTIME "Load libunicorn at runtime (dlopen) instead of linking it; keeps the distribution free of GPL code" ON)
 set(KRAFTWERK_HAVE_UNICORN OFF)
+set(KRAFTWERK_UNICORN_LOADED OFF)
 if(KRAFTWERK_WITH_UNICORN)
-  kraftwerk_find_lib(UNICORN unicorn/unicorn.h unicorn)
+  if(KRAFTWERK_UNICORN_RUNTIME)
+    # Headers only; the library is resolved at runtime, never linked or shipped.
+    find_path(UNICORN_INCLUDE unicorn/unicorn.h HINTS ${UNICORN_INCLUDE_DIRS})
+    if(NOT UNICORN_INCLUDE)
+      message(FATAL_ERROR "Unicorn headers (unicorn/unicorn.h) not found; the "
+        "runtime-loaded emulation build needs them at compile time "
+        "(pkg-config, CMAKE_PREFIX_PATH, or -DUNICORN_INCLUDE=<dir>)")
+    endif()
+    # The dlopen shim: defines the uc_* entry points, loads a user-installed
+    # libunicorn at runtime. Built as its own small static library and attached
+    # to PkgConfig::UNICORN's interface, so every target that links Unicorn (the
+    # emulator library and the difftest/flagcheck tools) picks it up unchanged.
+    add_library(kraftwerk_unicorn_shim STATIC
+      ${CMAKE_CURRENT_LIST_DIR}/../lib/Emu/UnicornLoader.cpp)
+    target_include_directories(kraftwerk_unicorn_shim PRIVATE ${UNICORN_INCLUDE})
+    target_compile_definitions(kraftwerk_unicorn_shim
+      PRIVATE KRAFTWERK_HAVE_UNICORN KRAFTWERK_UNICORN_RUNTIME)
+    set_target_properties(kraftwerk_unicorn_shim PROPERTIES
+      POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_DL_LIBS)
+      target_link_libraries(kraftwerk_unicorn_shim PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    add_library(PkgConfig::UNICORN INTERFACE IMPORTED GLOBAL)
+    set_target_properties(PkgConfig::UNICORN PROPERTIES
+      INTERFACE_INCLUDE_DIRECTORIES ${UNICORN_INCLUDE}
+      INTERFACE_LINK_LIBRARIES kraftwerk_unicorn_shim)
+    set(KRAFTWERK_UNICORN_LOADED ON)
+    add_compile_definitions(KRAFTWERK_HAVE_UNICORN KRAFTWERK_UNICORN_RUNTIME)
+    message(STATUS "Unicorn: runtime-loaded via dlopen (headers: ${UNICORN_INCLUDE})")
+  else()
+    kraftwerk_find_lib(UNICORN unicorn/unicorn.h unicorn)
+    add_compile_definitions(KRAFTWERK_HAVE_UNICORN)
+    message(STATUS "Unicorn: linked (GPL-2.0; development build, not for redistribution)")
+  endif()
   set(KRAFTWERK_HAVE_UNICORN ON)
-  add_compile_definitions(KRAFTWERK_HAVE_UNICORN)
 endif()
 kraftwerk_find_lib(SQLITE3 sqlite3.h sqlite3)
 

@@ -20,3 +20,18 @@ if ! grep -q 'intel_syntax' <<<"$out" || grep -q '^error:' <<<"$out"; then
   exit 1
 fi
 echo "smoke: lifted entry point $entry to x86-64 assembly"
+
+# The release must not LINK libunicorn (GPL-2.0); emulation dlopens a libunicorn
+# the user installs. The dlopen names are strings in the binary, so check the
+# real load-time dependencies, not strings. (Windows import table not checked
+# here; build.ps1 excludes unicorn.dll from the package.)
+case "$(uname -s)" in
+  Linux) deps=$( (ldd "$server" 2>/dev/null) || true ) ;;
+  Darwin) deps=$( (otool -L "$server" 2>/dev/null) || true ) ;;
+  *) deps="" ;;
+esac
+if printf '%s' "$deps" | grep -qi unicorn; then
+  echo "smoke: $server links libunicorn; the release must load it at runtime, not link it" >&2
+  exit 1
+fi
+echo "smoke: no libunicorn in load-time dependencies (GPL-free)"

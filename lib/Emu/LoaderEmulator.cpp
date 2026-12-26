@@ -357,10 +357,20 @@ struct Emulator {
 
 } // namespace
 
-bool kraftwerk::haveEmulator() { return true; }
+#ifndef KRAFTWERK_UNICORN_RUNTIME
+// Runtime-loaded builds define this in UnicornLoader.cpp; a linked build has
+// Unicorn available unconditionally.
+bool kraftwerk::unicornAvailable() { return true; }
+#endif
+
+bool kraftwerk::haveEmulator() { return unicornAvailable(); }
 
 Expected<LoaderRun> kraftwerk::emulateLoader(const BinaryImage &image,
                                              const EmulateOptions &opts) {
+  if (!unicornAvailable())
+    return createStringError(
+        "emulation needs the Unicorn runtime library (libunicorn), which was "
+        "not found; install it to enable this feature");
   if (!image.entryPoint())
     return createStringError("the image has no entry point");
   Emulator e(image, opts);

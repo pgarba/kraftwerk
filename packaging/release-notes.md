@@ -38,7 +38,7 @@ Kraftwerk™ 0.5.0 — an MLIR-based lifter and deobfuscator for obfuscated code
 
 Packages: `linux-x64` (glibc 2.35+, Ubuntu 22.04 or later), `windows-x64` (Windows 10+), and `macos-arm64` (Apple Silicon, macOS 14+). See README.txt inside. Checksums in SHA256SUMS.txt.
 
-Release builds leave out the CPU emulator (Unicorn, GPL-2.0-only): the emulate tool and PE loader emulation are not available; build from source with `--unicorn` for them.
+The emulation features (emulate/fuzz/snapshot/taint and PE loader emulation) use Unicorn, which is GPL-2.0-only. The packages contain no GPL code: they load a `libunicorn` you install yourself, at runtime. Install Unicorn 2 (`pacman -S unicorn`, `apt install libunicorn2`, `brew install unicorn`, or `unicorn.dll` beside the executables on Windows) to enable them; without it those tools report it is missing and everything else still works.
 
 Build it yourself: `scripts/build.sh --package` (Linux / macOS) or `scripts\build.ps1 -Package` (Windows).
 

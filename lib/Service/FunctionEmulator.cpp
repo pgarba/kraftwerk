@@ -2,6 +2,7 @@
 
 #include "kraftwerk/Service/FunctionEmulator.h"
 
+#include "kraftwerk/Emu/LoaderEmulator.h"
 #include "kraftwerk/Emu/WideReturns.h"
 #include "kraftwerk/Emu/WinEnvironment.h"
 #include "kraftwerk/Target/AArch64/Decoder.h"
@@ -602,6 +603,10 @@ struct Runner {
 
 llvm::Expected<EmulateResult>
 service::emulateFunction(const BinaryImage &image, const EmulateRequest &req) {
+  if (!unicornAvailable())
+    return llvm::createStringError(
+        "emulation needs the Unicorn runtime library (libunicorn), which was "
+        "not found; install it to enable this feature");
   if (image.arch() != BinaryImage::Arch::X86_64 &&
       image.arch() != BinaryImage::Arch::AArch64)
     return llvm::createStringError(

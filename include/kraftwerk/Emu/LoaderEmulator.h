@@ -100,8 +100,14 @@ struct LoaderRun {
   } registers;
 };
 
-/// Whether this build has an emulator (without Unicorn emulateLoader and
-/// service::emulateFunction only return an error).
+/// Whether the Unicorn runtime could be used. A build that links Unicorn
+/// always returns true; a runtime-loaded build (KRAFTWERK_UNICORN_RUNTIME)
+/// returns true only once libunicorn was found and loaded at startup; a build
+/// without Unicorn always returns false.
+bool unicornAvailable();
+
+/// Whether this build has an emulator (without an available Unicorn,
+/// emulateLoader and service::emulateFunction only return an error).
 bool haveEmulator();
 
 llvm::Expected<LoaderRun> emulateLoader(const BinaryImage &image,
