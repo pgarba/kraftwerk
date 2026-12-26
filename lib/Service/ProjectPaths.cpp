@@ -112,10 +112,16 @@ std::string projectDatabasePath(StringRef filePath, StringRef contentHashHex) {
   // A database for this exact path (or a legacy one beside the file) wins.
   if (contentHashHex.empty() || sys::fs::exists(pathKeyed))
     return pathKeyed;
+  // Adoption makes sense only in a shared project directory (the same bytes
+  // opened under another path): in "beside the file" mode the database is tied
+  // to the path, and scanning the file's own directory would wrongly adopt an
+  // unrelated database that happens to sit next to it.
+  std::string projDir = projectDirectory();
+  if (projDir.empty())
+    return pathKeyed;
   // None yet: adopt one recorded for the same bytes, if any. The sidecars sit
-  // beside the databases, in the same directory pathKeyed lives in.
-  SmallString<256> dir(pathKeyed);
-  sys::path::remove_filename(dir);
+  // beside the databases, in the project directory.
+  SmallString<256> dir(projDir);
   std::error_code ec;
   for (sys::fs::directory_iterator it(dir, ec), end; it != end && !ec;
        it.increment(ec)) {
