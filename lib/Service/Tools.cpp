@@ -17,6 +17,7 @@
 
 #include "kraftwerk/Service/Analysis.h"
 #include "kraftwerk/Service/FunctionEmulator.h"
+#include "kraftwerk/Service/FunctionFuzzer.h"
 #include "kraftwerk/Service/LiftPipeline.h"
 #include "kraftwerk/Service/VMHandlers.h"
 #include "kraftwerk/Service/LLVMMBA.h"
@@ -2071,6 +2072,95 @@ std::vector<Tool> makeTools() {
                       << (r->traceTruncated ? ", truncated" : "") << "): ";
                    for (auto &[b, n] : r->blocks)
                      os << hex(b) << (n > 1 ? "x" + std::to_string(n) : "") << " ";
+                   os << "\n";
+                 }
+                 return out;
+               }});
+
+  t.push_back({"fuzz",
+               "Coverage-guided fuzzing of one function in the emulator: mutate "
+               "an input region in memory and re-run in a loop, keeping inputs "
+               "that reach new basic blocks, and report unique faults. Set the "
+               "starting state like `emulate` (addr, args, regs, memory). "
+               "`input` names the region mutated each run -- {\"addr\":\"0x..\", "
+               "\"len\":N}; seed it by also passing it in `memory`, else it "
+               "starts zeroed. Each crash gets a triage verdict: whether the "
+               "faulting address moves with the input (attacker-controlled -> a "
+               "possible read/write primitive) or is fixed (a denial of "
+               "service). Stops after `iterations` runs or `max_seconds`.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"args", json::Object{{"type", "array"},
+                                             {"items", json::Object{{"type", "string"}}},
+                                             {"description", "integer arguments, decimal or 0x"}}},
+                       {"regs", json::Object{{"type", "object"},
+                                             {"description", "register overrides"}}},
+                       {"memory", json::Object{{"type", "array"},
+                                               {"description", "[{\"addr\": \"0x...\", \"hex\": \"41 42 00\"}] (seeds the input region too)"},
+                                               {"items", json::Object{{"type", "object"}}}}},
+                       {"input", json::Object{{"type", "object"},
+                                              {"description", "the mutated region: {\"addr\": \"0x...\", \"len\": N}"}}},
+                       {"iterations", prop("integer", "max runs, default 50000")},
+                       {"max_seconds", prop("integer", "wall-clock budget, default 10")},
+                       {"max_insns", prop("integer", "per-run instruction limit, default 200000")},
+                       {"seed", prop("integer", "RNG seed, default 0")}},
+                      {"addr", "input"}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 FuzzRequest fr;
+                 fr.base.addr = argAddr(ctx, a, "addr");
+                 if (const json::Array *args = a.getArray("args"))
+                   for (const json::Value &v : *args)
+                     fr.base.args.push_back(argU64(v));
+                 if (const json::Object *regs = a.getObject("regs"))
+                   for (auto &[k, v] : *regs)
+                     fr.base.regs[llvm::StringRef(k).lower()] = argU64(v);
+                 if (const json::Array *mem = a.getArray("memory"))
+                   for (const json::Value &v : *mem)
+                     if (const json::Object *o = v.getAsObject())
+                       fr.base.memory.push_back(
+                           {argAddr(ctx, *o, "addr"), parseHexBytes(argStr(*o, "hex"))});
+                 const json::Object *in = a.getObject("input");
+                 if (!in)
+                   throw ToolError{"input must be an object {addr, len}"};
+                 fr.inputAddr = argAddr(ctx, *in, "addr");
+                 if (!in->get("len"))
+                   throw ToolError{"input needs a len"};
+                 fr.inputLen = argU64(*in->get("len"));
+                 fr.iterations = unsigned(argInt(a, "iterations", 50000));
+                 fr.maxSeconds = unsigned(argInt(a, "max_seconds", 10));
+                 fr.base.maxInstructions = uint64_t(argInt(a, "max_insns", 200000));
+                 fr.seed = argU64(a.get("seed") ? *a.get("seed") : json::Value(int64_t(0)));
+                 fr.base.windows = ctx.session.isPE();
+                 auto loader = ctx.session.loaderRun();
+                 fr.base.loader = loader ? &*loader : nullptr;
+                 fr.base.cancel = ctx.cancel;
+                 auto img = ctx.session.image();
+                 FuzzResult r = fuzzFunction(*img, fr);
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 os << r.iterations << " runs, " << r.coverageBlocks
+                    << " blocks covered, " << r.corpusSize << " corpus, "
+                    << r.crashes.size() << " unique faults\n";
+                 if (!r.note.empty())
+                   os << "note: " << r.note << "\n";
+                 auto kindName = [](EmulateResult::FaultKind k) {
+                   switch (k) {
+                   case EmulateResult::FaultKind::Read: return "READ";
+                   case EmulateResult::FaultKind::Write: return "WRITE";
+                   case EmulateResult::FaultKind::Fetch: return "EXEC";
+                   default: return "none";
+                   }
+                 };
+                 for (const FuzzCrash &c : r.crashes) {
+                   os << kindName(c.fault) << " fault at pc=" << hex(c.pc)
+                      << ", fault addr=" << hex(c.faultAddr) << " ("
+                      << (c.inputDerived ? "input-derived -> possible read/write primitive"
+                                         : "fixed address -> denial of service")
+                      << "), " << c.hits << " hits; input ";
+                   size_t n = std::min<size_t>(c.input.size(), 32);
+                   for (size_t i = 0; i < n; ++i)
+                     os << formatv("{0:x-2}", c.input[i]);
+                   if (c.input.size() > n)
+                     os << "...";
                    os << "\n";
                  }
                  return out;

@@ -1,0 +1,15 @@
+# The `fuzz` tool mutates an input region in emulator memory, re-runs the
+# function and triages each unique fault: `parse` loads from base + input[0]*8,
+# so the faulting address moves with the input (an attacker-controlled read);
+# `crashfixed` always dereferences 0, a fixed denial of service. This is the
+# DoS-vs-leak judgement the Gunyah size_dt_struct analysis made by hand.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-Ttext=0x200000 %S/../Inputs/aarch64/fuzz-targets.s -o %t/t.elf
+
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=fuzz --tool-args='{"addr":"parse","args":["0x50000000"],"input":{"addr":"0x50000000","len":1},"max_seconds":5,"iterations":400}' | FileCheck %s --check-prefix=OOB
+# OOB: unique faults
+# OOB: READ fault at pc=0x{{[0-9a-f]+}}, fault addr=0x40000000 (input-derived -> possible read/write primitive)
+
+# RUN: kraftwerk-server %t/t.elf --project-dir=%t/pd --tool=fuzz --tool-args='{"addr":"crashfixed","args":["0x50000000"],"input":{"addr":"0x50000000","len":1},"max_seconds":5,"iterations":400}' | FileCheck %s --check-prefix=DOS
+# DOS: READ fault at pc=0x{{[0-9a-f]+}}, fault addr=0x0 (fixed address -> denial of service)

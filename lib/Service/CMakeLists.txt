@@ -56,6 +56,7 @@ add_mlir_library(KraftwerkService
   Disassembler.cpp
   FunctionDiscovery.cpp
   ${KRAFTWERK_FUNCTION_EMULATOR}
+  FunctionFuzzer.cpp
   LiftPipeline.cpp
   VMHandlers.cpp
   IREvaluator.cpp

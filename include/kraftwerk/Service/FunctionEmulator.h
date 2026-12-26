@@ -49,6 +49,10 @@ struct EmulateResult {
   std::string stopReason;
   bool returned = false;
   uint64_t stoppedAt = 0;
+  /// The memory fault that stopped the run, if any (for crash triage).
+  enum class FaultKind { None, Read, Write, Fetch };
+  FaultKind fault = FaultKind::None;
+  uint64_t faultAddr = 0;
   std::vector<std::pair<std::string, uint64_t>> regs; // in a fixed order
   std::vector<std::string> apiLog;
   /// Memory writes outside the stack, merged into ranges, with the final

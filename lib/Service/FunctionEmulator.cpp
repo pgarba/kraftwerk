@@ -321,6 +321,12 @@ struct Runner {
     const char *kind = type == UC_MEM_FETCH_UNMAPPED  ? "fetch"
                        : type == UC_MEM_WRITE_UNMAPPED ? "write"
                                                        : "read";
+    if (r->res.fault == EmulateResult::FaultKind::None) {
+      r->res.fault = type == UC_MEM_FETCH_UNMAPPED ? EmulateResult::FaultKind::Fetch
+                     : type == UC_MEM_WRITE_UNMAPPED ? EmulateResult::FaultKind::Write
+                                                     : EmulateResult::FaultKind::Read;
+      r->res.faultAddr = addr;
+    }
     r->stop(formatv("unmapped {0} at {1:x}", kind, addr).str());
     return false;
   }
