@@ -19,6 +19,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/xxhash.h"
 
@@ -883,7 +884,15 @@ bool Session::dbExec(const char *sql) const {
 }
 
 void Session::openDatabase() {
-  dbPath = projectDatabasePath(filePath);
+  // The binary's content hash keys its annotations: the same bytes opened
+  // under another path (an upload's temporary file, a re-dump) adopt them.
+  std::string contentHash;
+  if (auto buf = llvm::MemoryBuffer::getFile(filePath, /*IsText=*/false)) {
+    auto h = llvm::SHA256::hash(
+        llvm::arrayRefFromStringRef((*buf)->getBuffer()));
+    contentHash = llvm::toHex(h, /*LowerCase=*/true);
+  }
+  dbPath = projectDatabasePath(filePath, contentHash);
   bool fresh = !llvm::sys::fs::exists(dbPath);
   if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
     llvm::errs() << dbPath << ": " << sqlite3_errmsg(db) << "\n";
@@ -911,6 +920,10 @@ void Session::openDatabase() {
          " addr INTEGER, int_args INTEGER, fp_args INTEGER, stack_args INTEGER,"
          " returns_rax INTEGER, complete INTEGER, source TEXT,"
          " PRIMARY KEY(conv, state, addr));");
+  if (!contentHash.empty()) {
+    setExtra("content_sha256", contentHash);
+    service::recordContentHash(dbPath, contentHash);
+  }
   // MBA flags of each stored lift (mbaFlagsOf), for the function tags;
   // filled from the stored JSON for databases of earlier versions.
   {

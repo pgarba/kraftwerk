@@ -1,0 +1,34 @@
+# Annotations persist in the project database and are portable: the notepad,
+# names and comments survive a fresh server invocation (a restart), export to
+# JSON and import back, and -- keyed by the binary's content hash -- follow the
+# same bytes opened under a different path (as an upload's temporary file does).
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/service.c -o %t/a.elf
+
+# A name and a comment, then a note; each server run is a separate process, so
+# reading them back in later runs shows they persist.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=rename --tool-args='{"addr":"caller","name":"the_caller"}'
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=comment --tool-args='{"addr":"caller","text":"calls helper then store"}'
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=notepad --tool-args='{"text":"lead: is caller the dispatcher? 0x401020"}'
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=notepad | FileCheck %s --check-prefix=NOTE
+# NOTE: lead: is caller the dispatcher?
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=function_info --tool-args='{"name":"the_caller"}' | FileCheck %s --check-prefix=INFO
+# INFO: function the_caller at 0x
+# INFO: calls helper then store
+
+# Export to a file carries the content hash and the annotations.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=export_annotations --tool-args='{"path":"%t/ann.json"}'
+# RUN: FileCheck %s --check-prefix=EXPORT < %t/ann.json
+# EXPORT-DAG: "the_caller"
+# EXPORT-DAG: "calls helper then store"
+# EXPORT-DAG: "sha256"
+
+# Import into a fresh project directory from the file: the name and comment arrive.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd2 --tool=import_annotations --tool-args='{"path":"%t/ann.json"}' | FileCheck %s --check-prefix=IMPORT
+# IMPORT: imported {{[0-9]+}} names, {{[0-9]+}} comments
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd2 --tool=function_info --tool-args='{"name":"the_caller"}' | FileCheck %s --check-prefix=INFO
+
+# Content-hash adoption: the same bytes under a new path, same project dir,
+# reuse the original annotations without any import.
+# RUN: cp %t/a.elf %t/moved.elf
+# RUN: kraftwerk-server %t/moved.elf --project-dir=%t/pd --tool=function_info --tool-args='{"name":"the_caller"}' | FileCheck %s --check-prefix=INFO

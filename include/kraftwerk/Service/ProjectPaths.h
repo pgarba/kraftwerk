@@ -34,6 +34,18 @@ std::string projectDirectory();
 /// The project database of `filePath`.
 std::string projectDatabasePath(llvm::StringRef filePath);
 
+/// The project database of `filePath`, preferring one whose contents hash
+/// (as recorded by `recordContentHash`) equals `contentHashHex` when no
+/// database for this exact path exists yet: the same binary opened under a
+/// different path (an upload's temporary file, a re-dump, a move) reuses its
+/// annotations. `contentHashHex` empty behaves like the one-argument form.
+std::string projectDatabasePath(llvm::StringRef filePath,
+                                llvm::StringRef contentHashHex);
+
+/// Record, beside the database `dbPath`, the hash of the binary it belongs to,
+/// so a later open of the same bytes under another path can adopt it.
+void recordContentHash(llvm::StringRef dbPath, llvm::StringRef contentHashHex);
+
 /// A directory for files derived from `filePath` (`what`: "libs", ...),
 /// next to its database.
 std::string projectDataPath(llvm::StringRef filePath, llvm::StringRef what);

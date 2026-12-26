@@ -5,6 +5,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
@@ -104,6 +105,40 @@ std::string projectDatabasePath(StringRef filePath) {
   SmallString<256> p(dir);
   sys::path::append(p, keyOf(filePath) + ".kraftwerk.db");
   return std::string(p);
+}
+
+std::string projectDatabasePath(StringRef filePath, StringRef contentHashHex) {
+  std::string pathKeyed = projectDatabasePath(filePath);
+  // A database for this exact path (or a legacy one beside the file) wins.
+  if (contentHashHex.empty() || sys::fs::exists(pathKeyed))
+    return pathKeyed;
+  // None yet: adopt one recorded for the same bytes, if any. The sidecars sit
+  // beside the databases, in the same directory pathKeyed lives in.
+  SmallString<256> dir(pathKeyed);
+  sys::path::remove_filename(dir);
+  std::error_code ec;
+  for (sys::fs::directory_iterator it(dir, ec), end; it != end && !ec;
+       it.increment(ec)) {
+    StringRef p = it->path();
+    if (!p.ends_with(".kraftwerk.db.sha"))
+      continue;
+    auto buf = MemoryBuffer::getFile(p);
+    if (!buf || (*buf)->getBuffer().trim() != contentHashHex)
+      continue;
+    std::string db = p.drop_back(4).str(); // strip ".sha"
+    if (sys::fs::exists(db))
+      return db;
+  }
+  return pathKeyed;
+}
+
+void recordContentHash(StringRef dbPath, StringRef contentHashHex) {
+  if (contentHashHex.empty())
+    return;
+  std::error_code ec;
+  raw_fd_ostream os((dbPath + ".sha").str(), ec, sys::fs::OF_None);
+  if (!ec)
+    os << contentHashHex << "\n";
 }
 
 std::string projectDataPath(StringRef filePath, StringRef what) {

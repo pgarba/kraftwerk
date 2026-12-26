@@ -28,6 +28,7 @@
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/raw_ostream.h"
@@ -2457,6 +2458,121 @@ std::vector<Tool> makeTools() {
                  if (ctx.emit)
                    ctx.emit("annotate", json::Object{{"addr", hex(addr)}, {"comment", text}});
                  return "commented " + hex(addr) + "\n";
+               }});
+
+  t.push_back({"notepad",
+               "A free-form note for this binary, kept in the project database: "
+               "it survives server restarts and, keyed by the binary's content "
+               "hash, follows the same bytes opened under another path. Without "
+               "'text', shows the current note; with 'text', replaces it (empty "
+               "clears). A good home for open questions, confirmed facts and "
+               "dead-ends; addresses like 0x1234 stay clickable in the UI.",
+               schema({{"text", prop("string", "the whole note; empty clears")}}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 if (!a.get("text")) {
+                   std::string cur = ctx.session.extra("notepad");
+                   return cur.empty() ? std::string("(empty notepad)\n")
+                                      : cur + "\n";
+                 }
+                 ctx.session.setExtra("notepad", argStr(a, "text"));
+                 return "notepad saved\n";
+               }});
+
+  t.push_back({"export_annotations",
+               "Export this binary's annotations as JSON -- names, comments, the "
+               "project's C types and the notepad -- to keep in the target's "
+               "repository. It carries the binary's content hash so a later "
+               "import can confirm it matches. With 'path', writes the JSON to "
+               "that file; without, returns it. import_annotations reads it back.",
+               schema({{"path", prop("string", "write the JSON to this file instead of returning it")}}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 json::Object names, comments;
+                 for (auto &[addr, n] : ctx.session.names())
+                   names[hex(addr)] = n;
+                 for (auto &[addr, c] : ctx.session.comments())
+                   comments[hex(addr)] = c;
+                 size_t nn = names.size(), nc = comments.size();
+                 json::Object out{{"sha256", ctx.session.extra("content_sha256")},
+                                  {"names", std::move(names)},
+                                  {"comments", std::move(comments)},
+                                  {"types", ctx.session.userTypes()},
+                                  {"notepad", ctx.session.extra("notepad")}};
+                 std::string s = llvm::formatv("{0:2}", json::Value(std::move(out)));
+                 if (auto p = a.getString("path")) {
+                   std::error_code ec;
+                   llvm::raw_fd_ostream os(*p, ec, llvm::sys::fs::OF_Text);
+                   if (ec)
+                     throw ToolError{"cannot write " + p->str() + ": " + ec.message()};
+                   os << s << "\n";
+                   return llvm::formatv("exported {0} names, {1} comments to {2}\n",
+                                        nn, nc, *p);
+                 }
+                 return s + "\n";
+               }});
+
+  t.push_back({"import_annotations",
+               "Apply annotations from export_annotations' JSON: names, "
+               "comments, C types and the notepad. Give 'path' (a file) or "
+               "'json' (the text). An annotation at an address that already has "
+               "one is overwritten; the rest are kept. Warns if the JSON's "
+               "content hash does not match this binary.",
+               schema({{"path", prop("string", "a file written by export_annotations")},
+                       {"json", prop("string", "the JSON from export_annotations")}}),
+               [](ToolContext &ctx, const json::Object &a) -> std::string {
+                 std::string text;
+                 if (auto p = a.getString("path")) {
+                   auto buf = llvm::MemoryBuffer::getFile(*p);
+                   if (!buf)
+                     throw ToolError{"cannot read " + p->str() + ": " +
+                                     buf.getError().message()};
+                   text = (*buf)->getBuffer().str();
+                 } else if (a.get("json")) {
+                   text = argStr(a, "json");
+                 } else {
+                   throw ToolError{"give 'path' or 'json'"};
+                 }
+                 llvm::Expected<json::Value> v = json::parse(text);
+                 if (!v)
+                   throw ToolError{"invalid JSON: " +
+                                   llvm::toString(v.takeError())};
+                 json::Object *o = v->getAsObject();
+                 if (!o)
+                   throw ToolError{"expected a JSON object"};
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 if (auto sha = o->getString("sha256")) {
+                   std::string mine = ctx.session.extra("content_sha256");
+                   if (!mine.empty() && !sha->empty() && *sha != mine)
+                     os << "warning: content hash mismatch (export " << *sha
+                        << ", this binary " << mine << ")\n";
+                 }
+                 unsigned nn = 0, nc = 0;
+                 if (json::Object *names = o->getObject("names"))
+                   for (auto &[k, val] : *names) {
+                     uint64_t addr;
+                     if (llvm::StringRef(k).getAsInteger(0, addr))
+                       continue;
+                     if (auto s = val.getAsString()) {
+                       ctx.session.setName(addr, s->str());
+                       ++nn;
+                     }
+                   }
+                 if (json::Object *comments = o->getObject("comments"))
+                   for (auto &[k, val] : *comments) {
+                     uint64_t addr;
+                     if (llvm::StringRef(k).getAsInteger(0, addr))
+                       continue;
+                     if (auto s = val.getAsString()) {
+                       ctx.session.setComment(addr, s->str());
+                       ++nc;
+                     }
+                   }
+                 if (auto ty = o->getString("types"); ty && !ty->empty())
+                   ctx.session.setUserTypes(ty->str());
+                 if (auto np = o->getString("notepad"); np && !np->empty())
+                   ctx.session.setExtra("notepad", np->str());
+                 os << "imported " << nn << " names, " << nc << " comments\n";
+                 return out;
                }});
 
   t.push_back({"navigate",
