@@ -415,8 +415,8 @@ reason. What is left are the serial check and what it calls in the second
 family, and one crc32: jumps and stores whose address the evaluation loses
 track of. `docs/HANDOVER.md` has the details.
 
-All lit tests pass: 255 with every front end built (`build-full`; one more
-needs a tool that is not installed), 238 without RISC-V and the other optional
+All lit tests pass: 276 with every front end built (`build-full`; one more
+needs a tool that is not installed), 259 without RISC-V and the other optional
 parts (`build`).
 
 ## Kraftwerk Studio
@@ -520,9 +520,11 @@ scripts\build.ps1 -Package       # and kraftwerk-VERSION-windows-x64.zip
 
 Options: `--llvm DIR` / `-Llvm DIR` reuses an existing LLVM/MLIR install,
 `--no-simba` builds without MBA simplification, and `--unicorn` /
-`-Unicorn` adds the emulation features (Studio's emulate tool, PE loader
-emulation, `--emulate-loader`). Release builds leave Unicorn out because
-it is GPL-2.0-only.
+`-Unicorn` adds the emulation features (Studio's `emulate`, coverage-guided
+`fuzz` with crash triage, `snapshot`/restore of a call site, and dynamic
+`taint` tools — x86-64 and AArch64, taint AArch64 only — PE loader emulation,
+`--emulate-loader`). Release builds leave Unicorn out because it is
+GPL-2.0-only.
 
 **Development build and tests** (Linux, with Unicorn):
 
