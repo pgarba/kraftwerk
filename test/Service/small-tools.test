@@ -1,0 +1,27 @@
+# Small agent-tool fixes from the Gunyah RE feedback (items 21-24):
+#  21 search_strings honours min_addr/max_addr
+#  22 modules tells the live image from inert copies (function counts)
+#  23 xrefs_to filters by edge kind (call/jump/data/code)
+#  24 lift surfaces the user's comments at the top of the view
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang -O2 -fno-pie -nostdlib -static -Wl,-e,0 -fno-asynchronous-unwind-tables %S/../Inputs/small-tools.c -o %t/a.elf
+
+# 21: the markers are found; a range above the image finds nothing.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=search_strings --tool-args='{"pattern":"marker"}' | FileCheck %s --check-prefix=STR
+# STR: 2 matches
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=search_strings --tool-args='{"pattern":"marker","min_addr":"0x7fff0000000000"}' | FileCheck %s --check-prefix=STRNONE
+# STRNONE: 0 matches
+
+# 23: leaf is called by mid; kind=call keeps only call edges and labels the count.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=xrefs_to --tool-args='{"addr":"leaf","kind":"call"}' | FileCheck %s --check-prefix=XREF
+# XREF: references (call)
+
+# 24: a comment on entry shows up at the top of its lifted C.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=comment --tool-args='{"addr":"entry","text":"the input parser (bounded)"}'
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=lift --tool-args='{"addr":"entry","view":"c"}' | FileCheck %s --check-prefix=LIFTC
+# LIFTC: // 0x{{[0-9a-f]+}}: the input parser (bounded)
+
+# 22: modules lists the image with its discovered functions, marked live.
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=discover_functions > /dev/null
+# RUN: kraftwerk-server %t/a.elf --project-dir=%t/pd --tool=modules | FileCheck %s --check-prefix=MOD
+# MOD: (live)

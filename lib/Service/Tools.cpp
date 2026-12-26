@@ -688,23 +688,36 @@ std::vector<Tool> makeTools() {
   t.push_back({"xrefs_to",
                "Instructions that call, jump to or reference (RIP-relative) "
                "an address, and pointers to it in data (for strings and function "
-               "starts: string tables, vtables, callback tables).",
-               schema({{"addr", prop("string", kAddrDesc)}}, {"addr"}),
+               "starts: string tables, vtables, callback tables). `kind` filters "
+               "to one edge type -- call, jump, data, or code (call and jump) -- "
+               "to cut the noise when only callers are wanted.",
+               schema({{"addr", prop("string", kAddrDesc)},
+                       {"kind", prop("string", "call, jump, data or code; default all")}},
+                      {"addr"}),
                [](ToolContext &ctx, const json::Object &a) {
                  uint64_t addr = argAddr(ctx, a, "addr");
+                 std::string kind = llvm::StringRef(argStr(a, "kind")).lower();
+                 if (!kind.empty() && kind != "call" && kind != "jump" &&
+                     kind != "data" && kind != "code")
+                   throw ToolError{"kind must be call, jump, data or code"};
                  auto xs = ctx.session.xrefsTo(addr);
                  std::string out;
                  llvm::raw_string_ostream os(out);
-                 unsigned n = 0;
+                 unsigned n = 0, total = 0;
                  for (const Xref &x : xs) {
-                   if (n++ >= 100)
-                     break;
                    const char *k = x.kind == XrefKind::Call   ? "call"
                                    : x.kind == XrefKind::Jump ? "jump"
                                                               : "data";
+                   if (!kind.empty() && kind != k &&
+                       !(kind == "code" && x.kind != XrefKind::Data))
+                     continue;
+                   ++total;
+                   if (n++ >= 100)
+                     continue;
                    os << hex(x.from) << "  " << k << "  in " << ctx.session.xrefPlace(x) << "\n";
                  }
-                 os << "; " << xs.size() << " references\n";
+                 os << "; " << total << " references"
+                    << (kind.empty() ? "" : " (" + kind + ")") << "\n";
                  return out;
                }});
 
@@ -715,9 +728,12 @@ std::vector<Tool> makeTools() {
                "(all greedy), anchors ^ $. No inline flags like (?i), no "
                "look-around, no non-greedy *?. Case-insensitive by default "
                "(pass case_sensitive true for exact case); a leading (?i) is "
-               "accepted and ignored.",
+               "accepted and ignored. min_addr/max_addr restrict the search to "
+               "an address range (e.g. one of several copies of an image).",
                schema({{"pattern", prop("string", "regular expression (LLVM/POSIX extended)")},
                        {"case_sensitive", prop("boolean", "match case exactly (default false)")},
+                       {"min_addr", prop("string", "only strings at or above this address")},
+                       {"max_addr", prop("string", "only strings below this address")},
                        {"limit", prop("integer", "default 50")}},
                       {"pattern"}),
                [](ToolContext &ctx, const json::Object &a) {
@@ -746,10 +762,14 @@ std::vector<Tool> makeTools() {
                                    " (LLVM/POSIX-extended regex: no (?i) inline "
                                    "flags, look-around, or non-greedy *?)"};
                  int64_t lim = argInt(a, "limit", 50);
+                 uint64_t lo = a.get("min_addr") ? argAddr(ctx, a, "min_addr") : 0;
+                 uint64_t hi = a.get("max_addr") ? argAddr(ctx, a, "max_addr") : ~0ull;
                  std::string out;
                  llvm::raw_string_ostream os(out);
                  int64_t n = 0, total = 0;
                  for (const StringRefInfo &s : ctx.session.strings()) {
+                   if (s.addr < lo || s.addr >= hi)
+                     continue;
                    if (!re.match(s.text))
                      continue;
                    ++total;
@@ -1367,6 +1387,58 @@ std::vector<Tool> makeTools() {
                  return out;
                }});
 
+  t.push_back({"modules",
+               "Logical modules in the image -- the core image and any ELFs "
+               "embedded in it (as in firmware) -- each with its address range "
+               "and how many functions are discovered inside it, so the live "
+               "copy (where the functions are) is told apart from an inert "
+               "duplicate image (data). Run discover_functions first for the "
+               "counts.",
+               schema({}),
+               [](ToolContext &ctx, const json::Object &) {
+                 struct M {
+                   uint64_t lo = ~0ull, hi = 0;
+                   bool exec = false;
+                   unsigned funcs = 0;
+                 };
+                 std::map<std::string, M> mods;
+                 auto keyOf = [](llvm::StringRef n) -> std::string {
+                   // Group ".seg2.elfN.segM" under the embedded ELF ".seg2.elfN";
+                   // keep each top-level segment (".seg0", the inert ".seg2"
+                   // image copy, ...) as its own module.
+                   if (n.empty())
+                     return "?";
+                   size_t dot = n.rfind('.');
+                   if (dot != llvm::StringRef::npos &&
+                       n.substr(dot + 1).starts_with("seg")) {
+                     llvm::StringRef base = n.substr(0, dot);
+                     if (base.contains(".elf"))
+                       return base.str();
+                   }
+                   return n.str();
+                 };
+                 auto img = ctx.session.image();
+                 for (const auto &s : img->segments()) {
+                   M &m = mods[keyOf(s.name)];
+                   m.lo = std::min(m.lo, s.addr);
+                   m.hi = std::max(m.hi, s.addr + s.bytes.size());
+                   m.exec |= s.executable;
+                 }
+                 for (const auto &f : ctx.session.discoveredFunctions())
+                   for (auto &[k, m] : mods)
+                     if (f.addr >= m.lo && f.addr < m.hi) {
+                       ++m.funcs;
+                       break;
+                     }
+                 std::string out;
+                 llvm::raw_string_ostream os(out);
+                 for (auto &[k, m] : mods)
+                   os << k << "  " << hex(m.lo) << ".." << hex(m.hi)
+                      << (m.exec ? "  code" : "  data") << "  " << m.funcs
+                      << " functions" << (m.funcs ? "  (live)" : "") << "\n";
+                 return out;
+               }});
+
   t.push_back({"disassemble",
                "Listing of `count` lines from an address: instructions in code "
                "sections (Intel syntax), data elsewhere (strings, pointers, "
@@ -1942,6 +2014,26 @@ std::vector<Tool> makeTools() {
                        std::vector<uint64_t> addrs;
                        makeSelfContained(text, addrs, *lib);
                      }
+                 }
+                 // Surface the user's own comments on the function at the top of
+                 // the view, so earlier reasoning ("bounded here") shows up on
+                 // the next pass without having to recall the address.
+                 auto cmts = ctx.session.comments();
+                 if (!cmts.empty()) {
+                   uint64_t start =
+                       ctx.session.functionContaining(argAddr(ctx, a, "addr"))
+                           .value_or(argAddr(ctx, a, "addr"));
+                   FunctionExtent ext =
+                       ctx.session.disassembler().walk(*ctx.session.image(), start);
+                   std::string view = argStr(a, "view", "llvm_o2");
+                   const char *pfx = (view == "c" || view == "asm") ? "// " : "; ";
+                   std::string hdr;
+                   llvm::raw_string_ostream hs(hdr);
+                   for (auto &[ca, t] : cmts)
+                     if (ext.instructions.count(ca))
+                       hs << pfx << hex(ca) << ": " << t << "\n";
+                   if (!hdr.empty())
+                     text = hdr + "\n" + text;
                  }
                  return text;
                }});
