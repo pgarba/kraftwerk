@@ -5,6 +5,7 @@
 #include "kraftwerk/Target/AArch64/Decoder.h"
 #include "kraftwerk/Target/BPF/Decoder.h"
 #include "kraftwerk/Target/BPF/Helpers.h"
+#include "kraftwerk/Target/Common/Lifter.h" // common::isNoReturnImport
 #ifdef KRAFTWERK_HAVE_ARM
 #include "kraftwerk/Target/ARM/Decoder.h"
 #include "kraftwerk/Target/ARM/Lifter.h"
