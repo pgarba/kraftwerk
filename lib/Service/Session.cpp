@@ -28,6 +28,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <unordered_set>
 
 using namespace kraftwerk;
 using namespace kraftwerk::service;
@@ -2030,14 +2031,58 @@ std::vector<GPEntry> Session::findGPEntries() {
   // indirect call, so the handler may not be a discovered function at all;
   // seeding the scan with those targets is how we still reach it.
   std::set<uint64_t> known, cands;
+  std::unordered_set<uint64_t> covered; // instruction starts of known code
   for (const FunctionInfo &f : funcs)
     known.insert(f.addr), cands.insert(f.addr);
   for (const FunctionInfo &f : funcs) {
     FunctionExtent ext = walkWith(walks, f.addr, 20000);
+    covered.insert(ext.instructions.begin(), ext.instructions.end());
     for (auto &[call, targets] : indirectTargetsLocked(ext))
       for (const IndirectTarget &t : targets)
         if (!t.indexed && img->isExecutable(t.addr))
           cands.insert(t.addr);
+  }
+  // Third source: a body-shape sweep of executable code no known function
+  // covers. When the framework's dispatch is *unresolved* (the ops table is
+  // filled in a way the store analysis cannot follow -- an indexed slot, a
+  // pointer passed in, or another module), the handler is neither a discovered
+  // function nor a resolved-dispatch target, so the two sources above miss it
+  // and the tool reports nothing. A real handler still sits in .text as its own
+  // routine; scan the gaps for aligned starts after a flow end or padding and
+  // let the (strict, both-idioms + commandID) recogniser validate the start --
+  // a wrong offset seeds the wrong argument registers and does not score. The
+  // caller-count ceiling below drops shared helpers the body shape can mimic.
+  // Bounded, for large images with much undiscovered code.
+  constexpr size_t kMaxGapDecode = 2'000'000, kMaxGapCands = 20'000;
+  size_t gapDecoded = 0, gapCands = 0;
+  for (const BinaryImage::Segment &seg : img->segments()) {
+    if (!seg.executable || gapCands >= kMaxGapCands || gapDecoded >= kMaxGapDecode)
+      continue;
+    const uint64_t end = seg.addr + seg.bytes.size();
+    bool boundary = true; // a segment start begins a function
+    for (uint64_t a = seg.addr & ~uint64_t(3); a + 4 <= end; a += 4) {
+      if (covered.count(a)) {
+        boundary = true; // the first uncovered address after a function is a start
+        continue;
+      }
+      if (++gapDecoded >= kMaxGapDecode)
+        break;
+      Insn in = disasm.decode(*img, a);
+      // Padding (nop runs, undecodable filler) separates functions but is never
+      // a start itself. Skipping it as a boundary is what keeps a candidate from
+      // beginning inside a nop run and falling through into the next handler --
+      // whose body would then be mis-attributed to the padding address (the
+      // nops leave the seeded argument-register tags untouched, so it scores).
+      if (in.kind == Insn::Kind::Invalid || in.length == 0 || in.mnemonic == "nop") {
+        boundary = true;
+        continue;
+      }
+      if (boundary && !cands.count(a) && gapCands < kMaxGapCands) {
+        cands.insert(a);
+        ++gapCands;
+      }
+      boundary = in.endsFlow();
+    }
   }
   for (uint64_t a : cands) {
     FunctionExtent ext = walkWith(walks, a, 20000);

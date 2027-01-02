@@ -1,0 +1,47 @@
+# A GlobalPlatform TA whose framework dispatch is UNRESOLVED: the dispatcher
+# reaches the handler table through a pointer it is handed (x0), not a constant
+# address, so the store analysis cannot tie the indirect call to a target. The
+# handlers are therefore neither discovered functions nor targets of resolved
+# indirect dispatch -- the case on a real stripped TA, where cmnlib fills the
+# ops table from another module. Only gp_entries' body-shape sweep of the code
+# no known function covers reaches them. The invoke/open handlers are at
+# 0x210300/0x210400; a plain leaf worker sits at 0x210500.
+# REQUIRES: aarch64-cross
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: clang --target=aarch64-linux-gnu -nostdlib -static -fuse-ld=lld -Wl,-e,_start -Wl,-s -Wl,-Ttext=0x210000 %S/../Inputs/aarch64/gp-ta-unresolved.s -o %t/s.elf
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=discover_functions --tool-args='{}' > /dev/null
+#
+# Neither handler is a discovered function, and the invoke handler has no
+# resolved caller (the dispatch through the parameter pointer is unresolved).
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=PRE
+# PRE: function sub_210300 at 0x210300
+# PRE: callers:
+# PRE-NOT: sub_210200
+#
+# gp_entries finds both by body shape alone and names/seeds them. There is no
+# "via dispatcher" line (that comes from a resolved caller, which there is
+# none), and the plain leaf worker at 0x210500 is not an entry.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=gp_entries --tool-args='{}' | FileCheck %s --check-prefix=GP
+# GP: TA_InvokeCommandEntryPoint at 0x210300  (score {{[0-9]+}}, newly seeded)
+# GP: TA_OpenSessionEntryPoint at 0x210400  (score {{[0-9]+}}, newly seeded)
+# GP-NOT: via dispatcher
+# GP-NOT: 0x210500
+#
+# The names persisted and the handlers are now known functions.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=POST
+# POST: function TA_InvokeCommandEntryPoint at 0x210300
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210400"}' | FileCheck %s --check-prefix=POSTO
+# POSTO: function TA_OpenSessionEntryPoint at 0x210400
+#
+# apply also types each handler, so a plain lift view=c names the param fields.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=lift --tool-args='{"addr":"0x210300","view":"c","abi":"aapcs64"}' | FileCheck %s --check-prefix=TYPED
+# TYPED: uint32_t TA_InvokeCommandEntryPoint(void *sessionContext, uint32_t commandID, uint32_t paramTypes, TEE_Param *params)
+# TYPED: params->memref.size
+# TYPED: paramTypes & 0xf
+# TYPED: params[1].memref.buffer
+#
+# reset_names undoes the whole batch by provenance.
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=reset_names --tool-args='{"provenance":"gp_entry"}' | FileCheck %s --check-prefix=RESET
+# RESET: reset 2 names
+# RUN: kraftwerk-server %t/s.elf --project-dir=%t --tool=function_info --tool-args='{"addr":"0x210300"}' | FileCheck %s --check-prefix=AFTER
+# AFTER: function sub_210300 at 0x210300

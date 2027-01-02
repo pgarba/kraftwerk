@@ -498,9 +498,12 @@ public:
   std::map<uint64_t, std::vector<IndirectTarget>> indirectTargets(const FunctionExtent &ext);
   /// Recognised GlobalPlatform TA entry points (the TA_InvokeCommand /
   /// TA_OpenSession handlers), found by the shape of their body rather than a
-  /// name. Scans known functions and the targets of resolved indirect
-  /// dispatch (the handlers auto-discovery reaches only through the framework).
-  /// Sorted by confidence, highest first. AArch64 only.
+  /// name. Scans known functions, the targets of resolved indirect dispatch,
+  /// and -- for the case where the framework's dispatch is unresolved (the ops
+  /// table filled from another module), so the handler is neither discovered
+  /// nor a resolved target -- aligned starts in the code no known function
+  /// covers (a body-shape sweep of the gaps). Sorted by confidence, highest
+  /// first. AArch64 only.
   std::vector<GPEntry> findGPEntries();
   /// All indexed xref target addresses and their xrefs.
   std::vector<std::pair<uint64_t, std::vector<Xref>>> dataXrefTargets();
